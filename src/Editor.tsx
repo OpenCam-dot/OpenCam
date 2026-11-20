@@ -109,6 +109,8 @@ const FRAME_ACTIONS: [string, string, Icon, string][] = [
 /** 확대 배율 한계 */
 const ZOOM_MIN = 0.05;
 const ZOOM_MAX = 8;
+// 재생할 때 미리 불러 둘 프레임 수 (프레임 그림을 만드는 스레드가 많아야 4개다)
+const PRELOAD_AHEAD = 4;
 
 const EMPTY: ProjectView = { frames: [], canUndo: false, canRedo: false, dirty: false, selection: null, message: null, memoryBytes: 0 };
 
@@ -120,7 +122,10 @@ export default function Editor() {
   const [current, setCurrent] = useState(0);
   const [playing, setPlaying] = useState(false);
   /** 재생을 시작하며 앞의 몇 장을 이미 불러 두었나 */
-  const preloading = useRef(false);
+  // 재생 중 미리 불러 둔 그림 (프레임 번호 → 그림)
+  const preloaded = useRef(new Map<number, HTMLImageElement>());
+  // 재생 중 앞 프레임이 끝난 시각 (재생 중이 아니면 null)
+  const playClock = useRef<number | null>(null);
   const [zoom, setZoom] = useState<number | "fit">("fit");
   const [dialog, setDialog] = useState<Dialog>(null);
   const [mode, setModeRaw] = useState<Mode>(null);
@@ -450,20 +455,54 @@ export default function Editor() {
     if (playing && frames.length < 2) setPlaying(false);
     if (!playing || frames.length < 2) return;
     const f = frames[current];
-    // 다음 몇 장을 미리 불러 둔다. 재생을 막 시작했을 때만 3장을 부르고, 그 뒤로는 새로 필요한 한 장(3장 뒤)만 부른다.
-    // 매번 3장씩 부르면 같은 그림을 세 번씩 요청했다.
-    const ahead = (k: number) => (new Image().src = frameUrl(frames[(current + k) % frames.length].id));
-    if (!preloading.current) {
-      preloading.current = true;
-      ahead(1);
-      ahead(2);
+    // 앞으로 보일 몇 장을 미리 불러 둔다. 그림을 들고 있어야 불러오는 도중에 버려지지 않고, 다 왔는지도 알 수 있다.
+    const pre = preloaded.current;
+    const want = new Set<number>();
+    for (let k = 1; k <= PRELOAD_AHEAD && k < frames.length; k++) want.add(frames[(current + k) % frames.length].id);
+    for (const id of [...pre.keys()]) if (!want.has(id)) pre.delete(id);
+    for (const id of want) {
+      if (pre.has(id)) continue;
+      const im = new Image();
+      im.src = frameUrl(id);
+      pre.set(id, im);
     }
-    ahead(3);
-    const t = window.setTimeout(() => setCurrent((c) => (c + 1) % frames.length), Math.max(10, f?.delayMs ?? 100));
-    return () => window.clearTimeout(t);
+    const next = pre.get(frames[(current + 1) % frames.length].id)!;
+    // 이 프레임이 끝날 시각. 앞 프레임이 끝난 시각에서 이어 세야 타이머가 조금씩 늦는 것이 쌓이지 않는다
+    // (프레임마다 새로 세면 60FPS 녹화가 실제보다 8%쯤 느리게 재생됐다).
+    const now = performance.now();
+    const began = playClock.current !== null && now - playClock.current < 100 ? playClock.current : now;
+    const end = began + Math.max(10, f?.delayMs ?? 100);
+    let left = false;
+    const go = () => {
+      if (left) return;
+      left = true;
+      playClock.current = end;
+      setCurrent((c) => (c + 1) % frames.length);
+    };
+    // 다음 그림이 아직 안 왔으면 올 때까지 지금 그림을 보여 준다. 기다리지 않고 넘기면 큰 녹화에서
+    // 프레임 번호만 넘어가고 그림은 몇 초씩 멈춰 있었다 (불러오기 전에 다음 그림으로 또 바뀌어 한 장도 못 그림).
+    let giveUp = 0;
+    const t = window.setTimeout(
+      () => {
+        if (next.complete) return go();
+        next.addEventListener("load", go);
+        next.addEventListener("error", go);
+        giveUp = window.setTimeout(go, 3000);
+      },
+      Math.max(0, end - now),
+    );
+    return () => {
+      left = true;
+      window.clearTimeout(t);
+      window.clearTimeout(giveUp);
+      next.removeEventListener("load", go);
+      next.removeEventListener("error", go);
+    };
   }, [playing, current, frames]);
   useEffect(() => {
-    if (!playing) preloading.current = false;
+    if (playing) return;
+    preloaded.current.clear();
+    playClock.current = null;
   }, [playing]);
 
   const selectFrame = useCallback(
