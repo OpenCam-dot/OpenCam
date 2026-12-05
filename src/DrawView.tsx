@@ -1,13 +1,26 @@
 // 그리기 화면 (D): 펜으로 그린 그림을 지금 프레임·선택 구간·전체에 덧씌운다.
 
 import { MutableRefObject, useContext, useEffect, useRef, useState } from "react";
-import { IconColorPicker, IconEraser, IconPencil } from "@tabler/icons-react";
+import {
+  IconArrowUpRight,
+  IconCircle,
+  IconColorPicker,
+  IconEraser,
+  IconLine,
+  IconPencil,
+  IconRectangle,
+} from "@tabler/icons-react";
 import { FrameInfo, frameUrl, previewMaxW } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
-import { ColorInput, defaultScope, Field, FrameContext, PanelFoot, Scope, ScopePicker, scopeSel, Section, Segmented, Slider, useReportDirty } from "./Panel";
+import { ColorInput, defaultScope, Field, FrameContext, PanelFoot, Scope, ScopePicker, scopeSel, Section, Slider, useReportDirty } from "./Panel";
+
+type DrawKind = "pen" | "line" | "arrow" | "rect" | "ellipse";
+type DrawTool = DrawKind | "erase" | "pick";
 
 interface Stroke {
+  kind?: DrawKind;
+  fill?: boolean;
   points: [number, number][];
   color: string;
   size: number;
@@ -26,6 +39,22 @@ interface Props {
   onCancel: () => void;
 }
 
+function snapPoint(kind: DrawKind, start: [number, number], cur: [number, number], shiftKey: boolean): [number, number] {
+  if (!shiftKey) return cur;
+  const dx = cur[0] - start[0];
+  const dy = cur[1] - start[1];
+  if (kind === "line" || kind === "arrow") {
+    const len = Math.hypot(dx, dy);
+    const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    return [start[0] + Math.cos(ang) * len, start[1] + Math.sin(ang) * len];
+  }
+  if (kind === "rect" || kind === "ellipse") {
+    const d = Math.max(Math.abs(dx), Math.abs(dy));
+    return [start[0] + (dx >= 0 ? d : -d), start[1] + (dy >= 0 ? d : -d)];
+  }
+  return cur;
+}
+
 function strokeBounds(s: Stroke): { x: number; y: number; w: number; h: number } {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const [x, y] of s.points) {
@@ -36,7 +65,8 @@ function strokeBounds(s: Stroke): { x: number; y: number; w: number; h: number }
   }
   const blurPad = s.soft ? Math.max(1, s.size / 4) * 3 : 0;
   const shadowPad = s.shadow && !s.erase ? s.size * 2.5 : 0;
-  const pad = Math.ceil(s.size / 2 + blurPad + shadowPad + 4);
+  const arrowPad = s.kind === "arrow" ? Math.max(12, s.size * 3.2) : 0;
+  const pad = Math.ceil(s.size / 2 + blurPad + shadowPad + arrowPad + 4);
   return {
     x: Math.floor(minX) - pad,
     y: Math.floor(minY) - pad,
@@ -77,15 +107,57 @@ function paintStroke(ctx: CanvasRenderingContext2D, s: Stroke, w: number, h: num
     t.shadowOffsetX = s.size / 3;
     t.shadowOffsetY = s.size / 3;
   }
-  t.beginPath();
+  const kind = s.kind ?? "pen";
   const [x0, y0] = s.points[0];
-  if (s.points.length === 1) {
-    t.arc(x0, y0, s.size / 2, 0, Math.PI * 2);
-    t.fill();
-  } else {
-    t.moveTo(x0, y0);
-    for (const [x, y] of s.points.slice(1)) t.lineTo(x, y);
-    t.stroke();
+  if (kind === "pen") {
+    t.beginPath();
+    if (s.points.length === 1) {
+      t.arc(x0, y0, s.size / 2, 0, Math.PI * 2);
+      t.fill();
+    } else {
+      t.moveTo(x0, y0);
+      for (const [x, y] of s.points.slice(1)) t.lineTo(x, y);
+      t.stroke();
+    }
+  } else if (s.points.length >= 2) {
+    const [x1, y1] = s.points[s.points.length - 1];
+    if (kind === "line") {
+      t.beginPath();
+      t.moveTo(x0, y0);
+      t.lineTo(x1, y1);
+      t.stroke();
+    } else if (kind === "arrow") {
+      t.beginPath();
+      t.moveTo(x0, y0);
+      t.lineTo(x1, y1);
+      t.stroke();
+      const len = Math.max(12, s.size * 3.2);
+      const ang = Math.atan2(y1 - y0, x1 - x0);
+      const spread = Math.PI / 7;
+      t.beginPath();
+      t.moveTo(x1 - len * Math.cos(ang - spread), y1 - len * Math.sin(ang - spread));
+      t.lineTo(x1, y1);
+      t.lineTo(x1 - len * Math.cos(ang + spread), y1 - len * Math.sin(ang + spread));
+      t.stroke();
+    } else if (kind === "rect") {
+      t.beginPath();
+      t.rect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+      if (s.fill) t.fill();
+      else t.stroke();
+    } else if (kind === "ellipse") {
+      t.beginPath();
+      t.ellipse(
+        (x0 + x1) / 2,
+        (y0 + y1) / 2,
+        Math.max(0.5, Math.abs(x1 - x0) / 2),
+        Math.max(0.5, Math.abs(y1 - y0) / 2),
+        0,
+        0,
+        Math.PI * 2,
+      );
+      if (s.fill) t.fill();
+      else t.stroke();
+    }
   }
   t.restore();
 
@@ -110,7 +182,8 @@ export default function DrawView({ frame, scale, onApply, applyRef, onCancel }: 
   const [opacity, setOpacity] = useState(100);
   const [soft, setSoft] = useState(false);
   const [shadow, setShadow] = useState(false);
-  const [tool, setTool] = useState<"pen" | "erase" | "pick">("pen");
+  const [fill, setFill] = useState(false);
+  const [tool, setTool] = useState<DrawTool>("pen");
   const [scope, setScope] = useState<Scope>(() => defaultScope(frames));
   useReportDirty(strokes.length > 0);
 
@@ -177,14 +250,27 @@ export default function DrawView({ frame, scale, onApply, applyRef, onCancel }: 
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
-      if (!live.current) return;
-      live.current.points.push(toImage(e));
-      redraw(live.current);
+      const s = live.current;
+      if (!s) return;
+      const p = toImage(e);
+      if (s.kind && s.kind !== "pen") {
+        s.points = [s.points[0], snapPoint(s.kind, s.points[0], p, e.shiftKey)];
+      } else {
+        s.points.push(p);
+      }
+      redraw(s);
     };
     const onUp = () => {
       const s = live.current;
       live.current = null;
       if (s) {
+        if (s.kind && s.kind !== "pen") {
+          const [a, b] = s.points;
+          if (!b || (Math.abs(a[0] - b[0]) < 1 && Math.abs(a[1] - b[1]) < 1)) {
+            redraw();
+            return;
+          }
+        }
         setStrokes((all) => [...all, s]);
         setUndone([]);
       }
@@ -243,7 +329,18 @@ export default function DrawView({ frame, scale, onApply, applyRef, onCancel }: 
               e.preventDefault();
               const p = toImage(e);
               if (tool === "pick") return pick(p[0], p[1]);
-              live.current = { points: [p], color, size, opacity: opacity / 100, soft, shadow, erase: tool === "erase" };
+              const kind: DrawKind = tool === "erase" ? "pen" : tool;
+              live.current = {
+                kind,
+                fill: (kind === "rect" || kind === "ellipse") && fill,
+                points: [p],
+                color,
+                size,
+                opacity: opacity / 100,
+                soft,
+                shadow,
+                erase: tool === "erase",
+              };
               redraw(live.current);
             }}
           />
@@ -264,21 +361,41 @@ export default function DrawView({ frame, scale, onApply, applyRef, onCancel }: 
         }
       >
         <Section title="도구">
-          <Segmented
-            label="그리기 도구"
-            value={tool}
-            onChange={setTool}
-            options={[
-              ["pen", "펜", <IconPencil size={16} />],
-              ["erase", "지우개", <IconEraser size={16} />],
-              ["pick", "스포이드", <IconColorPicker size={16} />],
-            ]}
-          />
+          <div className="draw-tools" role="radiogroup" aria-label="그리기 도구">
+            {(
+              [
+                ["pen", "펜", IconPencil],
+                ["line", "직선", IconLine],
+                ["arrow", "화살표", IconArrowUpRight],
+                ["rect", "사각형", IconRectangle],
+                ["ellipse", "타원", IconCircle],
+                ["erase", "지우개", IconEraser],
+                ["pick", "스포이드", IconColorPicker],
+              ] as const
+            ).map(([k, label, Icon]) => (
+              <button
+                key={k}
+                role="radio"
+                aria-checked={tool === k}
+                className={tool === k ? "on" : ""}
+                onClick={() => setTool(k)}
+              >
+                <Icon size={16} />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
           <p className="hint">
-            {tool === "pen" ? "끌어서 그립니다." : tool === "erase" ? "그린 획을 지웁니다 (원래 화면은 지워지지 않음)." : "미리보기를 눌러 그 색을 펜 색으로 고릅니다."}
+            {tool === "pen"
+              ? "끌어서 그립니다."
+              : tool === "erase"
+                ? "그린 획·도형을 지웁니다 (원래 화면은 지워지지 않음)."
+                : tool === "pick"
+                  ? "미리보기를 눌러 그 색을 펜 색으로 고릅니다."
+                  : "끌어서 도형을 그립니다 (Shift를 누르면 45°·정비율)."}
           </p>
         </Section>
-        <Section title="펜 모양">
+        <Section title="펜 · 도형 모양">
           <Field label="색">
             <ColorInput label="펜 색" value={color} onChange={setColor} />
           </Field>
@@ -288,7 +405,10 @@ export default function DrawView({ frame, scale, onApply, applyRef, onCancel }: 
           <Field label="불투명도">
             <Slider value={opacity} min={5} max={100} unit="%" label="불투명도" onChange={setOpacity} />
           </Field>
-          <Check label="부드러운 펜 (가장자리 흐림)" checked={soft} onChange={setSoft} />
+          {(tool === "rect" || tool === "ellipse") && (
+            <Check label="안쪽 채우기" checked={fill} onChange={setFill} />
+          )}
+          <Check label="부드러운 가장자리" checked={soft} onChange={setSoft} />
           <Check label="그림자" checked={shadow} onChange={setShadow} />
         </Section>
         <Section title="그린 획">

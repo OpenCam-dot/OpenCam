@@ -63,6 +63,7 @@ import FilterView from "./FilterView";
 import InsertView from "./InsertView";
 import ZoomView from "./ZoomView";
 import RecoveryList from "./RecoveryList";
+import RecentList from "./RecentList";
 import { ImagesImportDialog, VideoImportDialog } from "./ImportDialogs";
 import { CollageDialog, ExportFramesDialog, ManageDialog, NewBlankDialog } from "./ToolsDialogs";
 import FrameStrip from "./FrameStrip";
@@ -874,6 +875,7 @@ export default function Editor() {
                 </div>
                 <p className="hint">GIF·WebP·APNG·동영상·이미지 파일을 여기로 끌어 놓아도 됩니다.</p>
                 <RecoveryList busy={busy} onOpen={(id) => exec(() => api.recoveryOpen(id))} onError={showToast} />
+                <RecentList busy={busy} onOpen={(path) => void openPaths([path])} />
               </div>
             ) : mode === "crop" && cur ? (
               <CropView

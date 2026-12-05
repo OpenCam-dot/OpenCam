@@ -17,6 +17,7 @@ pub struct Settings {
     pub check_updates: bool,
     /// 편집 중인 작업을 자동으로 저장해 두고, 비정상 종료 뒤 켤 때 복구를 묻는다
     pub auto_recovery: bool,
+    pub recent_files: Vec<String>,
 
     // 녹화
     pub fps: u32,
@@ -51,6 +52,7 @@ pub struct Settings {
     /// 메모리 한도에 닿으면 편집용 프레임은 버리고 MP4 저장은 계속
     pub rec_direct_save_drop_frames: bool,
     pub rec_direct_save_no_time_limit: bool,
+    pub rec_countdown_sec: u32,
 
     // 편집
     pub enable_undo: bool,
@@ -127,6 +129,16 @@ impl Settings {
     pub fn max_edit_bytes(&self) -> usize {
         self.max_edit_memory_mb.max(64) as usize * 1024 * 1024
     }
+
+    pub fn push_recent(&mut self, path: &str) {
+        let p = path.trim();
+        if p.is_empty() {
+            return;
+        }
+        self.recent_files.retain(|x| !x.eq_ignore_ascii_case(p));
+        self.recent_files.insert(0, p.to_string());
+        self.recent_files.truncate(8);
+    }
 }
 
 impl Default for Settings {
@@ -142,6 +154,7 @@ impl Default for Settings {
             delete_to_recycle_bin: true,
             check_updates: true,
             auto_recovery: true,
+            recent_files: vec![],
 
             fps: 60,
             capture_cursor: false,
@@ -182,6 +195,7 @@ impl Default for Settings {
             rec_direct_save_open_folder: true,
             rec_direct_save_drop_frames: true,
             rec_direct_save_no_time_limit: false,
+            rec_countdown_sec: 0,
 
             enable_undo: true,
             frame_time_3digit: false,
@@ -274,4 +288,24 @@ pub fn save(s: &Settings) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_files_dedup_and_cap() {
+        let mut s = Settings::default();
+        for i in 0..10 {
+            s.push_recent(&format!(r"C:\out\file_{i}.gif"));
+        }
+        assert_eq!(s.recent_files.len(), 8);
+        assert_eq!(s.recent_files[0], r"C:\out\file_9.gif");
+        s.push_recent(r"c:\out\FILE_5.gif");
+        assert_eq!(s.recent_files.len(), 8);
+        assert_eq!(s.recent_files[0], r"c:\out\FILE_5.gif");
+        s.push_recent("   ");
+        assert_eq!(s.recent_files.len(), 8);
+    }
 }

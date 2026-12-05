@@ -2,7 +2,30 @@
 
 다음에 이어서 시작할 때 보는 목록. 기능 전체 목록과 동작 규칙은 [SPEC.md](../SPEC.md)에 있다.
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
-(마지막 정리: 2026-11-03, 용량에 맞춰 저장 만든 뒤)
+(마지막 정리: 2026-12-06, 전체 버그 수정·최적화·사용성·새 기능 묶음)
+
+## 이번 작업: 전체 버그 수정·최적화·사용성 개선·새 기능 (2026-12-06, Antigravity, 0.2.7 뒤, 릴리스에는 아직 안 들어감)
+
+저장소 전체를 점검한 뒤 4단계로 나누어 고치고 커밋했다.
+
+1. **버그 수정 (`capture.rs`, `audio.rs`, `magnifier.rs`, `settings.rs`, `import.rs`, `export.rs`, `project.rs`, `Recorder.tsx`, `Editor.tsx`, 도구 화면 등)**
+   - 멈춘 화면 녹화 시 1초 기다림이 풀리지 않아 매 틱 멈추던 것(`got_first`/`LastPresentTime`), 모니터 연결 끊김 복구 fallback, 마우스 왼/오른쪽 버튼 바꿈(`SM_SWAPBUTTON`) 및 동시 클릭 지원.
+   - 소리 녹음: 짧은 무음(50ms 이하) 엇박자 보전(`put_silence`), 소리 장치 응답 없음 시 5초 시간 제한으로 `finishing` 잠금 방지, 장치 복구·비호환 장치 재시도 경고 보완.
+   - 돋보기 가장자리 잔상(버퍼 0 초기화), 설정 저장 임시 파일 이름 충돌·재시도 및 락 직렬화, 움직이는 AVIF 길이 재계산, 홀수 크기 투명 WebM/MP4 검정 테두리·투명 edge 유지, PNG 묶음 원자적 저장 및 취소 확인.
+   - 편집: 크기·회전 한 번의 되돌리기로 통합(`resizeRotate`), 녹화 전환 시 열린 도구·삭제 플래그 초기화, 창 닫기 확인 중복 방지, 내보내기 중 UI 잠금, 저장 창 전체 "변경 가능" 해제 방지·삭제 락, `CropView` 비율 유지·`FilterView` 필터별 영역 모양 분리·`ZoomView` 경계 제한 및 `startKey` 보정·`Recorder.tsx` 설정 창 가림 방지 및 넓이 단계 조정.
+2. **성능·메모리 최적화**
+   - 편집/도구 창(`frame_png_from` `/w/<max_w>`, `filter_preview`, `zoom_preview`, `previewMaxW`)에서 화면 크기에 맞춘 버킷 해상도로 미리보기 PNG 생성(4K 편집·필터·줌 미리보기 부담 대폭 감소).
+   - `DrawView` 임시 캔버스(`scratchRef`) 재사용 및 획/도형 바운딩 박스 영역만 합성, `effects::Filter::Blur` 영역 지정 시 3×반경 여유 영역만 부분 흐림(`region_blur_matches_full_image_blur`), `capture.rs` HDR FP16→sRGB 65536 LUT + 직접 RGBA 변환(무단 `bgra_to_rgba` 패스 제거), `recorder.rs` 저장 중 `keep &&` 비교 생략, `project.rs` `map_all`/`apply_filters` 및 `export::prepare`에서 `packed_key()` 기준 중복 프레임 공유·메모리 내 연속 필터 적용, `FrameStrip` `requestAnimationFrame` 스크롤 스로틀·`loading="lazy"` 제거, `Editor.tsx` `prefixMs` O(1) 누적 시간 계산.
+3. **사용성 개선**
+   - `thumbSize`(`small`/`medium`/`large`) 설정 및 편집 창 하단 `소/중/대` 빠른 전환, 저장/Ctrl+S 시 열린 도구의 미적용 변경 확인·적용 후 저장(`applyRef`), `DrawView` `defaultScope` 적용, 필터·줌 `.region` 4모서리 크기 조절·안쪽 이동 손잡이, 영역 드래그 선택 창 실시간 물리 픽셀(`W × H`) 배지, `InsertView` `Delete`/`방향키`/`Ctrl+D`/`Ctrl+V` 및 복제 버튼, `ManageDialog` MP4·WebM `<video>` 및 AVIF `<img>` 미리보기.
+4. **새 기능**
+   - `DrawView` 도형 그리기(직선·화살표·사각형·타원, 안쪽 채우기, Shift 45°/정비율 맞춤).
+   - 저장 완료 화면 "클립보드에 복사" 버튼(Windows `CF_HDROP` UTF-16LE 파일 목록 복사, `copy_files_to_clipboard`).
+   - 녹화 시작 카운트다운(설정 0/3/5초, `F2`·`Ctrl+PrtSc`·버튼 시작 지원, `Esc`/클릭 취소).
+   - 빈 편집 화면 "최근 파일" 목록(`RecentList`, 최근 8개 중복 제거, 개별 빼기/전체 비우기).
+
+- **자동 검사 확인**: `npx tsc --noEmit` 통과, `npm test` 67개 통과, `npm run build` 통과, `cargo test` 185개 통과.
+- **실제 앱에서 확인 못 한 것**: 실제 Windows 데스크톱 환경에서 앱 창을 띄워 녹화 1초 멈춤, HDR 모니터 색감, 소리 5초 타임아웃, 클립보드 탐색기 붙여넣기(CF_HDROP), 녹화 카운트다운, MP4/WebM 파일 관리 미리보기 등을 손으로 직접 눌러 확인하는 절차는 아직 남음.
 
 ## 이번 작업: 편집 창 재생이 멈췄다 가는 문제 (2026-11-20, Claude Code, 0.2.7 뒤, 릴리스에는 아직 안 들어감)
 

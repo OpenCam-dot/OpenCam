@@ -96,6 +96,9 @@ export default function Recorder() {
   const [barOpen, setBarOpen] = useState(true);
   const barRef = useRef<HTMLDivElement>(null);
   const hover = useRef(false);
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const countdownTimer = useRef<number | null>(null);
+  const toggleRecordRef = useRef<() => Promise<void>>(async () => {});
   const hideTimer = useRef(0);
   // 전체 화면·창 맞추기·모니터 절반 등으로 바꾸기 전의 툴바 위아래 설정. 맞추기가 툴바를 반대쪽으로 옮겼어도
   // 되돌릴 때 원래대로 한다. 직접 끌거나 크기를 바꾸면 잊는다.
@@ -169,6 +172,7 @@ export default function Recorder() {
     api.getFullCapture().then(setFullMonitor);
     const un = [
       listen<RecStatus>("rec-status", (e) => setStatus(e.payload)),
+      listen("rec-start-request", () => void toggleRecordRef.current()),
       listen<string>("notice", (e) => {
         void win.isVisible().then((v) => v && showNotice(e.payload));
       }),
@@ -292,14 +296,56 @@ export default function Recorder() {
     if (!changed) setChanged({ bottom });
   }, [changed, bottom]);
 
-  const toggleRecord = useCallback(async () => {
+  const cancelCountdown = useCallback(() => {
+    if (countdownTimer.current !== null) {
+      window.clearInterval(countdownTimer.current);
+      countdownTimer.current = null;
+    }
+    setCountdown(null);
+  }, []);
+
+  useEffect(() => () => cancelCountdown(), [cancelCountdown]);
+
+  const beginRecord = useCallback(async () => {
     try {
-      if (recording) await api.recStop();
-      else await api.recStart();
+      await api.recStart();
     } catch (e) {
       showNotice(errText(e));
     }
-  }, [recording, showNotice]);
+  }, [showNotice]);
+
+  const toggleRecord = useCallback(async () => {
+    if (recording) {
+      cancelCountdown();
+      try {
+        await api.recStop();
+      } catch (e) {
+        showNotice(errText(e));
+      }
+      return;
+    }
+    if (countdownTimer.current !== null) {
+      cancelCountdown();
+      return;
+    }
+    const sec = Math.max(0, Math.min(5, settings?.recCountdownSec ?? 0));
+    if (sec <= 0) {
+      await beginRecord();
+      return;
+    }
+    let left = sec;
+    setCountdown(left);
+    countdownTimer.current = window.setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        cancelCountdown();
+        void beginRecord();
+      } else {
+        setCountdown(left);
+      }
+    }, 1000);
+  }, [recording, settings?.recCountdownSec, cancelCountdown, beginRecord, showNotice]);
+  toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
     try {
@@ -487,6 +533,11 @@ export default function Recorder() {
     const onKey = async (e: KeyboardEvent) => {
       if (!settings || !layout) return;
       // 입력칸·목록에서 누른 키는 그 칸의 것이다 (목록에서 방향키로 고르는데 창이 움직이지 않게)
+      if (e.key === "Escape" && countdownTimer.current !== null) {
+        e.preventDefault();
+        cancelCountdown();
+        return;
+      }
       if (["INPUT", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) return;
       if (!recording && e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -548,6 +599,7 @@ export default function Recorder() {
 
   /** 편집 창에서 파일 열기. 녹화 틀은 숨었다가, 취소하면 다시 나온다. */
   const openFiles = async () => {
+    cancelCountdown();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -557,6 +609,7 @@ export default function Recorder() {
 
   /** ☰ 메뉴: 편집 창에서 대화상자를 연다. 녹화 틀은 숨었다가, 취소하면 다시 나온다. */
   const openMenu = async (name: string) => {
+    cancelCountdown();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -565,6 +618,7 @@ export default function Recorder() {
   };
 
   const openSettings = async () => {
+    cancelCountdown();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -765,11 +819,11 @@ export default function Recorder() {
         <button
           className={`rec-btn record ${recording ? "on" : ""}`}
           onClick={toggleRecord}
-          title={`${recording ? "정지" : "녹화"} (${settings.hotkeyRecord})`}
+          title={`${recording ? "정지" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord})`}
         >
-          {recording ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
-          {recording ? "정지" : "녹화"}
-          {withHotkey && <small>{settings.hotkeyRecord}</small>}
+          {recording || countdown !== null ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
+          {recording ? "정지" : countdown !== null ? `${countdown}초…` : "녹화"}
+          {withHotkey && countdown === null && <small>{settings.hotkeyRecord}</small>}
         </button>
         <button
           ref={pauseBtn}
@@ -986,8 +1040,21 @@ export default function Recorder() {
         />
       )}
 
+      {countdown !== null && !frameStyle && (
+        <div className="rec-countdown floating" onClick={cancelCountdown} title="누르거나 Esc로 취소">
+          <b>{countdown}</b>
+          <span>Esc 취소</span>
+        </div>
+      )}
+
       {frameStyle && (
         <div className="rec-frame" style={frameStyle}>
+          {countdown !== null && (
+            <div className="rec-countdown" onClick={cancelCountdown} title="누르거나 Esc로 취소">
+              <b>{countdown}</b>
+              <span>Esc 취소</span>
+            </div>
+          )}
           {/* 테두리를 잡고 크기를 바꾼다 */}
           <div className="grip n" onMouseDown={grip("North")} />
           <div className="grip s" onMouseDown={grip("South")} />

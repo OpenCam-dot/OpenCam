@@ -17,7 +17,7 @@ import {
   hexToRgb,
   Settings,
 } from "./api";
-import { IconArrowBack, IconCircleDot, IconFolderOpen, IconTrash, IconX } from "@tabler/icons-react";
+import { IconArrowBack, IconCheck, IconCircleDot, IconCopy, IconFolderOpen, IconTrash, IconX } from "@tabler/icons-react";
 import { Check, Modal } from "./dialogs";
 import { ColorInput, Field, NumInput, Section, Segmented, Slider } from "./Panel";
 import { chooseAsk, confirmAsk } from "./ask";
@@ -108,6 +108,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   // 저장하는 중인가. 오류 글과 따로 둔다: 저장 도중 예상 크기 계산이 실패해 오류가 떠도 저장 중 잠금이 풀리지 않게.
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [copied, setCopied] = useState(false);
   // "찾아보기"에서 덮어쓰기를 이미 확인한 경로 (같은 것을 두 번 묻지 않는다)
   const confirmedPath = useRef("");
 
@@ -193,6 +194,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     }
     setError(null);
     setSaving(true);
+    setCopied(false);
     setProgress({ p: 0, msg: "준비 중" });
     const un = await listen<{ progress: number; message: string }>("export-progress", (e) =>
       setProgress({ p: e.payload.progress, msg: e.payload.message }),
@@ -286,6 +288,22 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
           <button className="primary" onClick={() => api.revealFile(done.paths[0]).catch((e) => setError(errText(e)))}>
             <IconFolderOpen size={18} />
             폴더 열기
+          </button>
+          <button
+            disabled={deleting}
+            onClick={() => {
+              setError(null);
+              api
+                .copyFilesToClipboard(done.paths)
+                .then(() => {
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 2000);
+                })
+                .catch((e) => setError(errText(e)));
+            }}
+          >
+            {copied ? <IconCheck size={18} /> : <IconCopy size={18} />}
+            {copied ? "클립보드에 복사했습니다" : done.paths.length > 1 ? `파일 ${done.paths.length}개 클립보드에 복사` : "클립보드에 복사"}
           </button>
           <button onClick={onClose}>
             <IconArrowBack size={18} />

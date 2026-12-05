@@ -481,6 +481,7 @@ fn finish_recording(app: &AppHandle) {
     // MP4 바로 저장으로 만든 파일
     let saved = match result.direct {
         Some(Ok(path)) => {
+            record_recent(app, &path);
             // 소리에 문제가 있었으면 함께 알린다
             notes.push(match &result.audio_warning {
                 Some(w) => format!("MP4로 저장했습니다. {w}: {}", path.display()),
@@ -795,6 +796,8 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         if recording {
             let h = app.clone();
             std::thread::spawn(move || finish_recording(&h));
+        } else if visible && state.settings.lock().rec_countdown_sec > 0 {
+            let _ = app.emit("rec-start-request", ());
         } else if let Err(e) = start_recording(app) {
             let _ = app.emit("notice", e);
         }
@@ -1058,6 +1061,9 @@ async fn export_project(app: AppHandle, opts: ExportOptions, path: String, fmt: 
     export::set_cancel(false);
     let paths = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+    if let Some(first) = paths.first() {
+        record_recent(&app, first);
+    }
     mark_saved(&app, revision);
     Ok(ExportResult { paths, size, fit: None })
 }
@@ -1082,6 +1088,9 @@ async fn export_project_fit(
     export::set_cancel(false);
     let (paths, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+    if let Some(first) = paths.first() {
+        record_recent(&app, first);
+    }
     mark_saved(&app, revision);
     Ok(ExportResult { paths, size, fit: Some(fit) })
 }
@@ -1149,6 +1158,138 @@ fn recycle(path: &str) -> CmdResult<()> {
     };
     let r = unsafe { SHFileOperationW(&mut op) };
     if r == 0 { Ok(()) } else { Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})")) }
+}
+
+fn build_dropfiles_payload(paths: &[&Path]) -> Vec<u8> {
+    // DROPFILES(20바이트): pFiles=20, pt=(0,0), fNC=0, fWide=1
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for p in paths {
+        for unit in p.to_string_lossy().encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[cfg(windows)]
+fn copy_dropfiles_windows(payload: &[u8]) -> CmdResult<()> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, payload.len()).map_err(err)?;
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return Err("클립보드 메모리를 잠그지 못했습니다".into());
+        }
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr as *mut u8, payload.len());
+        let _ = GlobalUnlock(hmem);
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            let _ = GlobalFree(Some(hmem));
+            return Err("다른 프로그램이 클립보드를 쓰고 있습니다. 잠시 뒤 다시 해 주세요".into());
+        }
+        if let Err(e) = EmptyClipboard() {
+            let _ = CloseClipboard();
+            let _ = GlobalFree(Some(hmem));
+            return Err(err(e));
+        }
+        if let Err(e) = SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0))) {
+            let _ = CloseClipboard();
+            let _ = GlobalFree(Some(hmem));
+            return Err(err(e));
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_dropfiles_windows(_payload: &[u8]) -> CmdResult<()> {
+    Err("파일 클립보드 복사는 Windows에서만 지원합니다".into())
+}
+
+#[tauri::command]
+fn copy_files_to_clipboard(paths: Vec<String>) -> CmdResult<()> {
+    if paths.is_empty() {
+        return Err("복사할 파일이 없습니다".into());
+    }
+    let valid: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    for p in &valid {
+        if !p.exists() {
+            return Err(format!("파일을 찾을 수 없습니다: {}", p.display()));
+        }
+    }
+    let refs: Vec<&Path> = valid.iter().map(|p| p.as_path()).collect();
+    let payload = build_dropfiles_payload(&refs);
+    copy_dropfiles_windows(&payload)
+}
+
+fn record_recent(app: &AppHandle, path: &Path) {
+    let state = app.state::<AppState>();
+    let mut s = state.settings.lock();
+    s.push_recent(&path.to_string_lossy());
+    let _ = settings::save(&s);
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentItem {
+    path: String,
+    name: String,
+    size: u64,
+    modified_ms: u64,
+}
+
+#[tauri::command]
+fn recent_list(state: State<AppState>) -> Vec<RecentItem> {
+    let paths = state.settings.lock().recent_files.clone();
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            Some(RecentItem { name: file_name(&p), path: p, size: meta.len(), modified_ms })
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn remove_recent_file(state: State<AppState>, path: String) -> CmdResult<()> {
+    let mut s = state.settings.lock();
+    s.recent_files.retain(|x| !x.eq_ignore_ascii_case(path.trim()));
+    settings::save(&s).map_err(err)
+}
+
+#[tauri::command]
+fn clear_recent_files(state: State<AppState>) -> CmdResult<()> {
+    let mut s = state.settings.lock();
+    s.recent_files.clear();
+    settings::save(&s).map_err(err)
 }
 
 /// 프로젝트 잠금을 기다리는 이미지 요청이 편집에 필요한 Rayon 스레드를 막지 않게 따로 돌린다.
@@ -1841,6 +1982,7 @@ fn import_progress(app: &AppHandle) -> impl Fn(f32, &str) + Sync + use<> {
 /// GIF·WebP·APNG·이미지 여러 장 열기. 크기가 다르면 첫 그림에 맞춘다.
 #[tauri::command]
 async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: import::Fit) -> CmdResult<ProjectView> {
+    let only_path = (paths.len() == 1).then(|| paths[0].clone());
     let max = memory_limit(&app);
     let progress = import_progress(&app);
     let loaded =
@@ -1848,6 +1990,9 @@ async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: im
             .await
             .map_err(err)?
             .map_err(|e| format!("{e:#}"))?;
+    if let Some(p) = only_path {
+        record_recent(&app, Path::new(&p));
+    }
     Ok(start_editing(&app, loaded, false))
 }
 
@@ -1863,6 +2008,7 @@ async fn import_video(
     width: u32,
     height: u32,
 ) -> CmdResult<ProjectView> {
+    let recent_path = path.clone();
     let max = memory_limit(&app);
     let progress = import_progress(&app);
     let loaded = tauri::async_runtime::spawn_blocking(move || {
@@ -1871,6 +2017,7 @@ async fn import_video(
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
+    record_recent(&app, Path::new(&recent_path));
     Ok(start_editing(&app, loaded, false))
 }
 
@@ -2295,6 +2442,10 @@ pub fn run() {
             export_settings,
             import_settings,
             summary_preview,
+            copy_files_to_clipboard,
+            recent_list,
+            remove_recent_file,
+            clear_recent_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -2317,6 +2468,17 @@ mod tests {
         let mut bad = serde_json::Map::new();
         bad.insert("webpLossless".into(), serde_json::Value::String("예".into()));
         assert_eq!(with_overrides(s.clone(), Some(bad)).webp_lossless, s.webp_lossless);
+    }
+
+    #[test]
+    fn dropfiles_payload_is_utf16_double_null_terminated() {
+        let p = Path::new(r"C:\out\a.gif");
+        let buf = build_dropfiles_payload(&[p]);
+        assert_eq!(&buf[0..4], &20u32.to_le_bytes());
+        assert_eq!(&buf[16..20], &1u32.to_le_bytes());
+        let tail: Vec<u16> = buf[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let expected: Vec<u16> = r"C:\out\a.gif".encode_utf16().chain([0, 0]).collect();
+        assert_eq!(tail, expected);
     }
 
     #[test]

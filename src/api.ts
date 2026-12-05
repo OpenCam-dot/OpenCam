@@ -24,6 +24,7 @@ export interface Settings {
   deleteToRecycleBin: boolean;
   checkUpdates: boolean;
   autoRecovery: boolean;
+  recentFiles: string[];
 
   fps: number;
   captureCursor: boolean;
@@ -54,6 +55,7 @@ export interface Settings {
   recDirectSaveOpenFolder: boolean;
   recDirectSaveDropFrames: boolean;
   recDirectSaveNoTimeLimit: boolean;
+  recCountdownSec: number;
 
   enableUndo: boolean;
   frameTime3digit: boolean;
@@ -309,6 +311,13 @@ export interface FileEntry {
   modifiedMs: number;
 }
 
+export interface RecentItem {
+  path: string;
+  name: string;
+  size: number;
+  modifiedMs: number;
+}
+
 export type FileFilter = [string, string[]];
 
 export type Anim =
@@ -434,6 +443,10 @@ export const api = {
   /** 영상 요약을 하면 남는 프레임 수와 총 시간 */
   summaryPreview: (options: SummaryOptions) =>
     invoke<{ frames: number; totalMs: number }>("summary_preview", { options }),
+  copyFilesToClipboard: (paths: string[]) => invoke<void>("copy_files_to_clipboard", { paths }),
+  recentList: () => invoke<RecentItem[]>("recent_list"),
+  removeRecentFile: (path: string) => invoke<void>("remove_recent_file", { path }),
+  clearRecentFiles: () => invoke<void>("clear_recent_files"),
   pickOpenFiles: () => invoke<string[] | null>("pick_open_files"),
   probeVideo: (path: string) => invoke<VideoInfo>("probe_video", { path }),
   /** 동영상의 한 장면 PNG (구간 고르기용) */

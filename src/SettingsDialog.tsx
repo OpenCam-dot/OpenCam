@@ -147,6 +147,17 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                   <Field label="기본 FPS">
                     <NumInput value={s.fps} min={1} max={100} unit="FPS" label="기본 FPS" onChange={num("fps", 1, 100)} />
                   </Field>
+                  <Field label="시작 카운트다운">
+                    <select
+                      aria-label="녹화 시작 카운트다운"
+                      value={s.recCountdownSec}
+                      onChange={(e) => set("recCountdownSec", Number(e.target.value))}
+                    >
+                      <option value={0}>끄기</option>
+                      <option value={3}>3초</option>
+                      <option value={5}>5초</option>
+                    </select>
+                  </Field>
                   <Field label="최대 녹화 시간">
                     <NumInput
                       value={s.maxRecSec}

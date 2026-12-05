@@ -459,6 +459,72 @@ input[type="range"] {
   color: var(--text);
 }
 
+.recent-list {
+  margin: 18px auto 0;
+  width: min(460px, 100%);
+  text-align: left;
+}
+
+.recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.recent-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.recent-head button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.recent-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.recent-open {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  justify-content: flex-start;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.recent-open:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.recent-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.recent-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
 .ed-busy,
 .ed-toast {
   position: absolute;
@@ -1856,6 +1922,30 @@ input[type="range"]:focus-visible {
 
 .region.ellipse {
   border-radius: 50%;
+}
+
+.draw-tools {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.draw-tools button {
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.draw-tools button.on {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.draw-tools button.on svg {
+  color: #fff;
 }
 
 .draw-canvas {
