@@ -678,6 +678,9 @@ fn set_settings(app: AppHandle, state: State<AppState>, mut settings: Settings) 
     let enable_undo = settings.enable_undo;
     {
         let mut guard = state.settings.lock();
+        // 최근 파일 목록은 저장·열기 때 이쪽에서만 바꾼다. 창이 들고 있던 옛 목록으로 덮으면
+        // 설정 스위치 하나만 눌러도 방금 저장한 파일이 목록에서 사라졌다.
+        settings.recent_files = guard.recent_files.clone();
         settings::save(&settings).map_err(err)?;
         *guard = settings;
     }
@@ -1785,7 +1788,9 @@ fn pick_file(app: AppHandle, filters: Vec<(String, Vec<String>)>) -> Option<Stri
 
 /// 설정 창에서 고치고 있는 값(settings)을 파일로 쓴다. 지금 쓰는 설정은 바꾸지 않는다.
 #[tauri::command]
-fn export_settings(path: String, settings: Settings) -> CmdResult<()> {
+fn export_settings(path: String, mut settings: Settings) -> CmdResult<()> {
+    // 최근 파일 경로는 내 PC에만 의미가 있고 남에게 줄 파일에 들어가면 안 된다
+    settings.recent_files.clear();
     std::fs::write(&path, serde_json::to_string_pretty(&settings).map_err(err)?)
         .map_err(|e| format!("설정 정보를 내보내지 못했습니다!: {e}"))
 }
@@ -2711,11 +2716,13 @@ mod tests {
     fn export_settings_writes_the_given_values() {
         // 설정 창에서 저장하지 않고 고친 값을 내보낸다 (지금 쓰는 설정을 거치지 않는다)
         let path = std::env::temp_dir().join(format!("opencam_export_settings_{}.json", std::process::id()));
-        let s = Settings { fps: 23, ..Settings::default() };
+        let s = Settings { fps: 23, recent_files: vec![r"C:\me\a.gif".into()], ..Settings::default() };
         export_settings(path.to_string_lossy().into_owned(), s).unwrap();
         let back: Settings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(back.fps, 23);
+        // 최근 파일 경로는 내보낸 파일에 넣지 않는다
+        assert!(back.recent_files.is_empty());
     }
 
     #[test]

@@ -109,7 +109,8 @@ export default function Recorder() {
   const bottom = settings?.recToolbarBottom ?? false;
   const recording = status?.recording ?? false;
   // 알림·입력칸·창 고르기가 떠 있으면 전체 화면에서도 툴바를 내려 둔다
-  const pinned = notice !== null || sizeDraft !== null || fpsDraft !== null || windowChoices !== null;
+  // 카운트다운 중에도 툴바를 띄워 둔다 (남은 초는 녹화 단추에만 보인다)
+  const pinned = notice !== null || sizeDraft !== null || fpsDraft !== null || windowChoices !== null || countdown !== null;
   const barVisible = !fullMonitor || barOpen || pinned;
 
   const showNotice = useCallback((m: string) => {
@@ -305,6 +306,10 @@ export default function Recorder() {
   }, []);
 
   useEffect(() => () => cancelCountdown(), [cancelCountdown]);
+  // 다른 길(단축키 등)로 녹화가 시작되면 세던 것은 버린다. 남아 있으면 정지 뒤에 녹화를 또 시작했다.
+  useEffect(() => {
+    if (recording) cancelCountdown();
+  }, [recording, cancelCountdown]);
 
   const beginRecord = useCallback(async () => {
     try {
@@ -339,7 +344,9 @@ export default function Recorder() {
       left -= 1;
       if (left <= 0) {
         cancelCountdown();
-        void beginRecord();
+        // 세는 동안 틀을 닫거나 영역 고르기로 틀이 숨었으면 시작하지 않는다
+        // (숨은 채 녹화가 시작되면 정지 단추가 화면에 없다).
+        void win.isVisible().then((v) => (v ? beginRecord() : undefined));
       } else {
         setCountdown(left);
       }
@@ -1011,7 +1018,7 @@ export default function Recorder() {
         <button className="rec-btn icon ghost" onClick={() => win.minimize()} title="최소화">
           <IconMinus size={18} />
         </button>
-        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => win.close()} title="닫기 (편집 창으로 돌아갑니다)">
+        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelCountdown(); void win.close(); }} title="닫기 (편집 창으로 돌아갑니다)">
           <IconX size={18} />
         </button>
         {/* 틀이 좁으면 툴바 가운데에 자리가 없어서, 알림은 녹화·일시정지 버튼 오른쪽을 덮어 띄운다. 누르면 닫힌다. */}
@@ -1040,21 +1047,9 @@ export default function Recorder() {
         />
       )}
 
-      {countdown !== null && !frameStyle && (
-        <div className="rec-countdown floating" onClick={cancelCountdown} title="누르거나 Esc로 취소">
-          <b>{countdown}</b>
-          <span>Esc 취소</span>
-        </div>
-      )}
-
+      {/* 카운트다운은 녹화 단추에 "N초…"로 보인다. 녹화 구멍 안은 창에서 잘려 나가 아무것도 그려지지 않는다. */}
       {frameStyle && (
         <div className="rec-frame" style={frameStyle}>
-          {countdown !== null && (
-            <div className="rec-countdown" onClick={cancelCountdown} title="누르거나 Esc로 취소">
-              <b>{countdown}</b>
-              <span>Esc 취소</span>
-            </div>
-          )}
           {/* 테두리를 잡고 크기를 바꾼다 */}
           <div className="grip n" onMouseDown={grip("North")} />
           <div className="grip s" onMouseDown={grip("South")} />

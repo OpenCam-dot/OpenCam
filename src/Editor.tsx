@@ -294,8 +294,14 @@ export default function Editor() {
     if (mode && toolDirty.current.size > 0) {
       if (toolApplyRef.current) {
         if (!(await confirmAsk("열린 도구의 편집이 아직 적용되지 않았습니다.\n적용한 뒤 저장할까요?", "적용하고 저장"))) return;
-        toolDirty.current.clear();
-        const ok = await toolApplyRef.current();
+        // 적용이 실패하면 편집이 남아 있으니 "적용 안 함" 표시를 미리 지우지 않는다 (도구가 닫히면 저절로 지워진다)
+        let ok: boolean | void = false;
+        try {
+          ok = await toolApplyRef.current?.();
+        } catch (e) {
+          showToast(errText(e));
+          return;
+        }
         if (ok === false) return;
       } else {
         if (!(await confirmAsk("열린 도구에 적용할 수 없는 변경이 있습니다.\n적용하지 않고 지금 상태로 저장할까요?", "지금 상태로 저장"))) return;
@@ -598,7 +604,9 @@ export default function Editor() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement).tagName;
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+      const saveKey = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s";
+      // 입력칸의 키는 그 칸의 것이지만, 저장(Ctrl+S)은 도구의 굵기·글자 칸에 커서가 있어도 된다
+      if (!saveKey && (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA")) return;
       // 처리 중에는 버튼처럼 단축키도 막는다 (편집이 겹치지 않게)
       const appendAction = appendShortcutAction(appendGuard.current, e);
       if (appendAction !== "allow") {

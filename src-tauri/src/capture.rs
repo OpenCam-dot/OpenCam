@@ -207,7 +207,9 @@ impl Capturer {
             }
         }
         let region = self.region;
-        let mut lost = false;
+        // set_region에서 새 모니터를 못 열어 목록을 비워 둔 경우도 연결을 잃은 것으로 친다.
+        // 아니면 재연결 시각이 매번 지워져 검은 화면만 끝없이 녹화됐다.
+        let mut lost = self.outputs.is_empty();
         for o in &mut self.outputs {
             let Some(part) = o.bounds.intersect(&region) else {
                 continue;

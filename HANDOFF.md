@@ -1,37 +1,27 @@
-갱신: 2026-12-06, Antigravity 담당 (0.2.7 뒤: 버그 수정·성능 최적화·사용성 개선·새 기능 4단계 반영)
+갱신: 2026-12-06, Claude Code 담당 (Antigravity의 0.2.7 뒤 4단계 묶음을 검토·실제 앱 시험하고 찾은 버그 수정)
 
 # 인계
 
-자세한 기록은 [docs/TODO.md](docs/TODO.md).
+자세한 기록은 [docs/TODO.md](docs/TODO.md) 맨 위 두 항목.
 
 ## 끝난 일
 
-- **0.2.7 뒤 4단계 일괄 개선(로컬 main 커밋, 미배포)**:
-  1. **버그 수정 (`47316e6`)**:
-     - 캡처·오디오·돋보기(`capture.rs`, `audio.rs`, `magnifier.rs`): 멈춘 화면 첫 프레임 대기·모니터 재연결 fallback·`SM_SWAPBUTTON` 좌우 버튼·양손 동시 클릭, 오디오 50ms 이하 무음 타이밍 유지(`put_silence`)·5초 마무리 타임아웃(`finish_within`)·장치 복구/비호환 경고 정리, 돋보기 버퍼 초기화.
-     - 설정·가져오기·내보내기·편집 백엔드(`settings.rs`, `import.rs`, `export.rs`, `project.rs`, `lib.rs`): 설정 임시 파일 이름 충돌 방지 및 락 직렬화, 움직이는 AVIF 길이 재계산, 홀수 크기 투명 WebM/MP4 처리, PNG 시퀀스 원자적 저장 및 취소 확인, 크기+회전 단일 undo(`resizeRotate`).
-     - 프론트엔드(`Recorder.tsx`, `CropView.tsx`, `FilterView.tsx`, `ZoomView.tsx`, `DrawView.tsx`, `Editor.tsx`, `SaveDialog.tsx`, `SettingsDialog.tsx`, `ToolsDialogs.tsx`, `Panel.tsx`, `InsertView.tsx`): `openSettings` 창 숨김, `sizeDraft` 유효성·가림·`×` 취소, 툴바 너비 브레이크포인트 및 좁은 폭 정리, 도구 `Esc`/비율/영역/유효범위 수정, `close-requested` 중복 방지, 내보내기·저장·삭제 락, `usePngPreview` Blob URL 정리.
-  2. **성능·메모리 최적화 (`107637b`)**:
-     - `frame_png_from` `/w/<max_w>`, `filter_preview`/`zoom_preview` `max_w` 스케일링, 프론트엔드 `previewMaxW` 버킷 적용.
-     - `DrawView` `scratchRef` 재사용 + 바운딩 박스 합성, `effects::Filter::Blur` 부분 영역(`±3*radius`) 흐림, `capture.rs` HDR 65536 LUT + 직접 RGBA 변환, `recorder.rs` `keep &&` 비교 생략, `project.rs` `map_all`/`apply_filters` 및 `export::prepare` 중복 프레임 공유·연속 `Afterimage` 메모리 파이프라인, `FrameStrip` rAF 스크롤·`loading="lazy"` 제거, `Editor.tsx` `prefixMs` O(1) 누적 시간 계산.
-  3. **사용성 개선 (`ba0b25a`)**:
-     - `thumb_size` 설정 + 편집 창 `소/중/대` 빠른 전환, 저장/`Ctrl+S` 전 열린 도구 미적용 확인 및 적용 후 저장(`applyRef`), `DrawView` `defaultScope`, `FilterView`/`ZoomView` 4모서리 손잡이+이동, `AreaSelector` 실시간 물리 `W × H` 배지, `InsertView` 키보드 단축키(`Delete`, 방향키, `Ctrl+D`, `Ctrl+V`) 및 복제 버튼, `ManageDialog` MP4/WebM/AVIF 미리보기.
-  4. **새 기능 및 문서 갱신**:
-     - `DrawView` 직선·화살표·사각형·타원 도형(채우기·Shift 스냅), 저장 완료 창 Windows `CF_HDROP` 파일 클립보드 복사(`copy_files_to_clipboard`), 녹화 카운트다운(`0/3/5초`, `rec-start-request`, `Esc` 취소), 빈 화면 최근 파일 목록(`RecentList`, 최대 8개 중복 제거).
-- **자동 검증 통과(이번 작업 최종 상태)**:
-  - `npx tsc --noEmit` 통과, `npm test` 67개 통과, `npm run build` 통과, `cargo test` 185개 통과.
-- **0.2.7 이하 기존 이력**: [docs/TODO.md](docs/TODO.md)에 상세 보관.
+- **0.2.7 뒤 4단계 묶음(Antigravity, 로컬 main 커밋 4개, 미배포)**: 버그 수정(`47316e6`), 성능·메모리 최적화(`107637b`), 사용성 개선(`ba0b25a`), 새 기능(`65238ac`: 그리기 도형, 저장 파일 클립보드 복사, 녹화 카운트다운, 최근 파일 목록). 내용은 TODO.md.
+- **그 묶음 검토·시험(Claude Code)**: 개발용 앱을 웹뷰 원격 디버깅으로 켜서 저장·최근 목록·클립보드 복사·도형 그리기·카운트다운·Ctrl+S 적용 후 저장을 눌러 봄. 찾아서 고친 것:
+  - 설정 스위치 하나만 눌러도 최근 파일 목록이 지워지던 것(`set_settings`가 최근 목록은 건드리지 않음). 설정 내보내기에 최근 파일 경로를 넣지 않음.
+  - 카운트다운 큰 숫자가 녹화 구멍 안이라 안 보이던 것(지우고 녹화 단추 "N초…"만, 전체 화면에서도 툴바 유지).
+  - 카운트다운 중 틀을 닫거나 영역 고르기를 열면 숨은 채 녹화가 시작되던 것.
+  - 녹화 중 모니터를 옮기다 새 모니터를 못 열면 검은 화면만 녹화하던 것(`capture.rs`).
+  - 입력칸에 커서가 있으면 Ctrl+S가 안 되던 것, 저장 전 도구 적용이 실패하면 미적용 표시가 먼저 지워지던 것.
+- 검사: tsc, 노드 테스트 67개, `npm run build`, cargo test 185개 통과.
 
 ## 남은 일
 
-- **실제 Windows 앱에서 수동 확인이 필요한 항목**:
-  - 이번 4단계 개선분(캡처 첫 프레임·HDR 색감·오디오 타임아웃·`CF_HDROP` 클립보드 탐색기 붙여넣기·3·2·1 카운트다운·파일 관리 MP4/WebM 미리보기·도형 그리기·최근 파일)의 실제 앱 동작 확인.
-  - 기존 미확인 항목: 소리 장치 응답 없음/변경·긴 녹화 음질, 세로 모니터·다중 배율 모니터 녹화, 복구 동작 및 큰 영상 메모리 경계 등([docs/real-app-checklist.md](docs/real-app-checklist.md) 참고).
-- **이번 범위 밖 대형 기능 후보** ([docs/next-features.md](docs/next-features.md) 참고):
-  - `.ocam` 프로젝트 파일 저장/열기, 전역 단축키 오버레이, 클릭 시 자동 줌, 영어 UI 지원.
-- **기타 참고**:
-  - `AGENTS.md`에 적힌 Rust 테스트 개수(75)는 예전 숫자(현재 185개). 사용자 허락 없이 `AGENTS.md`는 바꾸지 않음.
-  - 원격 저장소 `push` 및 새 버전 릴리스는 사용자 명시 요청 시 진행.
+- **TODO.md "고치지 않고 남긴 것"**: 녹음 마무리 5초 제한, 잔상 필터 메모리 최대 약 1GB, 전체 화면 툴바 넓이 기준 1120px(열기·설정이 늘 ☰ 메뉴로, 의도 확인 필요), 영역 크기 배지 1px 차이, 작은 필터·줌 영역 옮기기, 삽입 개체 방향키 화면 밖, 줌 프레임 바꾸기만 해도 저장 전 확인.
+- **실제 앱에서 아직 손으로 못 본 것**: 실제 녹화(멈춘 화면 1초 끊김 해결, HDR 색감, 소리 5초 제한), 탐색기에 붙여넣기, 파일 관리 MP4/WebM 미리보기. 기존 항목은 [docs/real-app-checklist.md](docs/real-app-checklist.md).
+- **큰 기능 후보** ([docs/next-features.md](docs/next-features.md)): `.ocam` 프로젝트 파일, 전역 단축키 오버레이, 클릭 자동 줌, 영어 화면.
+- `AGENTS.md`의 Rust 테스트 개수(75)는 예전 숫자(지금 185). 사용자 허락 없이 `AGENTS.md`는 바꾸지 않음.
+- 원격 `push`와 새 버전 릴리스는 사용자가 말할 때만.
 
 ## 사용자가 정한 것
 
