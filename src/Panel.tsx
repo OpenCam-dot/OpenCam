@@ -52,31 +52,41 @@ export function useBand(band: Omit<Band, "onChange"> | null, onChange: Band["onC
 }
 
 /** 설정이 바뀌면 잠깐(120ms) 기다렸다가 미리보기 PNG를 받아 Blob URL로 넘긴다. load가 null이면 받지 않는다.
- *  지난 URL은 새 그림으로 바뀐 뒤에 해제되도록 2초 있다가 푼다. deps가 바뀔 때만 다시 받는다. */
+ *  지난 URL은 새 그림으로 바뀐 뒤에 해제하고, 훅이 사라질 때 마지막 URL도 해제한다. deps가 바뀔 때만 다시 받는다. */
 export function usePngPreview(
   load: (() => Promise<ArrayBuffer>) | null,
   onUrl: (url: string) => void,
   onError: (msg: string) => void,
   deps: unknown[],
 ) {
+  const prevUrl = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      if (prevUrl.current) {
+        URL.revokeObjectURL(prevUrl.current);
+        prevUrl.current = null;
+      }
+    };
+  }, []);
   useEffect(() => {
     if (!load) return;
-    let url: string | null = null;
     let alive = true;
     const t = window.setTimeout(async () => {
       try {
         const buf = await load();
         if (!alive) return;
-        url = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
-        onUrl(url);
+        const next = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+        const old = prevUrl.current;
+        prevUrl.current = next;
+        onUrl(next);
+        if (old) URL.revokeObjectURL(old);
       } catch (e) {
-        onError(errText(e));
+        if (alive) onError(errText(e));
       }
     }, 120);
     return () => {
       alive = false;
       window.clearTimeout(t);
-      if (url) window.setTimeout(() => URL.revokeObjectURL(url!), 2000);
     };
   }, deps);
 }

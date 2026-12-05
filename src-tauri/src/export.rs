@@ -1049,13 +1049,17 @@ fn quantize_shared(frames: &[Frame], quality: u8) -> Result<(Vec<u8>, Vec<u8>, V
         Ok(attr.new_image(px, f.width as usize, f.height as usize, 0.0)?)
     };
     for f in frames {
+        check_cancel()?;
         hist.add_image(&attr, &mut to_img(f)?)?;
     }
     let mut res = hist.quantize(&attr)?;
     res.set_dithering_level(1.0)?;
     let mapped = frames
         .par_iter()
-        .map_init(|| res.clone(), |res, f| -> Result<_> { Ok(res.remapped(&mut to_img(f)?)?) })
+        .map_init(|| res.clone(), |res, f| -> Result<_> {
+            check_cancel()?;
+            Ok(res.remapped(&mut to_img(f)?)?)
+        })
         .collect::<Result<Vec<_>>>()?;
     // 파일에는 팔레트가 하나만 들어간다. 그런데 색 번호를 매길 때마다 팔레트가 조금씩 다듬어져
     // 프레임마다 팔레트가 다를 수 있다. 마지막 프레임 것을 쓰되, 팔레트가 다른 프레임은
@@ -1268,10 +1272,18 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
     // 프레임마다 시간이 달라서, 고정 FPS로 맞춰 같은 화면을 반복해서 넣는다
     let (fps_num, fps_den) = video_rate(frames.iter().map(|f| f.delay_ms));
     let q = quality.min(100) as f32;
+    // MP4는 투명을 못 쓴다: "다른 색으로 바꾸기"가 켜져 있으면 그 색, 아니면 검정 위에 합성
+    let matte = matches!(format, Format::Mp4 | Format::Avif)
+        .then(|| if s.mp4_replace_transparent { bgr(s.transparent_replace_color) } else { [0, 0, 0] });
+    // 홀수 크기 WebM(yuva420p)에서 기본 검은 테두리가 남지 않게 투명으로 채운다
+    let pad = match matte {
+        Some([r, g, b]) => format!("pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=#{r:02x}{g:02x}{b:02x}"),
+        None => "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=black@0".into(),
+    };
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
         .args(["-s", &format!("{w}x{h}"), "-r", &format!("{fps_num}/{fps_den}"), "-i", "-"])
         // yuv420p는 가로·세로가 짝수여야 한다
-        .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
+        .args(["-vf", &pad]);
     match format {
         Format::Mp4 => {
             let crf = (51.0 - q * 0.4).round() as u32; // 화질 80 → crf 19
@@ -1305,11 +1317,8 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
             return Err(anyhow::Error::new(e).context("ffmpeg 실행 실패"));
         }
     };
-    // MP4는 투명을 못 쓴다: "다른 색으로 바꾸기"가 켜져 있으면 그 색, 아니면 검정 위에 합성
     // 저장을 취소해서 도중에 멈췄나
     let mut stopped = false;
-    let matte = matches!(format, Format::Mp4 | Format::Avif)
-        .then(|| if s.mp4_replace_transparent { bgr(s.transparent_replace_color) } else { [0, 0, 0] });
     {
         let mut stdin = BufWriter::new(child.stdin.take().unwrap());
         let mut written = 0u64; // 지금까지 넣은 출력 프레임 수
@@ -1541,15 +1550,43 @@ pub fn planned_paths(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Set
 }
 
 fn png_sequence(frames: &[Frame], path: &Path, progress: Progress) -> Result<Vec<PathBuf>> {
+    png_sequence_with(frames, path, progress, check_cancel)
+}
+
+fn png_sequence_with(
+    frames: &[Frame],
+    path: &Path,
+    progress: Progress,
+    check: impl Fn() -> Result<()> + Sync,
+) -> Result<Vec<PathBuf>> {
+    static NEXT_PNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let paths = png_sequence_paths(path, frames.len());
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let n = NEXT_PNG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = dir.join(format!(".opencam_png_saving_{}_{n}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let temps: Vec<PathBuf> = paths.iter().map(|p| tmp_dir.join(p.file_name().unwrap())).collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
-    frames.par_iter().zip(paths.par_iter()).try_for_each(|(f, p)| -> Result<()> {
-        check_cancel()?;
+    let write_res = frames.par_iter().zip(temps.par_iter()).try_for_each(|(f, p)| -> Result<()> {
+        check()?;
         write_png(p, f.width, f.height, &f.rgba())?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         progress(n as f32 / frames.len() as f32, "PNG 저장 중");
         Ok(())
-    })?;
+    });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+    for (src, dst) in temps.iter().zip(paths.iter()) {
+        if let Err(e) = std::fs::rename(src, dst) {
+            if let Err(ce) = std::fs::copy(src, dst) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(anyhow::Error::new(ce).context(format!("{}에 저장할 수 없습니다 ({e})", dst.display())));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(paths)
 }
 
@@ -2616,5 +2653,47 @@ mod tests {
     fn file_name_rule() {
         assert!(file_name_from_rule("a_%Y").starts_with("a_20"));
         assert_eq!(file_name_from_rule("x:y"), "x_y");
+    }
+
+    #[test]
+    fn cancelled_png_sequence_leaves_no_files() {
+        let dir = std::env::temp_dir().join(format!("opencam_png_cancel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let res = png_sequence_with(&frames(4, 100), &dir.join("out.png"), &|_, _| {}, || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1 {
+                bail!(CANCEL_MESSAGE);
+            }
+            Ok(())
+        });
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn odd_transparent_webm_keeps_transparent_edge_if_ffmpeg() {
+        if find_ffmpeg().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("opencam_webm_odd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fr = vec![Frame::from_rgba(3, 3, &[0, 0, 0, 0].repeat(9), 100)];
+        let p = dir.join("odd.webm");
+        export(&fr, &p, &opts(Format::Webm), &Settings::default(), &|_, _| {}).unwrap();
+        // 디코드해서 오른쪽·아래 패딩 픽셀(3, 3)의 알파가 0인지 확인한다
+        let out = ffmpeg()
+            .unwrap()
+            .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
+            .arg(&p)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 4 * 4 * 4);
+        assert_eq!(out.stdout[3 * 4 + 3], 0);
+        assert_eq!(out.stdout[(3 * 4 + 3) * 4 + 3], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

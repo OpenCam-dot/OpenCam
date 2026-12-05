@@ -251,14 +251,25 @@ pub fn load() -> Settings {
 }
 
 pub fn save(s: &Settings) -> anyhow::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let p = settings_path();
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // 옆에 다 쓴 뒤 바꿔 넣는다. 바로 덮어쓰면 쓰는 도중에 프로그램이 꺼졌을 때 반쯤 쓴 파일이 남아
-    // 다음에 켤 때 모든 설정이 기본값으로 돌아갔다.
-    let tmp = p.with_extension("json.tmp");
+    // 다음에 켤 때 모든 설정이 기본값으로 돌아갔다. 동시 호출이 겹치지 않게 고유한 임시 이름을 쓴다.
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_file_name(format!("settings.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(s)?)?;
-    std::fs::rename(&tmp, &p)?;
+    for i in 0..5 {
+        match std::fs::rename(&tmp, &p) {
+            Ok(()) => return Ok(()),
+            Err(_) if i < 4 => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
+    }
     Ok(())
 }

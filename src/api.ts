@@ -363,6 +363,7 @@ export type EditOp =
   | { op: "crop"; x: number; y: number; w: number; h: number }
   | { op: "resize"; w: number; h: number; smooth: boolean }
   | { op: "rotate"; r: Rotate }
+  | { op: "resizeRotate"; w: number | null; h: number | null; smooth: boolean; r: Rotate | null }
   | { op: "undo" }
   | { op: "redo" }
   | { op: "restoreInitial" }

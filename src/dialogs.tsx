@@ -317,8 +317,8 @@ export function ResizeDialog({
   width: number;
   height: number;
   onClose: () => void;
-  /** 크기 바꾸기 → 회전 순서로 실행할 편집들 */
-  onApply: (ops: EditOp[]) => void;
+  /** 크기 바꾸기와 회전을 한 번에 실행할 편집 */
+  onApply: (op: EditOp) => void;
 }) {
   const [w, setW] = useState(width);
   const [h, setH] = useState(height);
@@ -354,22 +354,29 @@ export function ResizeDialog({
     flipV: "상하 뒤집기",
   };
 
-  const ops: EditOp[] = [];
-  if (resized) ops.push({ op: "resize", w: rw, h: rh, smooth });
-  if (turn !== "none") ops.push({ op: "rotate", r: turn });
+  const hasChange = resized || turn !== "none";
+  const apply = () =>
+    hasChange &&
+    onApply({
+      op: "resizeRotate",
+      w: resized ? rw : null,
+      h: resized ? rh : null,
+      smooth,
+      r: turn === "none" ? null : turn,
+    });
 
   return (
     <Modal
       title="크기 · 회전"
       desc="크기와 회전을 정한 뒤 실행하면 한꺼번에 바뀝니다. 미리보기에는 실행 전까지 원래 모습이 보입니다."
       onClose={onClose}
-      onOk={() => ops.length && onApply(ops)}
+      onOk={apply}
       okText="바꾸기"
-      dirty={ops.length > 0}
-      disabledReason={!valid ? "가로·세로는 1~16384px 사이로 입력하세요" : ops.length === 0 ? "크기나 회전을 바꾸세요" : null}
+      dirty={hasChange}
+      disabledReason={!valid ? "가로·세로는 1~16384px 사이로 입력하세요" : !hasChange ? "크기나 회전을 바꾸세요" : null}
       target="전체 프레임에 적용"
       summary={
-        ops.length > 0 && (
+        hasChange && (
           <>
             {width} × {height} → <b>{swap ? `${rh} × ${rw}` : `${rw} × ${rh}`}</b>
             {turn !== "none" && ` · ${turnName[turn]}`}

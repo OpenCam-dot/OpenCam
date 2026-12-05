@@ -115,7 +115,10 @@ export function CollageDialog({
     return { w: width, h: height };
   }, [baseSize, current, useCurrent, cols, rows, gap, margin, width, height]);
   const clips = (useCurrent && current ? 1 : 0) + paths.length;
-  const valid = clips >= 1 && canvas.w >= 2 && canvas.h >= 2 && canvas.w <= 8192 && canvas.h <= 8192;
+  const marginVal = Math.max(0, Math.round(margin) || 0);
+  const gapVal = Math.max(0, Math.round(gap) || 0);
+  const roomOk = 2 * marginVal + (cols - 1) * gapVal + cols <= canvas.w && 2 * marginVal + (rows - 1) * gapVal + rows <= canvas.h;
+  const valid = clips >= 1 && canvas.w >= 2 && canvas.h >= 2 && canvas.w <= 8192 && canvas.h <= 8192 && roomOk;
 
   const add = async () => {
     const picked = await api.pickOpenFiles();
@@ -205,6 +208,7 @@ export function CollageDialog({
         <NumField label="가장자리 여백" value={margin} min={0} suffix="px" onChange={setMargin} />
         <NumField label="둥글기" value={roundness} min={0} suffix="px" onChange={setRoundness} />
       </div>
+      {!roomOk && <p className="warn">가장자리 여백과 선 폭이 캔버스보다 커서 칸을 넣을 자리가 없습니다.</p>}
       <div className="row">
         <label className="field">
           <span>배경 색상</span>

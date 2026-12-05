@@ -285,8 +285,12 @@ function render(it: Item): HTMLCanvasElement | null {
     return transform(c, c.width, c.height, 100, it.rotate);
   }
   if (it.kind === "sticker") {
-    const c = renderText(it.text, { ...it.style, font: "Segoe UI Emoji", outlineOn: false, bold: false, italic: false }, true);
-    return transform(c, c.width, c.height, it.scale, it.rotate);
+    const c = renderText(
+      it.text,
+      { ...it.style, size: Math.max(8, Math.round((it.style.size * it.scale) / 100)), font: "Segoe UI Emoji", outlineOn: false, bold: false, italic: false },
+      true,
+    );
+    return transform(c, c.width, c.height, 100, it.rotate);
   }
   const c = renderBubble(it);
   return transform(c, c.width, c.height, 100, it.rotate);

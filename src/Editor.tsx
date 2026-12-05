@@ -133,6 +133,8 @@ export default function Editor() {
   const [band, setBand] = useState<Band | null>(null);
   const [busy, setBusy] = useState(false);
   const appendGuard = useRef(createAppendGuard());
+  const saveWorkingRef = useRef(false);
+  const closingRef = useRef(false);
   const [busyText, setBusyText] = useState("처리 중…");
   const [importReq, setImportReq] = useState<ImportRequest>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -295,30 +297,41 @@ export default function Editor() {
       return;
     if (blockWhileAppending()) return;
     setView(EMPTY);
+    setModeRaw(null);
+    setSavedFileDeleted(false);
     setDialog(null);
     await api.showRecorder();
   }, [view, askDiscard, blockWhileAppending]);
 
   useEffect(() => {
     const un = listen("close-requested", async () => {
-      // 녹화 틀에서 설정만 열었던 경우
-      if (fromRecorder.current && view.frames.length === 0) {
-        setDialog(null);
-        returnToRecorderIfCancelled();
-        return;
+      if (closingRef.current) return;
+      closingRef.current = true;
+      try {
+        // 녹화 틀에서 설정만 열었던 경우
+        if (fromRecorder.current && view.frames.length === 0) {
+          setDialog(null);
+          returnToRecorderIfCancelled();
+          return;
+        }
+        if (busy || blocksProjectChange(appendGuard.current) || saveWorkingRef.current) {
+          if (!(await confirmAsk("진행 중인 작업이 있습니다. 정말 프로그램을 끝낼까요?", "끝내기"))) return;
+        }
+        if (!(await discardToolChanges())) return;
+        if (
+          askDiscard &&
+          !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 끝낼까요?", "버리고 끝내기"))
+        )
+          return;
+        await api.quitApp();
+      } finally {
+        closingRef.current = false;
       }
-      if (!(await discardToolChanges())) return;
-      if (
-        askDiscard &&
-        !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 끝낼까요?", "버리고 끝내기"))
-      )
-        return;
-      await api.quitApp();
     });
     return () => {
       un.then((f) => f());
     };
-  }, [view, askDiscard]);
+  }, [view, askDiscard, busy]);
 
   const applyView = useCallback((v: ProjectView) => {
     setView(v);
@@ -332,14 +345,17 @@ export default function Editor() {
 
   /** 편집을 실행하고 결과로 화면을 갱신한다 */
   const exec = useCallback(
-    async (task: () => Promise<ProjectView>) => {
-      if (blockWhileAppending()) return;
+    async (task: () => Promise<ProjectView>): Promise<boolean> => {
+      if (blockWhileAppending()) return false;
       setBusy(true);
+      setBusyText("처리 중…");
       setPlaying(false);
       try {
         applyView(await task());
+        return true;
       } catch (e) {
         showToast(errText(e));
+        return false;
       } finally {
         setBusy(false);
         setBusyText("처리 중…");
@@ -534,8 +550,10 @@ export default function Editor() {
     else if (v === "copy")
       // 편집 안에서 붙여넣을 프레임으로 기억하고, 지금 프레임은 다른 프로그램에 붙여넣게 클립보드에도
       run({ op: "copy", sel: target })
-        .then(() => api.copyFrameImage(current))
-        .then(() => showToast(`${target.length}장 복사 (지금 프레임은 클립보드에도 복사되었습니다)`))
+        .then((ok) => {
+          if (!ok) return;
+          return api.copyFrameImage(current).then(() => showToast(`${target.length}장 복사 (지금 프레임은 클립보드에도 복사되었습니다)`));
+        })
         .catch((e) => showToast(errText(e)));
     else if (v === "cut") run({ op: "cut", sel: target });
     else if (v === "paste") run({ op: "paste", at: current + 1 });
@@ -732,15 +750,15 @@ export default function Editor() {
           <span className="lbl-wide">파일 관리</span>
         </button>
         <span className="sep" />
-        <button className="ghost icon" disabled={empty || !view.canUndo || busy} onClick={() => run({ op: "undo" })} title="되돌리기 (Ctrl+Z)">
+        <button className="ghost icon" disabled={empty || !view.canUndo || busy || mode !== null} onClick={() => run({ op: "undo" })} title="되돌리기 (Ctrl+Z)">
           <IconArrowBackUp size={18} />
         </button>
-        <button className="ghost icon" disabled={empty || !view.canRedo || busy} onClick={() => run({ op: "redo" })} title="다시 실행 (Ctrl+Y)">
+        <button className="ghost icon" disabled={empty || !view.canRedo || busy || mode !== null} onClick={() => run({ op: "redo" })} title="다시 실행 (Ctrl+Y)">
           <IconArrowForwardUp size={18} />
         </button>
         <button
           className="ghost icon"
-          disabled={empty || busy}
+          disabled={empty || busy || mode !== null}
           onClick={async () => (await confirmAsk("처음 상태로 되돌릴까요?")) && run({ op: "restoreInitial" })}
           title="처음 상태로"
         >
@@ -751,7 +769,7 @@ export default function Editor() {
           <button
             key={v}
             className="ghost"
-            disabled={empty || busy}
+            disabled={empty || busy || mode !== null}
             onClick={() => frameAction(v)}
             title={v === "saveImage" && sel.length > 1 ? "선택한 프레임을 이미지로 내보내기 (Ctrl+Shift+E)" : key ? `${label} (${key})` : label}
           >
@@ -976,34 +994,34 @@ export default function Editor() {
 
           {!empty && (
             <div className="ed-ops">
-              <button className="ghost" disabled={busy} onClick={() => run({ op: "delete", sel: target })} title="삭제 (Delete)">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => run({ op: "delete", sel: target })} title="삭제 (Delete)">
                 <IconTrash size={18} /><span className="lbl">삭제</span>
               </button>
-              <button className="ghost" disabled={busy || sel.length === 0} onClick={() => run({ op: "deleteUnselected", sel })} title="선택하지 않은 프레임 삭제">
+              <button className="ghost" disabled={busy || mode !== null || sel.length === 0} onClick={() => run({ op: "deleteUnselected", sel })} title="선택하지 않은 프레임 삭제">
                 <IconTrashX size={18} /><span className="lbl">선택 외 삭제</span>
               </button>
-              <button className="ghost" disabled={busy} onClick={() => setDialog("cut")} title="구간만 남기기 (X)">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => setDialog("cut")} title="구간만 남기기 (X)">
                 <IconScissors size={18} /><span className="lbl">구간 잘라내기</span>
               </button>
-              <button className="ghost" disabled={busy} onClick={() => setDialog("delay")} title="프레임 시간 설정">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => setDialog("delay")} title="프레임 시간 설정">
                 <IconClock size={18} /><span className="lbl">시간</span>
               </button>
               <span className="ed-speed" title="모든(선택) 프레임 속도">
                 <IconGauge size={18} /><span className="lbl">속도</span>
-                <button className="ghost icon" disabled={busy} onClick={() => run({ op: "scaleSpeed", sel, factor: 1.1 })} title="10% 느리게">
+                <button className="ghost icon" disabled={busy || mode !== null} onClick={() => run({ op: "scaleSpeed", sel, factor: 1.1 })} title="10% 느리게">
                   <IconMinus size={16} />
                 </button>
-                <button className="ghost icon" disabled={busy} onClick={() => run({ op: "scaleSpeed", sel, factor: 1 / 1.1 })} title="10% 빠르게">
+                <button className="ghost icon" disabled={busy || mode !== null} onClick={() => run({ op: "scaleSpeed", sel, factor: 1 / 1.1 })} title="10% 빠르게">
                   <IconPlus size={16} />
                 </button>
               </span>
-              <button className="ghost" disabled={busy} onClick={() => run({ op: "reverse", sel })} title="선택 구간(없으면 전체)을 거꾸로">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => run({ op: "reverse", sel })} title="선택 구간(없으면 전체)을 거꾸로">
                 <IconArrowsLeftRight size={18} /><span className="lbl">역재생</span>
               </button>
-              <button className="ghost" disabled={busy} onClick={() => run({ op: "yoyo", sel })} title="역재생 프레임을 뒤에 붙이기">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => run({ op: "yoyo", sel })} title="역재생 프레임을 뒤에 붙이기">
                 <IconRepeat size={18} /><span className="lbl">왕복</span>
               </button>
-              <button className="ghost" disabled={busy || sel.length < 2} onClick={() => run({ op: "merge", sel })} title="선택 프레임을 하나로">
+              <button className="ghost" disabled={busy || mode !== null || sel.length < 2} onClick={() => run({ op: "merge", sel })} title="선택 프레임을 하나로">
                 <IconStack2 size={18} /><span className="lbl">합치기</span>
               </button>
               <span className="grow" />
@@ -1049,9 +1067,9 @@ export default function Editor() {
             width={cur.width}
             height={cur.height}
             onClose={() => setDialog(null)}
-            onApply={async (ops) => {
+            onApply={(op) => {
               setDialog(null);
-              for (const op of ops) await run(op);
+              void run(op);
             }}
           />
         </ModalInPanel.Provider>
@@ -1084,6 +1102,9 @@ export default function Editor() {
           settings={settings}
           frames={frames}
           onClose={() => setDialog(null)}
+          onSavingChange={(v) => {
+            saveWorkingRef.current = v;
+          }}
           onSaved={() => {
             dirtyBeforeSave.current = view.dirty || savedFileDeleted;
             setSavedFileDeleted(false);
@@ -1093,6 +1114,8 @@ export default function Editor() {
           onNewRecording={async () => {
             if (blockWhileAppending()) return;
             setView(EMPTY);
+            setModeRaw(null);
+            setSavedFileDeleted(false);
             setDialog(null);
             await api.showRecorder();
           }}
@@ -1208,12 +1231,17 @@ export default function Editor() {
           onClose={() => setDialog(null)}
           onExport={async (dir, prefix, format, openAfter) => {
             setDialog(null);
+            setBusy(true);
+            setBusyText("이미지 내보내는 중…");
             try {
               const n = await api.exportFrames(target, dir, prefix, format);
               showToast(`${n}장을 내보냈습니다`);
               if (openAfter) await api.revealFile(dir);
             } catch (e) {
               showToast(errText(e));
+            } finally {
+              setBusy(false);
+              setBusyText("처리 중…");
             }
           }}
         />

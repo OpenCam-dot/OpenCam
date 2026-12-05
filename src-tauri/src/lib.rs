@@ -673,10 +673,14 @@ fn set_settings(app: AppHandle, state: State<AppState>, mut settings: Settings) 
     // 소리는 바로 저장하는 MP4에만 들어간다. MP4 저장을 끄면 소리 넣기도 같이 꺼 둔다
     // (나중에 MP4 저장만 켰는데 소리가 말없이 들어가는 일이 없게).
     settings.rec_direct_save_audio &= settings.rec_direct_save;
-    settings::save(&settings).map_err(err)?;
-    state.project.lock().set_undo_enabled(settings.enable_undo);
     let on_top = settings.always_on_top;
-    *state.settings.lock() = settings;
+    let enable_undo = settings.enable_undo;
+    {
+        let mut guard = state.settings.lock();
+        settings::save(&settings).map_err(err)?;
+        *guard = settings;
+    }
+    state.project.lock().set_undo_enabled(enable_undo);
     if let Ok(r) = recorder_window(&app) {
         let _ = r.set_always_on_top(on_top);
     }
@@ -850,6 +854,7 @@ enum EditOp {
     Crop { x: u32, y: u32, w: u32, h: u32 },
     Resize { w: u32, h: u32, smooth: bool },
     Rotate { r: Rotate },
+    ResizeRotate { w: Option<u32>, h: Option<u32>, smooth: bool, r: Option<Rotate> },
     Undo,
     Redo,
     RestoreInitial,
@@ -900,6 +905,7 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             EditOp::Crop { x, y, w, h } => p.crop(x, y, w, h),
             EditOp::Resize { w, h, smooth } => p.resize(w, h, smooth),
             EditOp::Rotate { r } => p.rotate(r),
+            EditOp::ResizeRotate { w, h, smooth, r } => p.resize_rotate(w, h, smooth, r),
             EditOp::Undo => {
                 if !p.undo() {
                     message = Some("되돌릴 작업이 없습니다".into());

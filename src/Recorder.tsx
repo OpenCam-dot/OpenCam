@@ -169,7 +169,9 @@ export default function Recorder() {
     api.getFullCapture().then(setFullMonitor);
     const un = [
       listen<RecStatus>("rec-status", (e) => setStatus(e.payload)),
-      listen<string>("notice", (e) => showNotice(e.payload)),
+      listen<string>("notice", (e) => {
+        void win.isVisible().then((v) => v && showNotice(e.payload));
+      }),
       listen("settings-changed", () => api.getSettings().then(setSettings)),
     ];
     return () => un.forEach((p) => p.then((f) => f()));
@@ -237,22 +239,6 @@ export default function Recorder() {
     setFullMonitor(null);
   }, [fullMonitor]);
 
-  /** 구멍 크기를 w×h(물리 픽셀)로 맞춘다. 틀이 툴바보다 좁으면 창은 툴바 너비로 두고 틀만 좁게. */
-  const setHoleSize = useCallback(
-    async (w: number, h: number) => {
-      if (!layout) return;
-      await disableFull();
-      const { t, b, dpr } = layout;
-      const frameW = Math.max(16, Math.round(w)) + 2 * b;
-      const minTb = Math.round(MIN_TOOLBAR * dpr);
-      frameOverride.current = frameW < minTb ? frameW : null;
-      await win.setSize(new PhysicalSize(Math.max(frameW, minTb), Math.max(16, Math.round(h)) + t + 2 * b));
-      // 창 크기가 그대로면 크기 바뀜 알림이 안 오므로 직접 다시 계산
-      await relayout();
-    },
-    [layout, relayout, disableFull],
-  );
-
   /** 구멍의 화면 위치를 (x, y)로 맞춘다 */
   const setHolePos = useCallback(
     async (x: number, y: number) => {
@@ -266,6 +252,28 @@ export default function Recorder() {
       await win.setPosition(new PhysicalPosition(Math.round(x - b), Math.round(y - (bottom ? b : t + b))));
     },
     [layout, bottom],
+  );
+
+  /** 구멍 크기를 w×h(물리 픽셀)로 맞춘다. 틀이 툴바보다 좁으면 창은 툴바 너비로 두고 틀만 좁게. */
+  const setHoleSize = useCallback(
+    async (w: number, h: number) => {
+      if (!layout) return;
+      const wasFull = fullRef.current;
+      await disableFull();
+      const { t, b, dpr } = layout;
+      const nw = Math.max(16, Math.round(w));
+      const nh = Math.max(16, Math.round(h));
+      const frameW = nw + 2 * b;
+      const minTb = Math.round(MIN_TOOLBAR * dpr);
+      frameOverride.current = frameW < minTb ? frameW : null;
+      await win.setSize(new PhysicalSize(Math.max(frameW, minTb), nh + t + 2 * b));
+      if (wasFull) {
+        await setHolePos(wasFull.x + Math.floor((wasFull.w - nw) / 2), wasFull.y + Math.floor((wasFull.h - nh) / 2));
+      }
+      // 창 크기가 그대로면 크기 바뀜 알림이 안 오므로 직접 다시 계산
+      await relayout();
+    },
+    [layout, relayout, disableFull, setHolePos],
   );
 
   const saveSettings = useCallback(
@@ -557,6 +565,7 @@ export default function Recorder() {
   };
 
   const openSettings = async () => {
+    await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
     await main?.setFocus();
@@ -587,14 +596,12 @@ export default function Recorder() {
   };
   const state = recording ? (status?.paused ? "paused" : "recording") : "idle";
   // 툴바 너비에 따라 단계적으로 줄인다. (기준은 각 단계 버튼들이 다 들어가는 너비)
-  //  1080 이상: 모두 / 760 이상: 열기, 설정은 ☰ 메뉴로 (MP4 저장·녹음·커서 스위치는 남는 자리만큼 보인다)
-  //  640 이상: 단축키 글자를 빼고 영역은 아이콘만 / 그보다 좁으면: 영역·FPS 모두 아이콘 버튼
-  //  (이 경계가 560이었을 때는 560~620에서 영역·FPS 칸이 넓어지며 MP4 저장 스위치가 밀려나 안 보였다.
-  //   더 좁은 540에서는 보이는데 넓히면 사라졌다. 스위치가 다시 들어가는 640부터 넓은 칸을 쓴다.)
+  //  1120 이상: 모두 / 820 이상: 열기, 설정은 ☰ 메뉴로 (MP4 저장·녹음·커서 스위치는 남는 자리만큼 보인다)
+  //  620 이상: 단축키 글자를 빼고 영역은 아이콘만 / 그보다 좁으면: 영역·FPS 모두 아이콘 버튼
   const barW = css(layout.bar.w);
-  const wide = barW >= 1080;
-  const withHotkey = barW >= 760;
-  const small = barW >= 640;
+  const wide = barW >= 1120;
+  const withHotkey = barW >= 820;
+  const small = barW >= 620;
   // 되돌리기 단추 글자는 조금 더 좁을 때까지 보여 준다 (작게 드래그한 영역에서도 알아보게)
   const restoreText = barW >= 480;
   const captureSize = fullMonitor ?? hole;
@@ -657,6 +664,7 @@ export default function Recorder() {
   );
   const fpsSelect = (
     <select
+      className="fps-narrow"
       value={FPS_LIST.includes(settings.fps) ? settings.fps : "custom"}
       onChange={(e) => {
         if (e.target.value === "custom") return setFpsDraft(String(settings.fps));
@@ -717,7 +725,8 @@ export default function Recorder() {
     const w = parseInt(sizeDraft.w, 10);
     const h = parseInt(sizeDraft.h, 10);
     setSizeDraft(null);
-    if (w > 0 && h > 0) setHoleSize(w, h);
+    if (w >= 16 && h >= 16) setHoleSize(w, h);
+    else showNotice("가로·세로는 16 이상의 숫자로 입력해 주세요");
   };
 
   return (
@@ -798,13 +807,14 @@ export default function Recorder() {
             </span>
           ) : (
             <>
-              {small && <span className="rec-sep" />}
-              {pick(
-                <IconMarquee2 size={16} />,
-                `녹화할 곳·해상도 정하기 (지금: ${fullMonitor ? "전체 화면, " : ""}${captureSize.w} × ${captureSize.h})`,
-                !withHotkey,
-                areaSelect,
-              )}
+              {small && !sizeDraft && <span className="rec-sep" />}
+              {!sizeDraft &&
+                pick(
+                  <IconMarquee2 size={16} />,
+                  `녹화할 곳·해상도 정하기 (지금: ${fullMonitor ? "전체 화면, " : ""}${captureSize.w} × ${captureSize.h})`,
+                  !withHotkey,
+                  areaSelect,
+                )}
               {sizeDraft && (
                 <span className="rec-size" title="녹화 영역 크기 (Enter로 적용, Esc로 취소)">
                   <input
@@ -828,29 +838,47 @@ export default function Recorder() {
                   <button className="rec-btn icon small" onClick={commitSize} title="적용">
                     <IconCheck size={14} />
                   </button>
+                  <button className="rec-btn icon small" onClick={() => setSizeDraft(null)} title="취소 (Esc)">
+                    <IconX size={14} />
+                  </button>
                 </span>
               )}
-              {fpsDraft !== null ? (
-                <span className="rec-size" title="FPS (1~100), Enter로 적용, Esc로 취소">
-                  <input
-                    autoFocus
-                    value={fpsDraft}
-                    onChange={(e) => setFpsDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") setFpsDraft(null);
-                      if (e.key !== "Enter") return;
-                      const fps = Math.round(Number(fpsDraft));
-                      setFpsDraft(null);
-                      if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
-                      else showNotice("FPS는 1~100 사이로 입력해 주세요");
-                    }}
-                    onBlur={() => setFpsDraft(null)}
-                  />
-                  FPS
-                </span>
-              ) : (
-                pick(<IconGauge size={16} />, `초당 프레임 수 ${settings.fps} FPS`, !small, fpsSelect, false)
-              )}
+              {!sizeDraft &&
+                (fpsDraft !== null ? (
+                  <span className="rec-size" title="FPS (1~100), Enter로 적용, Esc로 취소">
+                    <input
+                      autoFocus
+                      value={fpsDraft}
+                      onChange={(e) => setFpsDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setFpsDraft(null);
+                        if (e.key !== "Enter") return;
+                        const fps = Math.round(Number(fpsDraft));
+                        setFpsDraft(null);
+                        if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
+                        else showNotice("FPS는 1~100 사이로 입력해 주세요");
+                      }}
+                    />
+                    FPS
+                    <button
+                      className="rec-btn icon small"
+                      onClick={() => {
+                        const fps = Math.round(Number(fpsDraft));
+                        setFpsDraft(null);
+                        if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
+                        else showNotice("FPS는 1~100 사이로 입력해 주세요");
+                      }}
+                      title="적용"
+                    >
+                      <IconCheck size={14} />
+                    </button>
+                    <button className="rec-btn icon small" onClick={() => setFpsDraft(null)} title="취소 (Esc)">
+                      <IconX size={14} />
+                    </button>
+                  </span>
+                ) : (
+                  pick(<IconGauge size={16} />, `초당 프레임 수 ${settings.fps} FPS`, !small, fpsSelect, false)
+                ))}
             </>
           )}
 

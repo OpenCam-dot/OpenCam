@@ -166,7 +166,16 @@ impl Capturer {
         let covered = self.outputs.iter().filter(|o| o.bounds.intersect(&region).is_some()).count();
         let needed = monitors()?.iter().filter(|m| m.intersect(&region).is_some()).count();
         if covered != needed {
-            *self = Capturer::new(region)?;
+            if let Ok(fresh) = Capturer::new(region) {
+                *self = fresh;
+                return Ok(());
+            }
+            // 모니터 구성 변경 직후 등 일시적으로 못 열면 grab()의 10초 재연결에 맡긴다.
+            self.region = region;
+            self.canvas.resize((region.w * region.h * 4) as usize, 0);
+            self.canvas.fill(0);
+            self.outputs.clear();
+            self.lost_since = Some(std::time::Instant::now());
         } else {
             self.region = region;
             // 새 자리의 그림은 이미 받아 둔 화면에서 다시 떠 온다. 예전에는 새 화면이 올 때까지 기다리게 해서,
@@ -222,7 +231,7 @@ impl Capturer {
                 let force = first && std::time::Instant::now() >= deadline;
                 let timeout = if first { 100 } else { 0 };
                 match o.acquire(timeout, force, &region, &part, &mut self.canvas) {
-                    Ok(copied) => o.got_first |= copied,
+                    Ok(copied) => o.got_first |= copied || force,
                     Err(e) => {
                         // 접근 권한을 잃으면(해상도 변경, UAC 화면 등) 다시 연다
                         let code = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
@@ -331,11 +340,14 @@ impl Output {
             let mut res: Option<IDXGIResource> = None;
             dup.AcquireNextFrame(timeout, &mut info, &mut res)?;
             let result = (|| -> Result<bool> {
-                // 커서만 움직였을 때는 화면 이미지가 바뀌지 않았다
-                if info.LastPresentTime == 0 && !force {
+                // 커서만 움직였을 때는 화면 이미지가 바뀌지 않았다 (force여도 자원 없으면 건너뛴다)
+                if info.LastPresentTime == 0 && (!force || res.is_none()) {
                     return Ok(false);
                 }
-                let tex: ID3D11Texture2D = res.ok_or_else(|| anyhow!("no frame resource"))?.cast()?;
+                let Some(res) = res else {
+                    return Ok(false);
+                };
+                let tex: ID3D11Texture2D = res.cast()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
                 let key = (desc.Width, desc.Height, desc.Format);
@@ -481,9 +493,12 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, opt: &CursorOptions) {
             blend_circle(canvas, region.w, region.h, px, py, 22, opt.highlight_color, 0.35, false);
         }
         if opt.click_fx {
-            if GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0 {
+            let swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+            let (left_vk, right_vk) = if swap { (VK_RBUTTON, VK_LBUTTON) } else { (VK_LBUTTON, VK_RBUTTON) };
+            if GetAsyncKeyState(left_vk.0 as i32) as u16 & 0x8000 != 0 {
                 blend_circle(canvas, region.w, region.h, px, py, 18, opt.left_color, 0.8, true);
-            } else if GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000 != 0 {
+            }
+            if GetAsyncKeyState(right_vk.0 as i32) as u16 & 0x8000 != 0 {
                 blend_circle(canvas, region.w, region.h, px, py, 18, opt.right_color, 0.8, true);
             }
         }

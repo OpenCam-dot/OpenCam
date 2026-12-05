@@ -397,11 +397,17 @@ fn parse_ffmpeg_progress_time(text: &str) -> Option<u64> {
 
 /// 길이가 없는 영상을 끝까지 훑는다. 스트림 복사로 못 읽으면 디코드해서 다시 확인한다.
 fn scan_video_duration(path: &str) -> Result<u64> {
+    let map = stream_args(path)?;
     for copy in [true, false] {
         let mut cmd = ffmpeg_command()?;
         // 일반 진행 출력은 끄고, 길이 확인에 쓸 진행 정보는 stdout으로 받는다.
-        cmd.args(["-v", "error", "-nostats", "-progress", "pipe:1"])
-            .args(["-i", path, "-map", "0:v:0", "-an", "-sn", "-dn"]);
+        cmd.args(["-v", "error", "-nostats", "-progress", "pipe:1"]).args(["-i", path]);
+        if map.is_empty() {
+            cmd.args(["-map", "0:v:0"]);
+        } else {
+            cmd.args(&map);
+        }
+        cmd.args(["-an", "-sn", "-dn"]);
         if copy {
             cmd.args(["-c:v", "copy"]);
         }

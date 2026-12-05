@@ -73,9 +73,10 @@ interface Props {
   /** 방금 저장한 파일을 지웠다 (다시 저장하지 않은 상태로) */
   onDeleted: () => void;
   onNewRecording: () => void;
+  onSavingChange?: (saving: boolean) => void;
 }
 
-export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleted, onNewRecording }: Props) {
+export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleted, onNewRecording, onSavingChange }: Props) {
   const [format, setFormat] = useState<Format>("webp");
   const [quality, setQuality] = useState(settings.webpQuality);
   const [fitBySize, setFitBySize] = useState(settings.fitBySize);
@@ -106,8 +107,14 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const setF = <K extends keyof FormatOpts>(k: K, v: FormatOpts[K]) => setFmt((c) => ({ ...c, [k]: v }));
   // 저장하는 중인가. 오류 글과 따로 둔다: 저장 도중 예상 크기 계산이 실패해 오류가 떠도 저장 중 잠금이 풀리지 않게.
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   // "찾아보기"에서 덮어쓰기를 이미 확인한 경로 (같은 것을 두 번 묻지 않는다)
   const confirmedPath = useRef("");
+
+  useEffect(() => {
+    onSavingChange?.(saving);
+    return () => onSavingChange?.(false);
+  }, [saving, onSavingChange]);
 
   useEffect(() => {
     api.hasFfmpeg().then(setFfmpeg);
@@ -147,6 +154,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   // 용량에 맞추기에서 "변경 가능"으로 고른 항목은 아래 설정을 무시하고 알아서 정한다 (가장 큰 값에서 시작)
   const autoFps = fitting && allowFps;
   const autoResize = fitting && allowResize;
+  const fitImpossible = fitting && !allowQuality && !allowFps && !allowResize;
   const tooFast = format === "gif" && (autoFps || !limitFps) && frames.some((f) => f.delayMs < 20);
   const working = saving;
 
@@ -222,9 +230,11 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
                   ? { avifQuality: o.quality }
                   : {};
       // 단축키 등록만 실패해도 오류가 오지만 설정은 저장된다. 저장을 마친 화면에 그 오류를 띄우지 않는다.
+      // 긴 저장 중에 다른 창에서 바꾼 설정을 덮어쓰지 않게 최신 설정 위에 저장 옵션만 얹는다.
+      const latest = await api.getSettings().catch(() => settings);
       await api
         .setSettings({
-        ...settings,
+        ...latest,
         ...fmt,
         ...q,
         fitBySize,
@@ -236,11 +246,11 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         fitMinFps: mins.minFps,
         fitMinResize: mins.minResize,
         limitFps,
-        limitFpsValue: o.limitFps ?? settings.limitFpsValue,
+        limitFpsValue: o.limitFps ?? latest.limitFpsValue,
         skipSimilar,
-        skipSimilarPercent: o.skipSimilar ?? settings.skipSimilarPercent,
+        skipSimilarPercent: o.skipSimilar ?? latest.skipSimilarPercent,
         skipSimilarTimeLimit: skipTime,
-        skipSimilarTimeLimitMs: o.skipSimilarTimeLimitMs ?? settings.skipSimilarTimeLimitMs,
+        skipSimilarTimeLimitMs: o.skipSimilarTimeLimitMs ?? latest.skipSimilarTimeLimitMs,
         resizePercent: o.resizePercent,
         embedProgress: progressBar,
         })
@@ -282,8 +292,10 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             편집으로 돌아가기
           </button>
           <button
+            disabled={deleting}
             onClick={async () => {
               if (!(await confirmAsk("방금 저장한 파일을 지울까요?", "지우기"))) return;
+              setDeleting(true);
               let deleted = 0;
               try {
                 for (const path of done.paths) {
@@ -298,11 +310,13 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
                   onDeleted();
                 }
                 setError(errText(e));
+              } finally {
+                setDeleting(false);
               }
             }}
           >
             <IconTrash size={18} />
-            파일 삭제하고 돌아가기
+            {deleting ? "삭제하는 중…" : "파일 삭제하고 돌아가기"}
           </button>
           <button onClick={onNewRecording}>
             <IconCircleDot size={18} />
@@ -624,6 +638,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             )}
           </div>
           {tooFast && <p className="warn save-note">20ms보다 짧은 프레임이 있어 브라우저에서 느리게 재생될 수 있습니다.</p>}
+          {fitImpossible && <p className="error save-note">용량에 맞추기에서 변경 가능 항목을 하나 이상 켜세요.</p>}
         </div>
       </div>
 
@@ -658,7 +673,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
           ) : (
             <button onClick={onClose}>취소</button>
           )}
-          <button className="primary" onClick={save} disabled={working || !path || (needsFfmpeg && !ffmpeg)}>
+          <button className="primary" onClick={save} disabled={working || !path || fitImpossible || (needsFfmpeg && !ffmpeg)}>
             {working ? "저장 중…" : fitting ? "용량에 맞춰 저장" : "저장"}
           </button>
         </div>

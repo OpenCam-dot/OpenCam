@@ -103,9 +103,10 @@ export default function CropView({ frame, scale, onApply, onCancel, onError }: P
     const onKey = (e: KeyboardEvent) => {
       // 위에 확인·설정 같은 대화상자가 떠 있으면 그 창의 키다 (Esc·Enter가 도구까지 닫거나 적용하지 않게)
       if (isModalOpen()) return;
-      // 입력칸·버튼·고르기 칸에 포커스가 있으면 그쪽의 키다 ("취소"에서 Enter를 쳐도 적용되던 것을 막는다)
-      if (["INPUT", "BUTTON", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement).tagName) && e.key === "Enter") return;
-      if ((e.target as HTMLElement).tagName === "INPUT") return;
+      // 입력칸·버튼·고르기 칸에 포커스가 있으면 그쪽의 키다 ("취소"에서 Enter·목록에서 Esc 시 도구가 닫히지 않게)
+      const tag = (e.target as HTMLElement).tagName;
+      if (tag === "BUTTON" && e.key === "Enter") return;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
       if (e.key === "Enter" && !full) onApply(rect);
       else if (e.key === "Escape") onCancel();
     };
@@ -121,12 +122,36 @@ export default function CropView({ frame, scale, onApply, onCancel, onError }: P
 
   const setField = (k: keyof Rect, v: number) => {
     if (!Number.isFinite(v)) return;
+    const ar = RATIOS[ratio];
     setRect((r) => {
       const n = { ...r, [k]: Math.round(v) };
       n.x = Math.max(0, Math.min(n.x, W - 1));
       n.y = Math.max(0, Math.min(n.y, H - 1));
-      n.w = Math.max(1, Math.min(n.w, W - n.x));
-      n.h = Math.max(1, Math.min(n.h, H - n.y));
+      if (ar) {
+        if (k === "w") {
+          n.w = Math.max(1, Math.min(n.w, W - n.x));
+          n.h = Math.max(1, Math.round(n.w / ar));
+          if (n.h > H - n.y) {
+            n.h = H - n.y;
+            n.w = Math.max(1, Math.round(n.h * ar));
+          }
+        } else if (k === "h") {
+          n.h = Math.max(1, Math.min(n.h, H - n.y));
+          n.w = Math.max(1, Math.round(n.h * ar));
+          if (n.w > W - n.x) {
+            n.w = W - n.x;
+            n.h = Math.max(1, Math.round(n.w / ar));
+          }
+        } else {
+          n.w = Math.max(1, Math.min(n.w, W));
+          n.h = Math.max(1, Math.min(n.h, H));
+          n.x = Math.max(0, Math.min(n.x, W - n.w));
+          n.y = Math.max(0, Math.min(n.y, H - n.h));
+        }
+      } else {
+        n.w = Math.max(1, Math.min(n.w, W - n.x));
+        n.h = Math.max(1, Math.min(n.h, H - n.y));
+      }
       return n;
     });
   };
@@ -199,7 +224,14 @@ export default function CropView({ frame, scale, onApply, onCancel, onError }: P
             <button onClick={autoFit} title="모든 프레임에서 투명한 바깥 테두리만 걷어낸 영역">
               자동 맞춤
             </button>
-            <button onClick={() => setRect({ x: 0, y: 0, w: W, h: H })}>전체 선택</button>
+            <button
+              onClick={() => {
+                setRatio("free");
+                setRect({ x: 0, y: 0, w: W, h: H });
+              }}
+            >
+              전체 선택
+            </button>
           </div>
           <p className="hint">자동 맞춤은 모든 프레임을 겹쳐 보아 바깥쪽의 투명한 테두리만 걷어냅니다. 투명한 테두리가 없으면 그대로입니다.</p>
         </Section>

@@ -207,10 +207,15 @@ const GROUP_OF: Record<Kind, Group> = {
 /** 자주 쓰는 보정: 기본 보정 맨 위에 막대로 바로 조절 (0이면 꺼짐) */
 const QUICK: Kind[] = ["brightness", "contrast", "saturation", "temperature"];
 
+type RegionMode = "all" | "rect" | "ellipse";
+
 interface State {
   on: Partial<Record<Kind, boolean>>;
   values: Record<string, number | string>;
-  regionMode: "all" | "rect" | "ellipse";
+  /** 영역이 있는 필터(흐리게·모자이크·지우개)가 각자 쓰는 영역 모드 */
+  regionModes: Partial<Record<Kind, RegionMode>>;
+  /** 예전 저장 설정 호환용 */
+  regionMode?: RegionMode;
 }
 
 const PRESET_KEY = "opencam.filterPresets";
@@ -223,7 +228,12 @@ function initialState(): State {
     d.checks?.forEach((c) => (values[`${d.kind}.${c.key}`] = c.def ? 1 : 0));
   }
   for (const k of QUICK) values[`${k}.value`] = 0;
-  return { on: {}, values, regionMode: "all" };
+  return { on: {}, values, regionModes: {} };
+}
+
+function modeOf(st: State, d: Def): RegionMode {
+  const m = st.regionModes[d.kind] ?? st.regionMode ?? (d.regionRequired ? "rect" : "all");
+  return d.regionRequired && m === "all" ? "rect" : m;
 }
 
 function loadPresets(): Record<string, State> {
@@ -234,7 +244,7 @@ function loadPresets(): Record<string, State> {
   }
 }
 
-function buildFilters(st: State, region: Region | null): Filter[] {
+function buildFilters(st: State, region: Region): Filter[] {
   const out: Filter[] = [];
   for (const d of DEFS) {
     if (!st.on[d.kind]) continue;
@@ -242,7 +252,10 @@ function buildFilters(st: State, region: Region | null): Filter[] {
     d.params?.forEach((p) => (f[p.key] = Number(st.values[`${d.kind}.${p.key}`])));
     d.colors?.forEach((c) => (f[c.key] = hexToRgb(String(st.values[`${d.kind}.${c.key}`]))));
     d.checks?.forEach((c) => (f[c.key] = Number(st.values[`${d.kind}.${c.key}`] ?? (c.def ? 1 : 0)) === 1));
-    if (d.region) f.region = st.regionMode === "all" && !d.regionRequired ? null : region;
+    if (d.region) {
+      const m = modeOf(st, d);
+      f.region = m === "all" ? null : { ...region, ellipse: m === "ellipse" };
+    }
     d.build?.(f);
     out.push(f as unknown as Filter);
   }
@@ -278,13 +291,12 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
   const drag = useRef<{ ax: number; ay: number } | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
-  const reg: Region = { ...region, ellipse: st.regionMode === "ellipse" };
-  const filters = buildFilters(st, reg);
+  const filters = buildFilters(st, region);
   const key = JSON.stringify(filters);
   useReportDirty(filters.length > 0);
-  const usesRegion =
-    (st.regionMode !== "all" && DEFS.some((d) => d.region && st.on[d.kind])) ||
-    DEFS.some((d) => d.regionRequired && st.on[d.kind]);
+  const activeRegionDefs = DEFS.filter((d) => d.region && st.on[d.kind] && modeOf(st, d) !== "all");
+  const usesRegion = activeRegionDefs.length > 0;
+  const previewEllipse = activeRegionDefs.some((d) => modeOf(st, d) === "ellipse");
 
   // 필터가 바뀌면 잠깐 기다렸다가 미리보기를 새로 만든다. 필터가 하나도 없으면 원본을 보여 준다.
   useEffect(() => {
@@ -316,7 +328,8 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
     const onKey = (e: KeyboardEvent) => {
       // 위에 확인·설정 같은 대화상자가 떠 있으면 그 창의 키다 (Esc·Enter가 도구까지 닫거나 적용하지 않게)
       if (isModalOpen()) return;
-      if ((e.target as HTMLElement).tagName === "INPUT") return;
+      const tag = (e.target as HTMLElement).tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
       if (e.key === "Escape") onCancel();
     };
     window.addEventListener("mousemove", onMove);
@@ -390,8 +403,10 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
               다른 필터에서 타원을 골라 둔 채로는 사각형으로 돌아올 수 없었다. */}
           <select
             aria-label="필터를 쓸 영역"
-            value={d.regionRequired && st.regionMode === "all" ? "rect" : st.regionMode}
-            onChange={(e) => setSt((s) => ({ ...s, regionMode: e.target.value as State["regionMode"] }))}
+            value={modeOf(st, d)}
+            onChange={(e) =>
+              setSt((s) => ({ ...s, regionModes: { ...s.regionModes, [d.kind]: e.target.value as RegionMode } }))
+            }
           >
             {!d.regionRequired && <option value="all">전체 화면</option>}
             <option value="rect">사각형 (미리보기에서 드래그)</option>
@@ -414,7 +429,10 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
             if (!usesRegion || e.button !== 0) return;
             e.preventDefault();
             const r = box.current!.getBoundingClientRect();
-            drag.current = { ax: (e.clientX - r.left) / scale, ay: (e.clientY - r.top) / scale };
+            drag.current = {
+              ax: Math.max(0, Math.min(W, (e.clientX - r.left) / scale)),
+              ay: Math.max(0, Math.min(H, (e.clientY - r.top) / scale)),
+            };
           }}
         >
           <img
@@ -425,7 +443,7 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
           />
           {usesRegion && (
             <div
-              className={`region ${st.regionMode === "ellipse" ? "ellipse" : ""}`}
+              className={`region ${previewEllipse ? "ellipse" : ""}`}
               style={{ left: region.x * scale, top: region.y * scale, width: region.w * scale, height: region.h * scale }}
             />
           )}
@@ -518,10 +536,12 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
                 if (!p) return;
                 // 예전 버전에서 저장한 설정에는 그 뒤에 생긴 필터의 값이 없다. 없는 값은 기본값으로 채운다.
                 const base = initialState();
+                const legacy = p.regionMode && ["all", "rect", "ellipse"].includes(p.regionMode) ? p.regionMode : undefined;
+                const regionModes = p.regionModes ?? (legacy ? { blur: legacy, mosaic: legacy, eraser: legacy === "all" ? "rect" : legacy } : {});
                 setSt({
                   on: { ...p.on },
                   values: { ...base.values, ...p.values },
-                  regionMode: ["all", "rect", "ellipse"].includes(p.regionMode) ? p.regionMode : "all",
+                  regionModes,
                 });
                 setLoaded(e.target.value);
               }}

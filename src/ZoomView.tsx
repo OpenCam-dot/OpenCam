@@ -60,7 +60,7 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
     introMs: Math.max(0, Math.round(introMs) || 0),
     outroMs: Math.max(0, Math.round(outroMs) || 0),
   };
-  const key = JSON.stringify(zoom);
+  const key = JSON.stringify({ index, ...zoom });
   const startKey = useRef(key);
   useReportDirty(key !== startKey.current);
   const actualMs = Math.min(zoom.totalMs, remainMs);
@@ -77,9 +77,13 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
   const start = dragStart ?? index;
   const bandMs = dragStart === null ? actualMs : Math.min(zoom.totalMs, spanMs(t.delays, start, t.delays.length - 1));
   const span = { start, end: framesForMs(t.delays, start, bandMs) };
+  const sumAnim = zoom.introMs + zoom.outroMs;
+  const animScale = sumAnim > bandMs && sumAnim > 0 ? bandMs / sumAnim : 1;
+  const fitIntro = Math.round(zoom.introMs * animScale);
+  const fitOutro = Math.round(zoom.outroMs * animScale);
   const parts = [];
-  if (zoom.introMs > 0) parts.push({ start: span.start, end: Math.min(span.end, framesForMs(t.delays, span.start, zoom.introMs)), label: `커지기 ${zoom.introMs}ms` });
-  if (zoom.outroMs > 0) parts.push({ start: framesBackMs(t.delays, span.end, zoom.outroMs, span.start), end: span.end, label: `돌아오기 ${zoom.outroMs}ms` });
+  if (fitIntro > 0) parts.push({ start: span.start, end: Math.min(span.end, framesForMs(t.delays, span.start, fitIntro)), label: `커지기 ${fitIntro}ms` });
+  if (fitOutro > 0) parts.push({ start: framesBackMs(t.delays, span.end, fitOutro, span.start), end: span.end, label: `돌아오기 ${fitOutro}ms` });
   useBand({ ...span, label: `줌 · ${spanText(t.delays, span)}`, parts }, (a, b, _edge, done) => {
     setTotalSec(spanMs(t.delays, a, b) / 1000);
     setDragStart(a === index ? null : a);
@@ -111,20 +115,20 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
           x: Math.round(Math.max(0, Math.min(W - r.w, p.x - d.dx))),
           y: Math.round(Math.max(0, Math.min(H - r.h, p.y - d.dy))),
         }));
-      else
-        setRegion((r) => ({
-          ...r,
-          x: Math.round(Math.min(d.ax, p.x)),
-          y: Math.round(Math.min(d.ay, p.y)),
-          w: Math.max(4, Math.round(Math.abs(p.x - d.ax))),
-          h: Math.max(4, Math.round(Math.abs(p.y - d.ay))),
-        }));
+      else {
+        const w = Math.min(W, Math.max(4, Math.round(Math.abs(p.x - d.ax))));
+        const h = Math.min(H, Math.max(4, Math.round(Math.abs(p.y - d.ay))));
+        const x = Math.max(0, Math.min(Math.round(Math.min(d.ax, p.x)), W - w));
+        const y = Math.max(0, Math.min(Math.round(Math.min(d.ay, p.y)), H - h));
+        setRegion((r) => ({ ...r, x, y, w, h }));
+      }
     };
     const onUp = () => (drag.current = null);
     const onKey = (e: KeyboardEvent) => {
       // 위에 확인·설정 같은 대화상자가 떠 있으면 그 창의 키다 (Esc·Enter가 도구까지 닫거나 적용하지 않게)
       if (isModalOpen()) return;
-      if ((e.target as HTMLElement).tagName === "INPUT") return;
+      const tag = (e.target as HTMLElement).tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
       if (e.key === "Escape") onCancel();
     };
     window.addEventListener("mousemove", onMove);
@@ -141,8 +145,8 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
     if (e.button !== 0 || showResult) return;
     e.preventDefault();
     const r = box.current!.getBoundingClientRect();
-    const x = (e.clientX - r.left) / scale;
-    const y = (e.clientY - r.top) / scale;
+    const x = Math.max(0, Math.min(W, (e.clientX - r.left) / scale));
+    const y = Math.max(0, Math.min(H, (e.clientY - r.top) / scale));
     const inside = x > region.x && x < region.x + region.w && y > region.y && y < region.y + region.h;
     drag.current = inside ? { kind: "move", dx: x - region.x, dy: y - region.y } : { kind: "new", ax: x, ay: y };
   };

@@ -50,8 +50,8 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
       onSaved(s);
       onClose();
     } catch (e) {
-      // 설정은 저장됐지만 단축키 등록만 실패한 경우도 여기로 온다
-      onSaved(s);
+      // 단축키 등록만 실패해도 설정 파일은 저장됐을 수 있으므로 실제 저장된 값을 다시 읽어 맞춘다
+      api.getSettings().then(onSaved).catch(() => {});
       setError(errText(e));
     }
   };

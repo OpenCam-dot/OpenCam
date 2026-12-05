@@ -203,6 +203,8 @@ unsafe fn draw_loop(hwnd: HWND, src_n: i32, size: i32) {
                 let half = src_n / 2;
                 // 반투명 녹화 틀 같은 겹친 창도 찍히게 CAPTUREBLT
                 let rop = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
+                // 모니터 모서리 밖 영역에는 BitBlt가 픽셀을 쓰지 않으므로 잔상이 남지 않게 비운다
+                std::slice::from_raw_parts_mut(src.bits, (src_n * src_n * 4) as usize).fill(0);
                 if BitBlt(src.dc, 0, 0, src_n, src_n, Some(screen), cur.x - half, cur.y - half, rop).is_ok() {
                     let _ = GdiFlush();
                     // 픽셀은 화면 복사(BitBlt)가 끝난 뒤, 그리는 동안에만 빌린다.

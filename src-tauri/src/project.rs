@@ -741,6 +741,24 @@ impl Project {
     pub fn rotate(&mut self, r: Rotate) {
         self.map_all(move |w, h, px| rotate_rgba(w, h, &px, r));
     }
+
+    /// 크기 변경과 회전을 한 번에 수행해 되돌리기도 한 단계로 남긴다.
+    pub fn resize_rotate(&mut self, w: Option<u32>, h: Option<u32>, smooth: bool, r: Option<Rotate>) {
+        if (w.is_none() || h.is_none()) && r.is_none() {
+            return;
+        }
+        let target = w.zip(h).map(|(tw, th)| (tw.max(1), th.max(1)));
+        self.map_all(move |sw, sh, px| {
+            let (cw, ch, mut cur) = match target {
+                Some((tw, th)) => (tw, th, resize_rgba(sw, sh, &px, tw, th, smooth)),
+                None => (sw, sh, px),
+            };
+            if let Some(rot) = r {
+                return rotate_rgba(cw, ch, &cur, rot);
+            }
+            (cw, ch, std::mem::take(&mut cur))
+        });
+    }
 }
 
 /// 두 이미지에서 바뀐 픽셀 비율 (0 ~ 1). 빠르게 하려고 약 4만 곳만 골라 본다.
@@ -1275,5 +1293,16 @@ mod tests {
         p.crop(1, 0, 2, 2);
         assert_eq!((p.frames[0].width, p.frames[0].height), (2, 2));
         assert_eq!(p.frames[0].rgba()[0], 1);
+    }
+
+    #[test]
+    fn resize_and_rotate_are_one_undo_step() {
+        let mut p = Project { undo_enabled: true, ..Default::default() };
+        p.load(vec![solid(4, 2, 10, 100)]);
+        p.resize_rotate(Some(8), Some(4), false, Some(Rotate::Right));
+        assert_eq!((p.frames[0].width, p.frames[0].height), (4, 8));
+        assert!(p.undo());
+        assert_eq!((p.frames[0].width, p.frames[0].height), (4, 2));
+        assert!(!p.can_undo());
     }
 }
