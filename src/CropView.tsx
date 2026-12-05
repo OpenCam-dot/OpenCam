@@ -1,7 +1,7 @@
 // 자르기 화면: 미리보기 위에서 영역을 드래그로 고른다.
 
 import { useEffect, useRef, useState } from "react";
-import { api, FrameInfo, frameUrl, Rect } from "./api";
+import { api, FrameInfo, frameUrl, previewMaxW, Rect } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
 import { Field, NumInput, PanelFoot, Section, useReportDirty } from "./Panel";
@@ -241,7 +241,7 @@ export default function CropView({ frame, scale, onApply, onCancel, onError }: P
       </SidePanel>
       <div className="crop-area">
         <div className="crop-box" ref={box} style={{ width: W * s, height: H * s }} onMouseDown={onDown}>
-          <img src={frameUrl(frame.id)} width={W * s} height={H * s} draggable={false} />
+          <img src={frameUrl(frame.id, false, previewMaxW(W, s))} width={W * s} height={H * s} draggable={false} />
           <div
             className="crop-sel"
             style={{ left: rect.x * s, top: rect.y * s, width: rect.w * s, height: rect.h * s }}

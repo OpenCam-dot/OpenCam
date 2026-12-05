@@ -1,7 +1,7 @@
 // 줌 애니메이션 화면: 확대할 영역을 고르면, 지금 프레임부터 그 영역이 커지며 보였다가 돌아간다.
 
 import { useContext, useEffect, useRef, useState } from "react";
-import { api, FrameInfo, frameUrl, Region, ZoomFx, ZoomScale } from "./api";
+import { api, FrameInfo, frameUrl, previewMaxW, Region, ZoomFx, ZoomScale } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
 import { Field, NumInput, PanelFoot, Section, Slider, TimelineContext, useBand, usePngPreview, useReportDirty } from "./Panel";
@@ -90,12 +90,18 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
     if (done && a !== index) t.setCurrent(a);
   });
 
+  const maxW = previewMaxW(W, scale);
   // 결과 보기를 끄면 받아 둔 그림 주소를 버린다. 그 주소는 곧 해제되므로, 다시 켰을 때 그대로 쓰면 깨진 그림이 보였다.
   useEffect(() => {
     if (!showResult) setPreview(null);
   }, [showResult]);
   // 결과 미리보기 (가장 크게 확대된 순간)
-  usePngPreview(showResult ? () => api.zoomPreview(frame.id, zoom) : null, setPreview, onError, [key, frame.id, showResult]);
+  usePngPreview(
+    showResult ? () => api.zoomPreview(frame.id, zoom, maxW) : null,
+    setPreview,
+    onError,
+    [key, frame.id, showResult, maxW],
+  );
 
   useEffect(() => {
     const toImage = (e: MouseEvent) => {
@@ -161,7 +167,7 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
           onMouseDown={onDown}
         >
           <img
-            src={showResult && preview ? preview : frameUrl(frame.id)}
+            src={showResult && preview ? preview : frameUrl(frame.id, false, maxW)}
             width={W * scale}
             height={H * scale}
             draggable={false}

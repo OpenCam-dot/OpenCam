@@ -470,17 +470,65 @@ impl Project {
         self.checkpoint();
         // 목록의 순서대로 적용한다. 잔상은 앞 프레임의 결과가 필요해 프레임을 차례로 돌아야 하므로,
         // 잔상을 만나면 그 앞까지의 필터를 먼저 적용하고 잔상을 넣은 뒤 나머지를 이어 간다.
-        // (예전에는 잔상을 늘 맨 마지막에 넣어, 크로마키·지우개보다 앞에 둬도 뒤에 적용됐다.)
+        let has_afterimage = filters.iter().any(|f| matches!(f, Filter::Afterimage { .. }));
+        if !has_afterimage {
+            self.apply_plain_filters_dedup(&idx, filters);
+            return;
+        }
+        // 잔상이 있어도 전체 원본 크기가 메모리 한도 안이면 중간 LZ4 압축/해제를 건너뛰고 메모리에서 이어서 계산한다
+        let total_rgba = idx
+            .iter()
+            .try_fold(0usize, |acc, &i| {
+                acc.checked_add(crate::frame::rgba_len(self.frames[i].width, self.frames[i].height)?)
+            })
+            .unwrap_or(usize::MAX);
+        if total_rgba <= crate::frame::MAX_FRAME_BYTES {
+            let origs = self.decode_unique(&idx);
+            let mut bufs: Vec<Vec<u8>> = idx.par_iter().map(|&i| (*origs[&self.frames[i].packed_key()]).clone()).collect();
+            let mut rest = filters;
+            while !rest.is_empty() {
+                let cut = rest.iter().position(|f| matches!(f, Filter::Afterimage { .. })).unwrap_or(rest.len());
+                let (plain, tail) = rest.split_at(cut);
+                if !plain.is_empty() {
+                    bufs.par_iter_mut().zip(idx.par_iter()).for_each(|(px, &i)| {
+                        let fr = &self.frames[i];
+                        for f in plain {
+                            effects::apply_filter(px, fr.width, fr.height, f);
+                        }
+                    });
+                }
+                rest = tail;
+                if let Some((Filter::Afterimage { strength }, after)) = rest.split_first() {
+                    for k in 1..bufs.len() {
+                        let (head, tail) = bufs.split_at_mut(k);
+                        crate::filters::afterimage(&mut tail[0], &head[k - 1], *strength);
+                    }
+                    rest = after;
+                }
+            }
+            let updated: Vec<Frame> = idx
+                .par_iter()
+                .zip(bufs.into_par_iter())
+                .map(|(&i, px)| {
+                    let fr = &self.frames[i];
+                    if px == *origs[&fr.packed_key()] {
+                        fr.clone()
+                    } else {
+                        fr.with_pixels(fr.width, fr.height, &px).tagged(tag::FILTER)
+                    }
+                })
+                .collect();
+            for (&i, fr) in idx.iter().zip(updated) {
+                self.frames[i] = fr;
+            }
+            return;
+        }
         let mut rest = filters;
         while !rest.is_empty() {
             let cut = rest.iter().position(|f| matches!(f, Filter::Afterimage { .. })).unwrap_or(rest.len());
             let (plain, tail) = rest.split_at(cut);
             if !plain.is_empty() {
-                self.map_timed_now(&idx, tag::FILTER, |px, w, h, _, _| {
-                    for f in plain {
-                        effects::apply_filter(px, w, h, f);
-                    }
-                });
+                self.apply_plain_filters_dedup(&idx, plain);
             }
             rest = tail;
             if let Some((Filter::Afterimage { strength }, after)) = rest.split_first() {
@@ -495,6 +543,43 @@ impl Project {
                     prev = Some(px);
                 }
                 rest = after;
+            }
+        }
+    }
+
+    fn decode_unique(&self, idx: &[usize]) -> std::collections::HashMap<usize, std::sync::Arc<Vec<u8>>> {
+        let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
+        for &i in idx {
+            let fr = &self.frames[i];
+            uniq.entry(fr.packed_key()).or_insert(fr);
+        }
+        let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
+        reps.par_iter().map(|&(k, fr)| (k, std::sync::Arc::new(fr.rgba()))).collect()
+    }
+
+    fn apply_plain_filters_dedup(&mut self, idx: &[usize], plain: &[Filter]) {
+        let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
+        for &i in idx {
+            let fr = &self.frames[i];
+            uniq.entry(fr.packed_key()).or_insert(fr);
+        }
+        let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
+        let out: std::collections::HashMap<usize, Option<Frame>> = reps
+            .par_iter()
+            .map(|&(key, fr)| {
+                let before = fr.rgba();
+                let mut px = before.clone();
+                for f in plain {
+                    effects::apply_filter(&mut px, fr.width, fr.height, f);
+                }
+                let res = (px != before).then(|| fr.with_pixels(fr.width, fr.height, &px));
+                (key, res)
+            })
+            .collect();
+        for &i in idx {
+            let fr = &self.frames[i];
+            if let Some(changed) = out.get(&fr.packed_key()).and_then(|o| o.as_ref()) {
+                self.frames[i] = fr.share_pixels_from(changed).tagged(tag::FILTER);
             }
         }
     }
@@ -621,7 +706,14 @@ impl Project {
 
     fn map_all(&mut self, f: impl Fn(u32, u32, Vec<u8>) -> (u32, u32, Vec<u8>) + Sync) {
         self.checkpoint();
-        self.frames = self.frames.par_iter().map(|fr| fr.map_pixels(&f)).collect();
+        let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
+        for fr in &self.frames {
+            uniq.entry(fr.packed_key()).or_insert(fr);
+        }
+        let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
+        let done: std::collections::HashMap<usize, Frame> =
+            reps.par_iter().map(|&(k, fr)| (k, fr.map_pixels(&f))).collect();
+        self.frames = self.frames.iter().map(|fr| fr.share_pixels_from(&done[&fr.packed_key()])).collect();
     }
 
     pub fn crop(&mut self, x: u32, y: u32, w: u32, h: u32) {
@@ -1304,5 +1396,37 @@ mod tests {
         assert!(p.undo());
         assert_eq!((p.frames[0].width, p.frames[0].height), (4, 2));
         assert!(!p.can_undo());
+    }
+
+    #[test]
+    fn map_all_and_plain_filters_preserve_shared_pixel_buffers() {
+        let f0 = solid(4, 4, 20, 50);
+        let f1 = f0.duplicate().with_delay(80).tagged(crate::frame::tag::DRAW);
+        let mut p = Project::default();
+        p.load(vec![f0, f1]);
+        p.resize(8, 8, false);
+        assert_eq!(p.frames[0].packed_key(), p.frames[1].packed_key());
+        assert_ne!(p.frames[0].id, p.frames[1].id);
+        assert_eq!(p.frames[1].delay_ms, 80);
+        assert_eq!(p.frames[1].tags, crate::frame::tag::DRAW);
+
+        p.apply_filters(&[], &[Filter::Brightness { value: 20.0 }]);
+        assert_eq!(p.frames[0].packed_key(), p.frames[1].packed_key());
+        assert_eq!(p.frames[0].rgba()[0], 71);
+        assert!(p.frames[0].tags & crate::frame::tag::FILTER != 0);
+        assert!(p.frames[1].tags & crate::frame::tag::DRAW != 0);
+    }
+
+    #[test]
+    fn apply_filters_with_afterimage_keeps_pipeline_order() {
+        let f0 = solid(2, 2, 100, 50);
+        let f1 = solid(2, 2, 0, 50);
+        let mut p = Project::default();
+        p.load(vec![f0, f1]);
+        p.apply_filters(&[], &[Filter::Brightness { value: 20.0 }, Filter::Afterimage { strength: 50.0 }, Filter::Invert]);
+        // 밝게(+51) -> 잔상 -> 반전. 첫 프레임은 잔상이 없어 (100+51)=151 -> 255-151=104
+        assert_eq!(p.frames[0].rgba()[0], 104);
+        // 둘째 프레임은 밝기 후 51, 첫 프레임(151) 잔상 50% 섞임, 그 뒤 반전
+        assert_ne!(p.frames[1].rgba()[0], 255 - 51);
     }
 }

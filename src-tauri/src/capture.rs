@@ -150,7 +150,9 @@ impl Capturer {
         if outputs.is_empty() {
             return Err(anyhow!("녹화 영역이 어떤 모니터와도 겹치지 않습니다"));
         }
-        Ok(Capturer { region, outputs, canvas: vec![0; (region.w * region.h * 4) as usize], lost_since: None })
+        let mut canvas = vec![0u8; (region.w * region.h * 4) as usize];
+        clear_canvas_black(&mut canvas);
+        Ok(Capturer { region, outputs, canvas, lost_since: None })
     }
 
     pub fn region(&self) -> Rect {
@@ -173,14 +175,14 @@ impl Capturer {
             // 모니터 구성 변경 직후 등 일시적으로 못 열면 grab()의 10초 재연결에 맡긴다.
             self.region = region;
             self.canvas.resize((region.w * region.h * 4) as usize, 0);
-            self.canvas.fill(0);
+            clear_canvas_black(&mut self.canvas);
             self.outputs.clear();
             self.lost_since = Some(std::time::Instant::now());
         } else {
             self.region = region;
             // 새 자리의 그림은 이미 받아 둔 화면에서 다시 떠 온다. 예전에는 새 화면이 올 때까지 기다리게 해서,
             // 화면이 멈춰 있으면 틀을 옮길 때마다 1초씩 끊겼다. 모니터가 없는 자리에 옛 그림이 남지 않게 캔버스도 비운다.
-            self.canvas.fill(0);
+            clear_canvas_black(&mut self.canvas);
             for o in &mut self.outputs {
                 o.stale = true;
             }
@@ -250,12 +252,11 @@ impl Capturer {
             }
         }
         self.lost_since = if lost { self.lost_since.or(Some(std::time::Instant::now())) } else { None };
-        let mut bgra = self.canvas.clone();
+        let mut rgba = self.canvas.clone();
         if cursor.draw || cursor.highlight || cursor.click_fx {
-            draw_cursor(&mut bgra, region, cursor);
+            draw_cursor(&mut rgba, region, cursor);
         }
-        bgra_to_rgba(&mut bgra);
-        Ok(bgra)
+        Ok(rgba)
     }
 }
 
@@ -416,12 +417,17 @@ fn copy_part(
     {
         return Err(anyhow!("화면 이미지 크기({}×{})가 모니터({mw}×{mh})와 맞지 않습니다", tex.w, tex.h));
     }
-    let put = |s: &[u8], d: &mut [u8]| if tex.hdr { hdr_row_to_bgra(s, d) } else { d.copy_from_slice(s) };
+    let put = |s: &[u8], d: &mut [u8]| if tex.hdr { hdr_pixel_to_rgba(s, d) } else { bgra_pixel_to_rgba(s, d) };
     for row in 0..h {
         let d = &mut canvas[((ty + row) * canvas_w + tx) * 4..][..w * 4];
         let y = fy + row;
         if quarter == 0 {
-            put(&tex.px[y * tex.pitch + fx * tex.bpp..][..w * tex.bpp], d);
+            let src = &tex.px[y * tex.pitch + fx * tex.bpp..][..w * tex.bpp];
+            if tex.hdr {
+                hdr_row_to_rgba(src, d);
+            } else {
+                bgra_row_to_rgba(src, d);
+            }
             continue;
         }
         for (col, dp) in d.chunks_exact_mut(4).enumerate() {
@@ -437,30 +443,60 @@ fn copy_part(
     Ok(())
 }
 
-/// scRGB(선형, 1.0 = 80nit 흰색) FP16 → sRGB 8비트
-fn hdr_row_to_bgra(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
-        let ch = |i: usize| half::f16::from_le_bytes([s[i * 2], s[i * 2 + 1]]).to_f32();
-        let enc = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
+fn clear_canvas_black(buf: &mut [u8]) {
+    for p in buf.chunks_exact_mut(4) {
+        p.copy_from_slice(&[0, 0, 0, 255]);
+    }
+}
+
+fn bgra_pixel_to_rgba(s: &[u8], d: &mut [u8]) {
+    d[0] = s[2];
+    d[1] = s[1];
+    d[2] = s[0];
+    d[3] = 255;
+}
+
+fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        bgra_pixel_to_rgba(s, d);
+    }
+}
+
+/// 모든 FP16 비트 값(65536개) → sRGB 8비트 변환표
+fn hdr_srgb_lut() -> &'static [u8; 65536] {
+    static LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut tbl = vec![0u8; 65536].into_boxed_slice();
+        for bits in 0..=u16::MAX {
+            let v = half::f16::from_bits(bits).to_f32().clamp(0.0, 1.0);
             let g = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-            (g * 255.0 + 0.5) as u8
-        };
-        d[0] = enc(ch(2));
-        d[1] = enc(ch(1));
-        d[2] = enc(ch(0));
+            tbl[bits as usize] = (g * 255.0 + 0.5) as u8;
+        }
+        tbl.try_into().expect("65536-byte LUT")
+    })
+}
+
+#[inline]
+fn hdr_pixel_to_rgba(s: &[u8], d: &mut [u8]) {
+    let lut = hdr_srgb_lut();
+    d[0] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
+    d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
+    d[2] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
+    d[3] = 255;
+}
+
+/// scRGB(선형, 1.0 = 80nit 흰색) FP16 → sRGB 8비트 RGBA
+fn hdr_row_to_rgba(src: &[u8], dst: &mut [u8]) {
+    let lut = hdr_srgb_lut();
+    for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
+        d[0] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
+        d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
+        d[2] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
         d[3] = 255;
     }
 }
 
-fn bgra_to_rgba(px: &mut [u8]) {
-    for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
-        p[3] = 255;
-    }
-}
-
-/// 원을 반투명하게 덮는다(BGRA 캔버스). ring이면 테두리만.
+/// 원을 반투명하게 덮는다(RGBA 캔버스). ring이면 테두리만.
 fn blend_circle(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, bgr: u32, alpha: f32, ring: bool) {
     let (cr, cg, cb) = ((bgr & 0xff) as f32, ((bgr >> 8) & 0xff) as f32, ((bgr >> 16) & 0xff) as f32);
     for y in (cy - r).max(0)..(cy + r + 1).min(h) {
@@ -473,9 +509,9 @@ fn blend_circle(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, bgr: u
                 continue;
             }
             let i = ((y * w + x) * 4) as usize;
-            buf[i] = (buf[i] as f32 * (1.0 - a) + cb * a) as u8;
+            buf[i] = (buf[i] as f32 * (1.0 - a) + cr * a) as u8;
             buf[i + 1] = (buf[i + 1] as f32 * (1.0 - a) + cg * a) as u8;
-            buf[i + 2] = (buf[i + 2] as f32 * (1.0 - a) + cr * a) as u8;
+            buf[i + 2] = (buf[i + 2] as f32 * (1.0 - a) + cb * a) as u8;
         }
     }
 }
@@ -563,7 +599,16 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, opt: &CursorOptions) {
                 let tx = (area.x - ox) as usize;
                 let t = &mut tile[(ty * S as usize + tx) * 4..][..area.w as usize * 4];
                 let c = &mut canvas[(((area.y + y) * region.w + area.x) * 4) as usize..][..area.w as usize * 4];
-                if to_tile { t.copy_from_slice(c) } else { c.copy_from_slice(t) }
+                if to_tile {
+                    for (tp, cp) in t.chunks_exact_mut(4).zip(c.chunks_exact(4)) {
+                        tp[0] = cp[2];
+                        tp[1] = cp[1];
+                        tp[2] = cp[0];
+                        tp[3] = cp[3];
+                    }
+                } else {
+                    bgra_row_to_rgba(t, c);
+                }
             }
         };
         copy(tile, canvas, true);
@@ -584,6 +629,11 @@ mod tests {
     /// 화면(mw×mh)의 픽셀 (x, y)를 알아볼 수 있는 값으로 채운 BGRA
     fn screen_px(x: usize, y: usize) -> [u8; 4] {
         [x as u8, y as u8, 7, 255]
+    }
+
+    fn expected_rgba(x: usize, y: usize) -> [u8; 4] {
+        let [b, g, r, _] = screen_px(x, y);
+        [r, g, b, 255]
     }
 
     /// 모니터를 quarter만큼 돌렸을 때 Duplication이 주는 이미지(회전 전 방향)를 만든다.
@@ -616,7 +666,11 @@ mod tests {
             copy_part(&tex, quarter, (mw, mh), (1, 1), (2, 3), &mut canvas, 2, (0, 0)).unwrap();
             for y in 0..3 {
                 for x in 0..2 {
-                    assert_eq!(&canvas[(y * 2 + x) * 4..][..4], &screen_px(1 + x, 1 + y), "회전 {quarter}");
+                    assert_eq!(
+                        &canvas[(y * 2 + x) * 4..][..4],
+                        &expected_rgba(1 + x, 1 + y),
+                        "회전 {quarter}"
+                    );
                 }
             }
         }
@@ -634,6 +688,26 @@ mod tests {
         let tex = Texture { px: &px, pitch: tw * 4, w: tw, h: th, bpp: 4, hdr: false };
         let mut canvas = vec![0u8; 3 * 5 * 4];
         copy_part(&tex, 1, (3, 5), (0, 0), (3, 5), &mut canvas, 3, (0, 0)).unwrap();
-        assert_eq!(&canvas[(4 * 3 + 2) * 4..][..4], &screen_px(2, 4));
+        assert_eq!(&canvas[(4 * 3 + 2) * 4..][..4], &expected_rgba(2, 4));
+    }
+
+    #[test]
+    fn hdr_lut_matches_exact_srgb_conversion() {
+        let samples = [0.0f32, 0.001, 0.0031308, 0.2, 0.5, 1.0, 2.5, -0.1];
+        let mut src = Vec::with_capacity(samples.len() * 8);
+        let mut expected = Vec::with_capacity(samples.len() * 4);
+        for v in samples {
+            let f = half::f16::from_f32(v);
+            src.extend_from_slice(&f.to_le_bytes());
+            src.extend_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
+            src.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            src.extend_from_slice(&[0, 0]);
+            let x = f.to_f32().clamp(0.0, 1.0);
+            let g = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+            expected.extend_from_slice(&[(g * 255.0 + 0.5) as u8, 188, 255, 255]);
+        }
+        let mut dst = vec![0u8; samples.len() * 4];
+        hdr_row_to_rgba(&src, &mut dst);
+        assert_eq!(dst, expected);
     }
 }

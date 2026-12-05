@@ -235,9 +235,46 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
             }
         }
         Filter::Blur { radius, region } => {
-            let mut soft = px.to_vec();
-            box_blur(&mut soft, w, h, radius.clamp(1, 100), 3);
-            copy_in_region(px, &soft, wi, hi, region);
+            let rad = radius.clamp(1, 100);
+            let Some(r) = region else {
+                let mut soft = px.to_vec();
+                box_blur(&mut soft, w, h, rad, 3);
+                px.copy_from_slice(&soft);
+                return;
+            };
+            let (rx0, ry0) = (r.x.max(0), r.y.max(0));
+            let (rx1, ry1) = ((r.x + r.w).min(wi), (r.y + r.h).min(hi));
+            if rx0 >= rx1 || ry0 >= ry1 {
+                return;
+            }
+            // 상자 흐림 3번은 반경의 3배 거리까지만 참고한다
+            let pad = 3 * rad as i32;
+            let (bx0, by0) = ((rx0 - pad).max(0), (ry0 - pad).max(0));
+            let (bx1, by1) = ((rx1 + pad).min(wi), (ry1 + pad).min(hi));
+            let (sub_w, sub_h) = ((bx1 - bx0) as u32, (by1 - by0) as u32);
+            if (bx0, by0, bx1, by1) == (0, 0, wi, hi) {
+                let mut soft = px.to_vec();
+                box_blur(&mut soft, w, h, rad, 3);
+                copy_in_region(px, &soft, wi, hi, Some(r));
+                return;
+            }
+            let row_bytes = sub_w as usize * 4;
+            let mut soft = vec![0u8; row_bytes * sub_h as usize];
+            for y in by0..by1 {
+                let src_i = ((y * wi + bx0) * 4) as usize;
+                let dst_i = (y - by0) as usize * row_bytes;
+                soft[dst_i..dst_i + row_bytes].copy_from_slice(&px[src_i..src_i + row_bytes]);
+            }
+            box_blur(&mut soft, sub_w, sub_h, rad, 3);
+            for y in ry0..ry1 {
+                for x in rx0..rx1 {
+                    if r.contains(x, y) {
+                        let src_i = ((y - by0) as usize * sub_w as usize + (x - bx0) as usize) * 4;
+                        let dst_i = ((y * wi + x) * 4) as usize;
+                        px[dst_i..dst_i + 4].copy_from_slice(&soft[src_i..src_i + 4]);
+                    }
+                }
+            }
         }
         Filter::Mosaic { size, region } => {
             let size = size.clamp(2, 200) as i32;
@@ -1012,5 +1049,32 @@ mod tests {
         assert_eq!(z.factor(8, 8), 4.0);
         draw_zoom(&mut px, 8, 8, &z, 1.0);
         assert!(px.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn region_blur_matches_full_image_blur() {
+        let mut base = vec![0u8; 40 * 30 * 4];
+        for y in 0..30usize {
+            for x in 0..40usize {
+                let i = (y * 40 + x) * 4;
+                base[i] = ((x * 7 + y * 3) % 256) as u8;
+                base[i + 1] = ((x * 11 + y * 5) % 256) as u8;
+                base[i + 2] = ((y * 13) % 256) as u8;
+                base[i + 3] = if x < 3 && y < 3 { 128 } else { 255 };
+            }
+        }
+        for (region, radius) in [
+            (Region { x: 10, y: 8, w: 12, h: 9, ellipse: false }, 3),
+            (Region { x: 0, y: 0, w: 8, h: 6, ellipse: true }, 4),
+            (Region { x: 32, y: 20, w: 15, h: 15, ellipse: false }, 5),
+        ] {
+            let mut fast = base.clone();
+            apply_filter(&mut fast, 40, 30, &Filter::Blur { radius, region: Some(region) });
+            let mut full = base.clone();
+            box_blur(&mut full, 40, 30, radius, 3);
+            let mut expected = base.clone();
+            copy_in_region(&mut expected, &full, 40, 30, Some(region));
+            assert_eq!(fast, expected, "region={region:?} radius={radius}");
+        }
     }
 }

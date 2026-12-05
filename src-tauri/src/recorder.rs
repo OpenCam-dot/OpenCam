@@ -288,7 +288,7 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             }
             written = written.max(target);
         }
-        let same = opts.skip_same_frame && last_px.as_ref().is_some_and(|l| **l == *px);
+        let same = keep && opts.skip_same_frame && last_px.as_ref().is_some_and(|l| **l == *px);
         if !same && keep {
             // 새 프레임은 시간 0에서 시작해서, 다음 캡처까지 흐른 시간만큼 늘어난다
             let f = Frame::from_rgba(r.w as u32, r.h as u32, &px, 0);

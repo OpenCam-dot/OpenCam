@@ -2,7 +2,7 @@
 
 import { useContext, useEffect, useRef, useState } from "react";
 import { IconColorPicker, IconEraser, IconPencil } from "@tabler/icons-react";
-import { FrameInfo, frameUrl } from "./api";
+import { FrameInfo, frameUrl, previewMaxW } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
 import { ColorInput, Field, FrameContext, PanelFoot, Scope, ScopePicker, scopeSel, Section, Segmented, Slider, useReportDirty } from "./Panel";
@@ -25,12 +25,45 @@ interface Props {
   onCancel: () => void;
 }
 
+function strokeBounds(s: Stroke): { x: number; y: number; w: number; h: number } {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of s.points) {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  const blurPad = s.soft ? Math.max(1, s.size / 4) * 3 : 0;
+  const shadowPad = s.shadow && !s.erase ? s.size * 2.5 : 0;
+  const pad = Math.ceil(s.size / 2 + blurPad + shadowPad + 4);
+  return {
+    x: Math.floor(minX) - pad,
+    y: Math.floor(minY) - pad,
+    w: Math.ceil(maxX - minX) + pad * 2,
+    h: Math.ceil(maxY - minY) + pad * 2,
+  };
+}
+
 /** 획 하나를 그린다. 한 획 안에서 겹친 부분이 진해지지 않게 따로 그린 뒤 투명도를 한 번에 준다. */
-function paintStroke(ctx: CanvasRenderingContext2D, s: Stroke, w: number, h: number) {
-  const tmp = document.createElement("canvas");
-  tmp.width = w;
-  tmp.height = h;
-  const t = tmp.getContext("2d")!;
+function paintStroke(ctx: CanvasRenderingContext2D, s: Stroke, w: number, h: number, scratch: HTMLCanvasElement) {
+  if (s.points.length === 0) return;
+  const raw = strokeBounds(s);
+  const bx = Math.max(0, raw.x);
+  const by = Math.max(0, raw.y);
+  const bw = Math.min(w, raw.x + raw.w) - bx;
+  const bh = Math.min(h, raw.y + raw.h) - by;
+  if (bw <= 0 || bh <= 0) return;
+
+  if (scratch.width !== w || scratch.height !== h) {
+    scratch.width = w;
+    scratch.height = h;
+  }
+  const t = scratch.getContext("2d")!;
+  t.save();
+  t.beginPath();
+  t.rect(bx, by, bw, bh);
+  t.clip();
+  t.clearRect(bx, by, bw, bh);
   t.lineCap = "round";
   t.lineJoin = "round";
   t.strokeStyle = s.color;
@@ -53,10 +86,12 @@ function paintStroke(ctx: CanvasRenderingContext2D, s: Stroke, w: number, h: num
     for (const [x, y] of s.points.slice(1)) t.lineTo(x, y);
     t.stroke();
   }
+  t.restore();
+
   ctx.save();
   ctx.globalAlpha = s.erase ? 1 : s.opacity;
   ctx.globalCompositeOperation = s.erase ? "destination-out" : "source-over";
-  ctx.drawImage(tmp, 0, 0);
+  ctx.drawImage(scratch, bx, by, bw, bh, bx, by, bw, bh);
   ctx.restore();
 }
 
@@ -80,9 +115,15 @@ export default function DrawView({ frame, scale, onApply, onCancel }: Props) {
 
   /** 다 그린 획들을 모아 둔 그림. 획 목록이 바뀔 때만 다시 만든다. */
   const done = useRef<{ strokes: Stroke[]; canvas: HTMLCanvasElement } | null>(null);
+  const scratchRef = useRef<HTMLCanvasElement | null>(null);
+  const getScratch = () => {
+    if (!scratchRef.current) scratchRef.current = document.createElement("canvas");
+    return scratchRef.current;
+  };
   const redraw = (extra?: Stroke | null) => {
     const ctx = canvas.current?.getContext("2d");
     if (!ctx) return;
+    const scratch = getScratch();
     // 마우스가 움직일 때마다 모든 획을 처음부터 다시 그리면 획이 많아질수록 느려진다.
     // 다 그린 획은 한 번만 그려 두고, 움직이는 동안에는 그 그림 위에 지금 긋는 획만 그린다.
     if (done.current?.strokes !== strokes || done.current.canvas.width !== W || done.current.canvas.height !== H) {
@@ -90,15 +131,15 @@ export default function DrawView({ frame, scale, onApply, onCancel }: Props) {
       c.width = W;
       c.height = H;
       const g = c.getContext("2d")!;
-      for (const s of strokes) paintStroke(g, s, W, H);
+      for (const s of strokes) paintStroke(g, s, W, H, scratch);
       done.current = { strokes, canvas: c };
     }
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(done.current.canvas, 0, 0);
-    if (extra) paintStroke(ctx, extra, W, H);
+    if (extra) paintStroke(ctx, extra, W, H, scratch);
   };
 
-  useEffect(() => redraw());
+  useEffect(() => redraw(), [strokes, W, H]);
 
   const undoStroke = () => {
     if (strokes.length === 0) return;
@@ -181,7 +222,7 @@ export default function DrawView({ frame, scale, onApply, onCancel }: Props) {
     <div className="tool">
       <div className="tool-area">
         <div className="tool-box" style={{ width: W * scale, height: H * scale }}>
-          <img src={frameUrl(frame.id)} width={W * scale} height={H * scale} draggable={false} />
+          <img src={frameUrl(frame.id, false, previewMaxW(W, scale))} width={W * scale} height={H * scale} draggable={false} />
           <canvas
             ref={canvas}
             width={W}

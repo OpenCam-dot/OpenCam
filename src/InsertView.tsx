@@ -19,7 +19,7 @@ import {
   IconTrash,
   IconTypography,
 } from "@tabler/icons-react";
-import { Anim, api, errText, FrameInfo, frameUrl, OverlayMeta } from "./api";
+import { Anim, api, errText, FrameInfo, frameUrl, OverlayMeta, previewMaxW } from "./api";
 import { type BlobImageLoader, createBlobImageLoader } from "./blobImage";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
@@ -519,7 +519,7 @@ export default function InsertView({ frame, scale, onApply, onCancel, onError }:
           style={{ width: W * scale, height: H * scale }}
           onMouseDown={() => setSelId(0)}
         >
-          <img src={frameUrl(frame.id)} width={W * scale} height={H * scale} draggable={false} />
+          <img src={frameUrl(frame.id, false, previewMaxW(W, scale))} width={W * scale} height={H * scale} draggable={false} />
           {darken && <div className="darken-outside" />}
           {items.map((it) => {
             const c = rendered.get(it.id);

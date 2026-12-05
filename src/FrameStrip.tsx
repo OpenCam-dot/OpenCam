@@ -156,9 +156,17 @@ export default function FrameStrip({ frames, current, sel, onSelect, threeDigit,
     if (!el) return;
     const update = () => setView({ left: el.scrollLeft, width: el.clientWidth });
     update();
+    let raf = 0;
+    const scheduleUpdate = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        update();
+      });
+    };
     const ro = new ResizeObserver(update);
     ro.observe(el);
-    el.addEventListener("scroll", update, { passive: true });
+    el.addEventListener("scroll", scheduleUpdate, { passive: true });
     // 휠: 그냥 굴리면 가로 스크롤, Ctrl을 누르고 굴리면 확대·축소.
     // 웹뷰 기본 동작(페이지 확대)을 막아야 해서 passive가 아닌 리스너를 직접 붙인다
     const onWheel = (e: WheelEvent) => {
@@ -176,8 +184,9 @@ export default function FrameStrip({ frames, current, sel, onSelect, threeDigit,
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => {
+      if (raf) window.cancelAnimationFrame(raf);
       ro.disconnect();
-      el.removeEventListener("scroll", update);
+      el.removeEventListener("scroll", scheduleUpdate);
       el.removeEventListener("wheel", onWheel);
     };
   }, [ITEM]);
@@ -236,7 +245,7 @@ export default function FrameStrip({ frames, current, sel, onSelect, threeDigit,
           title={`${i + 1}번 · ${f.delayMs}ms · 시작 ${((startMs[i] ?? 0) / 1000).toFixed(2)}초`}
         >
           <div className="strip-thumb">
-            <img src={frameUrl(f.id, true)} draggable={false} loading="lazy" />
+            <img src={frameUrl(f.id, true)} draggable={false} />
           </div>
           <div className="strip-meta">
             <span>{i + 1}</span>
@@ -268,7 +277,7 @@ export default function FrameStrip({ frames, current, sel, onSelect, threeDigit,
           }}
         >
           <div className="strip-thumb">
-            <img src={frameUrl(f.id, true)} draggable={false} loading="lazy" />
+            <img src={frameUrl(f.id, true)} draggable={false} />
           </div>
           <div className="strip-meta">
             <span>{i + 1}</span>

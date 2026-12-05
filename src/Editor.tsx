@@ -3,7 +3,7 @@
 import { ComponentType, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, EditOp, errText, formatBytes, formatMs, frameUrl, hexToRgb, ProjectView, Settings, VideoInfo } from "./api";
+import { api, EditOp, errText, formatBytes, formatMs, frameUrl, hexToRgb, previewMaxW, ProjectView, Settings, VideoInfo } from "./api";
 import { blocksProjectChange, createAppendGuard, invalidateAppend } from "./appendGuard";
 import { appendBlockMessage, appendShortcutAction, isProjectDialog, runAppend } from "./appendLock";
 import { classifyOpenPaths, DropKind, getDropKind, handleFileDrop } from "./dropHandling";
@@ -71,7 +71,7 @@ import { alertAsk, AskHost, confirmAsk } from "./ask";
 import { SidePanelTarget } from "./SidePanel";
 import { ModalInPanel } from "./dialogs";
 import { bandSelect, DirtyReport, FrameContext, TimelineContext, TimelineCtx } from "./Panel";
-import { Band, range } from "./timeline";
+import { Band, prefixMs, range } from "./timeline";
 import { checkForUpdate } from "./updater";
 
 type Dialog = null | "reduce" | "resize" | "delay" | "cut" | "save" | "settings" | "transition" | "summary" | "upscale" | "newBlank" | "collage" | "manage" | "exportFrames";
@@ -167,8 +167,9 @@ export default function Editor() {
 
   const frames = view.frames;
   const cur = frames[Math.min(current, frames.length - 1)];
-  const total = useMemo(() => frames.reduce((a, f) => a + f.delayMs, 0), [frames]);
-  const curStart = useMemo(() => frames.slice(0, current).reduce((a, f) => a + f.delayMs, 0), [frames, current]);
+  const startMs = useMemo(() => prefixMs(frames.map((f) => f.delayMs)), [frames]);
+  const total = startMs[frames.length] ?? 0;
+  const curStart = startMs[Math.min(current, frames.length)] ?? 0;
 
   const showToast = useCallback((m: string) => {
     setToast(m);
@@ -478,8 +479,9 @@ export default function Editor() {
     for (const id of [...pre.keys()]) if (!want.has(id)) pre.delete(id);
     for (const id of want) {
       if (pre.has(id)) continue;
+      const fr = frames.find((x) => x.id === id);
       const im = new Image();
-      im.src = frameUrl(id);
+      im.src = frameUrl(id, false, fr ? previewMaxW(fr.width, scaleNow.current) : undefined);
       pre.set(id, im);
     }
     const next = pre.get(frames[(current + 1) % frames.length].id)!;
@@ -649,7 +651,6 @@ export default function Editor() {
     if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
     setStage((s) => (s.w === el.clientWidth && s.h === el.clientHeight ? s : { w: el.clientWidth, h: el.clientHeight }));
   }, []);
-  useLayoutEffect(remeasure);
   useEffect(() => {
     window.addEventListener("resize", remeasure);
     document.addEventListener("visibilitychange", remeasure);
@@ -696,6 +697,7 @@ export default function Editor() {
   const activeTool: string | null = mode ?? dialog;
   /** 오른쪽 패널은 왼쪽 도구를 골랐을 때만 (그 도구의 세부 설정) */
   const showSide = !empty && (mode !== null || (dialog !== null && PANEL_DIALOGS.includes(dialog)));
+  useLayoutEffect(remeasure, [showSide, empty, mode]);
   const frameCtx = useMemo(() => ({ current, total: frames.length, sel }), [current, frames.length, sel]);
   const timelineCtx = useMemo<TimelineCtx>(
     () => ({
@@ -905,7 +907,7 @@ export default function Editor() {
               cur && (
                 <div className="ed-canvas" style={{ width: cur.width * scale, height: cur.height * scale }}>
                   <img
-                    src={frameUrl(cur.id)}
+                    src={frameUrl(cur.id, false, previewMaxW(cur.width, scale))}
                     width={cur.width * scale}
                     height={cur.height * scale}
                     style={{ imageRendering: scale >= 2 ? "pixelated" : "auto" }}

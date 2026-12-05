@@ -1173,15 +1173,73 @@ fn frame_png(app: &AppHandle, path: &str) -> Option<Vec<u8>> {
 fn frame_png_from(project: &Mutex<Project>, path: &str) -> Option<Vec<u8>> {
     let mut parts = path.trim_start_matches('/').split('/');
     let id: u64 = parts.next()?.parse().ok()?;
-    let thumb = parts.next() == Some("t");
+    let mode = parts.next();
+    let arg = parts.next();
     let f = project.lock().find(id)?.clone();
     let (mut w, mut h, mut px) = (f.width, f.height, f.rgba());
-    if thumb {
+    if mode == Some("t") {
         let (tw, th) = thumb_size(w, h);
         px = project::resize_rgba(w, h, &px, tw, th, true);
         (w, h) = (tw, th);
+    } else if mode == Some("w") {
+        let max_w: u32 = arg?.parse().ok()?;
+        let (pw, ph) = preview_dims(w, h, Some(max_w));
+        if pw != w || ph != h {
+            px = project::resize_rgba(w, h, &px, pw, ph, true);
+            (w, h) = (pw, ph);
+        }
     }
     encode_png(w, h, &px)
+}
+
+fn preview_dims(w: u32, h: u32, max_w: Option<u32>) -> (u32, u32) {
+    let Some(mw) = max_w.filter(|&m| m > 0) else { return (w, h) };
+    if w <= mw || w == 0 {
+        return (w, h);
+    }
+    let nh = ((u64::from(h) * u64::from(mw) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
+    (mw, nh)
+}
+
+fn scale_region(r: effects::Region, sx: f32, sy: f32) -> effects::Region {
+    effects::Region {
+        x: (r.x as f32 * sx).round() as i32,
+        y: (r.y as f32 * sy).round() as i32,
+        w: ((r.w as f32 * sx).round() as i32).max(1),
+        h: ((r.h as f32 * sy).round() as i32).max(1),
+        ellipse: r.ellipse,
+    }
+}
+
+fn scale_filter(f: &Filter, sx: f32, sy: f32) -> Filter {
+    let s = sx.min(sy);
+    let len = |v: u32, min: u32| ((v as f32 * s).round() as u32).max(min);
+    match f.clone() {
+        Filter::Blur { radius, region } => {
+            Filter::Blur { radius: len(radius, 1), region: region.map(|r| scale_region(r, sx, sy)) }
+        }
+        Filter::Mosaic { size, region } => {
+            Filter::Mosaic { size: len(size, 2), region: region.map(|r| scale_region(r, sx, sy)) }
+        }
+        Filter::Scanline { gap, strength } => Filter::Scanline { gap: len(gap, 1), strength },
+        Filter::TiltShift { center, band, radius } => Filter::TiltShift { center, band, radius: len(radius, 1) },
+        Filter::IrisBlur { cx, cy, rx, ry, radius, feather } => {
+            Filter::IrisBlur { cx, cy, rx, ry, radius: len(radius, 1), feather }
+        }
+        Filter::Bloom { radius, amount, shiny } => Filter::Bloom { radius: len(radius, 1), amount, shiny },
+        Filter::Ascii { cell, color } => Filter::Ascii { cell: len(cell, 2), color },
+        Filter::Eraser { region } => Filter::Eraser { region: region.map(|r| scale_region(r, sx, sy)) },
+        other => other,
+    }
+}
+
+fn scale_zoom(z: &ZoomFx, ow: u32, oh: u32, pw: u32, ph: u32) -> ZoomFx {
+    if ow == pw && oh == ph {
+        return z.clone();
+    }
+    let sx = pw as f32 / ow.max(1) as f32;
+    let sy = ph as f32 / oh.max(1) as f32;
+    ZoomFx { region: scale_region(z.region, sx, sy), ..z.clone() }
 }
 
 /// 썸네일 크기: 160×120 안에 비율을 지켜 넣는다 (키우지는 않는다)
@@ -1205,7 +1263,12 @@ fn encode_png(w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
 
 /// 필터 미리보기: 프레임 한 장에 필터를 적용한 PNG
 #[tauri::command]
-async fn filter_preview(app: AppHandle, id: u64, filters: Vec<Filter>) -> CmdResult<tauri::ipc::Response> {
+async fn filter_preview(
+    app: AppHandle,
+    id: u64,
+    filters: Vec<Filter>,
+    max_w: Option<u32>,
+) -> CmdResult<tauri::ipc::Response> {
     // 잔상 효과는 앞 프레임 몇 장이 있어야 보인다
     let (f, before) = {
         let state = app.state::<AppState>();
@@ -1214,10 +1277,21 @@ async fn filter_preview(app: AppHandle, id: u64, filters: Vec<Filter>) -> CmdRes
         (p.frames[i].clone(), p.frames[i.saturating_sub(12)..i].to_vec())
     };
     tauri::async_runtime::spawn_blocking(move || {
+        let (pw, ph) = preview_dims(f.width, f.height, max_w);
+        let scaled = pw != f.width || ph != f.height;
+        let filters: Vec<Filter> = if scaled {
+            let (sx, sy) = (pw as f32 / f.width.max(1) as f32, ph as f32 / f.height.max(1) as f32);
+            filters.iter().map(|flt| scale_filter(flt, sx, sy)).collect()
+        } else {
+            filters
+        };
         let run = |fr: &frame::Frame| {
             let mut px = fr.rgba();
+            if (pw, ph) != (fr.width, fr.height) {
+                px = project::resize_rgba(fr.width, fr.height, &px, pw, ph, true);
+            }
             for flt in &filters {
-                effects::apply_filter(&mut px, fr.width, fr.height, flt);
+                effects::apply_filter(&mut px, pw, ph, flt);
             }
             px
         };
@@ -1238,7 +1312,7 @@ async fn filter_preview(app: AppHandle, id: u64, filters: Vec<Filter>) -> CmdRes
                 filters::afterimage(&mut px, p, strength);
             }
         }
-        encode_png(f.width, f.height, &px).map(tauri::ipc::Response::new).ok_or_else(|| "PNG 변환 실패".to_string())
+        encode_png(pw, ph, &px).map(tauri::ipc::Response::new).ok_or_else(|| "PNG 변환 실패".to_string())
     })
     .await
     .map_err(err)?
@@ -1929,12 +2003,22 @@ async fn append_files(app: AppHandle, paths: Vec<String>) -> CmdResult<AppendRes
 
 /// 줌 미리보기: 가장 크게 확대된 순간의 모습
 #[tauri::command]
-async fn zoom_preview(app: AppHandle, id: u64, zoom: ZoomFx) -> CmdResult<tauri::ipc::Response> {
+async fn zoom_preview(
+    app: AppHandle,
+    id: u64,
+    zoom: ZoomFx,
+    max_w: Option<u32>,
+) -> CmdResult<tauri::ipc::Response> {
     let f = app.state::<AppState>().project.lock().find(id).cloned().ok_or("프레임이 없습니다")?;
     tauri::async_runtime::spawn_blocking(move || {
+        let (pw, ph) = preview_dims(f.width, f.height, max_w);
         let mut px = f.rgba();
-        effects::draw_zoom(&mut px, f.width, f.height, &zoom, 1.0);
-        encode_png(f.width, f.height, &px).map(tauri::ipc::Response::new).ok_or_else(|| "PNG 변환 실패".to_string())
+        if (pw, ph) != (f.width, f.height) {
+            px = project::resize_rgba(f.width, f.height, &px, pw, ph, true);
+        }
+        let scaled = scale_zoom(&zoom, f.width, f.height, pw, ph);
+        effects::draw_zoom(&mut px, pw, ph, &scaled, 1.0);
+        encode_png(pw, ph, &px).map(tauri::ipc::Response::new).ok_or_else(|| "PNG 변환 실패".to_string())
     })
     .await
     .map_err(err)?

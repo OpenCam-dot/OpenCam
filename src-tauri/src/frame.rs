@@ -131,6 +131,19 @@ impl Frame {
         Frame { tags: self.tags | tags, ..self.clone() }
     }
 
+    /// 이미 계산한 결과 프레임과 같은 압축 픽셀을 함께 쓰면서, 이 프레임의 시간·이름표만 유지한다
+    pub fn share_pixels_from(&self, src: &Frame) -> Self {
+        Frame {
+            id: new_id(),
+            width: src.width,
+            height: src.height,
+            delay_ms: self.delay_ms,
+            tags: self.tags,
+            pixels: src.pixels,
+            packed: src.packed.clone(),
+        }
+    }
+
     /// 다른 프레임을 지우며 그 시간과 효과 이름표를 이 프레임이 물려받은 복사본 (합치기·속도 지키며 지우기).
     /// 한 프레임 시간은 u32(ms)라서 넘치면(약 49.7일) 가장 긴 값으로 둔다.
     pub fn absorb(&self, other: &Frame) -> Self {

@@ -425,9 +425,11 @@ export const api = {
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
   /** 필터를 적용한 미리보기 PNG */
-  filterPreview: (id: number, filters: Filter[]) => invoke<ArrayBuffer>("filter_preview", { id, filters }),
+  filterPreview: (id: number, filters: Filter[], maxW?: number) =>
+    invoke<ArrayBuffer>("filter_preview", { id, filters, maxW: maxW ?? null }),
   /** 줌이 가장 크게 된 순간의 미리보기 PNG */
-  zoomPreview: (id: number, zoom: ZoomFx) => invoke<ArrayBuffer>("zoom_preview", { id, zoom }),
+  zoomPreview: (id: number, zoom: ZoomFx, maxW?: number) =>
+    invoke<ArrayBuffer>("zoom_preview", { id, zoom, maxW: maxW ?? null }),
   /** 영상 요약을 하면 남는 프레임 수와 총 시간 */
   summaryPreview: (options: SummaryOptions) =>
     invoke<{ frames: number; totalMs: number }>("summary_preview", { options }),
@@ -495,9 +497,21 @@ function overlayBody(meta: unknown, pixels: Uint8Array[]): Uint8Array {
 const isWindows = navigator.userAgent.includes("Windows");
 
 /** 프레임 이미지 주소. 픽셀이 바뀌면 id가 바뀌므로 브라우저 캐시를 그대로 써도 된다. */
-export function frameUrl(id: number, thumb = false): string {
+const PREVIEW_WIDTH_BUCKETS = [480, 720, 960, 1280, 1600, 1920, 2560];
+
+export function previewMaxW(frameW: number, scale: number): number | undefined {
+  if (!(frameW > 0) || !(scale > 0)) return undefined;
+  const target = Math.ceil(frameW * scale * (window.devicePixelRatio || 1));
+  const bucket = PREVIEW_WIDTH_BUCKETS.find((b) => b >= target);
+  if (!bucket || frameW <= bucket) return undefined;
+  return bucket;
+}
+
+export function frameUrl(id: number, thumb = false, maxW?: number): string {
   const base = isWindows ? "http://frame.localhost/" : "frame://localhost/";
-  return `${base}${id}${thumb ? "/t" : ""}`;
+  if (thumb) return `${base}${id}/t`;
+  if (maxW && maxW > 0) return `${base}${id}/w/${Math.round(maxW)}`;
+  return `${base}${id}`;
 }
 
 /** 설정의 색(BGR 정수) ↔ #rrggbb */

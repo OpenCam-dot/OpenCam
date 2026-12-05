@@ -2,7 +2,7 @@
 
 import { useContext, useEffect, useRef, useState } from "react";
 import { IconEye } from "@tabler/icons-react";
-import { api, Filter, FrameInfo, frameUrl, hexToRgb, Region } from "./api";
+import { api, Filter, FrameInfo, frameUrl, hexToRgb, previewMaxW, Region } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import { confirmAsk, promptAsk } from "./ask";
 import SidePanel from "./SidePanel";
@@ -298,11 +298,19 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
   const usesRegion = activeRegionDefs.length > 0;
   const previewEllipse = activeRegionDefs.some((d) => modeOf(st, d) === "ellipse");
 
+  const W = frame.width;
+  const H = frame.height;
+  const maxW = previewMaxW(W, scale);
   // 필터가 바뀌면 잠깐 기다렸다가 미리보기를 새로 만든다. 필터가 하나도 없으면 원본을 보여 준다.
   useEffect(() => {
     if (filters.length === 0) setPreview(null);
   }, [key]);
-  usePngPreview(filters.length ? () => api.filterPreview(frame.id, filters) : null, setPreview, onError, [key, frame.id]);
+  usePngPreview(
+    filters.length ? () => api.filterPreview(frame.id, filters, maxW) : null,
+    setPreview,
+    onError,
+    [key, frame.id, maxW],
+  );
 
   useEffect(() => {
     const toImage = (e: MouseEvent) => {
@@ -360,8 +368,6 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
     }
   };
 
-  const W = frame.width;
-  const H = frame.height;
   const onNames = DEFS.filter((d) => st.on[d.kind]).map((d) => d.label);
   const countIn = (g: Group) => DEFS.filter((d) => GROUP_OF[d.kind] === g && st.on[d.kind]).length;
   const why = filters.length === 0 ? "필터를 하나 이상 켜세요" : null;
@@ -436,7 +442,7 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
           }}
         >
           <img
-            src={showOriginal || !preview ? frameUrl(frame.id) : preview}
+            src={showOriginal || !preview ? frameUrl(frame.id, false, maxW) : preview}
             width={W * scale}
             height={H * scale}
             draggable={false}

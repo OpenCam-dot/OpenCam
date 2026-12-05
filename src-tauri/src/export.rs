@@ -455,34 +455,54 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
     let total: u64 = out.iter().map(|f| u64::from(f.delay_ms)).sum();
     let progress = opt.embed_progress && total >= u64::from(s.embed_progress_min_sec) * 1000;
     if scale != 100 || progress {
-        let starts: Vec<u64> = out
-            .iter()
-            .scan(0u64, |t, f| {
-                let st = *t;
-                *t += u64::from(f.delay_ms);
-                Some(st)
-            })
-            .collect();
-        out = out
-            .par_iter()
-            .zip(starts.par_iter())
-            .map(|(f, &start)| {
-                f.map_pixels(|w, h, px| {
-                    let (mut w, mut h, mut px) = (w, h, px);
-                    if scale != 100 {
+        if scale != 100 && !progress {
+            let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
+            for f in &out {
+                uniq.entry(f.packed_key()).or_insert(f);
+            }
+            let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
+            let resized: std::collections::HashMap<usize, Frame> = reps
+                .par_iter()
+                .map(|&(key, f)| {
+                    let nf = f.map_pixels(|w, h, px| {
                         let nw = (w * scale / 100).max(1);
                         let nh = (h * scale / 100).max(1);
-                        px = resize_rgba(w, h, &px, nw, nh, true);
-                        (w, h) = (nw, nh);
-                    }
-                    if progress {
-                        let pos = (start + u64::from(f.delay_ms)) as f32 / total.max(1) as f32;
-                        draw_progress(&mut px, w, h, pos, s);
-                    }
-                    (w, h, px)
+                        (nw, nh, resize_rgba(w, h, &px, nw, nh, true))
+                    });
+                    (key, nf)
                 })
-            })
-            .collect();
+                .collect();
+            out = out.iter().map(|f| f.share_pixels_from(&resized[&f.packed_key()])).collect();
+        } else {
+            let starts: Vec<u64> = out
+                .iter()
+                .scan(0u64, |t, f| {
+                    let st = *t;
+                    *t += u64::from(f.delay_ms);
+                    Some(st)
+                })
+                .collect();
+            out = out
+                .par_iter()
+                .zip(starts.par_iter())
+                .map(|(f, &start)| {
+                    f.map_pixels(|w, h, px| {
+                        let (mut w, mut h, mut px) = (w, h, px);
+                        if scale != 100 {
+                            let nw = (w * scale / 100).max(1);
+                            let nh = (h * scale / 100).max(1);
+                            px = resize_rgba(w, h, &px, nw, nh, true);
+                            (w, h) = (nw, nh);
+                        }
+                        if progress {
+                            let pos = (start + u64::from(f.delay_ms)) as f32 / total.max(1) as f32;
+                            draw_progress(&mut px, w, h, pos, s);
+                        }
+                        (w, h, px)
+                    })
+                })
+                .collect();
+        }
     }
     out
 }
