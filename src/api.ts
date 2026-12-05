@@ -58,6 +58,7 @@ export interface Settings {
   enableUndo: boolean;
   frameTime3digit: boolean;
   jpgExportQuality: number;
+  thumbSize: "small" | "medium" | "large";
 
   gifQuality: number;
   gifDither: boolean;

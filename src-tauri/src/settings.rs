@@ -56,6 +56,7 @@ pub struct Settings {
     pub enable_undo: bool,
     pub frame_time_3digit: bool,
     pub jpg_export_quality: u8,
+    pub thumb_size: String,
 
     // GIF
     pub gif_quality: u8,
@@ -185,6 +186,7 @@ impl Default for Settings {
             enable_undo: true,
             frame_time_3digit: false,
             jpg_export_quality: 90,
+            thumb_size: "medium".into(),
 
             gif_quality: 80,
             // 켜면 같은 화질에서 GIF가 커진다(가까운 색 고르기가 더 낫다, TODO.md).

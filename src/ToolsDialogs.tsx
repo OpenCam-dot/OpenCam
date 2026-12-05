@@ -13,7 +13,6 @@ import {
   IMAGE_FILTERS,
   PlayMode,
   Settings,
-  VIDEO_EXTS,
 } from "./api";
 import { Check, Modal, NumField } from "./dialogs";
 import { confirmAsk, promptAsk } from "./ask";
@@ -261,6 +260,16 @@ export function CollageDialog({
 
 type SortKey = "name" | "size" | "date";
 
+const MEDIA_MIME: Record<string, string> = {
+  mp4: "video/mp4",
+  webm: "video/webm",
+  avif: "image/avif",
+  gif: "image/gif",
+  webp: "image/webp",
+  apng: "image/apng",
+  png: "image/png",
+};
+
 export function ManageDialog({
   settings,
   onClose,
@@ -273,7 +282,7 @@ export function ManageDialog({
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "date", desc: true });
   const [sel, setSel] = useState<string | null>(null);
-  const [preview, setPreview] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ url: string; video: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const reload = async () => {
@@ -301,18 +310,21 @@ export function ManageDialog({
     return f;
   }, [files, sort]);
 
-  // 고른 파일 미리보기 (GIF·WebP·APNG는 그대로 움직인다)
+  // 고른 파일 미리보기 (GIF·WebP·APNG·AVIF는 img, MP4·WebM은 video)
   useEffect(() => {
     setPreview(null);
-    if (!sel || VIDEO_EXTS.includes(extOf(sel))) return;
+    if (!sel) return;
+    const ext = extOf(sel);
+    const isVideo = ext === "mp4" || ext === "webm";
     let url: string | null = null;
     let alive = true;
     api
       .fileBytes(sel)
       .then((buf) => {
         if (!alive) return;
-        url = URL.createObjectURL(new Blob([buf]));
-        setPreview(url);
+        const mime = MEDIA_MIME[ext];
+        url = URL.createObjectURL(new Blob([buf], mime ? { type: mime } : undefined));
+        setPreview({ url, video: isVideo });
       })
       .catch(() => {});
     return () => {
@@ -376,7 +388,15 @@ export function ManageDialog({
           </table>
         </div>
         <div className="manage-preview">
-          {preview ? <img src={preview} /> : <div className="scene-empty">{cur ? "미리보기 없음" : "파일을 고르세요"}</div>}
+          {preview ? (
+            preview.video ? (
+              <video src={preview.url} controls muted loop playsInline />
+            ) : (
+              <img src={preview.url} />
+            )
+          ) : (
+            <div className="scene-empty">{cur ? "미리보기 없음" : "파일을 고르세요"}</div>
+          )}
         </div>
       </div>
       <div className="row">

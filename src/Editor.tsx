@@ -153,6 +153,7 @@ export default function Editor() {
   const [sideEl, setSideEl] = useState<HTMLElement | null>(null);
   /** 열린 도구 패널 가운데 아직 적용하지 않은 변경이 있는 것들 (패널이 알려 준다) */
   const toolDirty = useRef(new Set<object>());
+  const toolApplyRef = useRef<(() => Promise<boolean | void> | void) | null>(null);
   const reportDirty = useCallback((who: object, d: boolean) => {
     if (d) toolDirty.current.add(who);
     else toolDirty.current.delete(who);
@@ -285,6 +286,23 @@ export default function Editor() {
   const closeDialog = () => {
     setDialog(null);
     returnToRecorderIfCancelled();
+  };
+
+  /** 열린 도구의 미적용 변경을 묻고 저장 창을 연다 */
+  const openSave = async () => {
+    if (mode && toolDirty.current.size > 0) {
+      if (toolApplyRef.current) {
+        if (!(await confirmAsk("열린 도구의 편집이 아직 적용되지 않았습니다.\n적용한 뒤 저장할까요?", "적용하고 저장"))) return;
+        toolDirty.current.clear();
+        const ok = await toolApplyRef.current();
+        if (ok === false) return;
+      } else {
+        if (!(await confirmAsk("열린 도구에 적용할 수 없는 변경이 있습니다.\n적용하지 않고 지금 상태로 저장할까요?", "지금 상태로 저장"))) return;
+        toolDirty.current.clear();
+        setModeRaw(null);
+      }
+    }
+    setDialog("save");
   };
 
   /** 편집 창을 닫고 녹화 틀로 (저장 안 한 내용이 있으면 묻는다) */
@@ -590,9 +608,14 @@ export default function Editor() {
         return;
       }
       if (busy || dialog || menu || isModalOpen()) return;
-      if (mode) return; // 도구 화면이 자기 단축키를 처리한다
       const k = e.key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && !e.altKey && !e.shiftKey && k === "s" && frames.length > 0) {
+        e.preventDefault();
+        void openSave();
+        return;
+      }
+      if (mode) return; // 도구 화면이 자기 단축키를 처리한다
       // 아무것도 열지 않은 빈 화면에서는 열기(Ctrl+O)와 콜라주(G)만 된다
       if (frames.length === 0) {
         if (ctrl && k === "o") openPaths();
@@ -611,7 +634,6 @@ export default function Editor() {
       else if (ctrl && k === "v") run({ op: "paste", at: current + 1 });
       else if (ctrl && (k === "y" || (e.shiftKey && k === "z"))) run({ op: "redo" });
       else if (ctrl && k === "z") run({ op: "undo" });
-      else if (ctrl && k === "s") setDialog("save");
       else if (ctrl && k === "o") openPaths();
       else if (e.altKey && k === "arrowleft") run({ op: "move", sel: target, dir: -1 });
       else if (e.altKey && k === "arrowright") run({ op: "move", sel: target, dir: 1 });
@@ -698,6 +720,14 @@ export default function Editor() {
   /** 오른쪽 패널은 왼쪽 도구를 골랐을 때만 (그 도구의 세부 설정) */
   const showSide = !empty && (mode !== null || (dialog !== null && PANEL_DIALOGS.includes(dialog)));
   useLayoutEffect(remeasure, [showSide, empty, mode]);
+  const thumbSize: Settings["thumbSize"] =
+    settings?.thumbSize === "small" || settings?.thumbSize === "large" ? settings.thumbSize : "medium";
+  const changeThumbSize = (sz: Settings["thumbSize"]) => {
+    if (!settings || settings.thumbSize === sz) return;
+    const next = { ...settings, thumbSize: sz };
+    setSettings(next);
+    api.setSettings(next).catch((e) => showToast(errText(e)));
+  };
   const frameCtx = useMemo(() => ({ current, total: frames.length, sel }), [current, frames.length, sel]);
   const timelineCtx = useMemo<TimelineCtx>(
     () => ({
@@ -780,7 +810,7 @@ export default function Editor() {
           </button>
         ))}
         <span className="grow" />
-        <button className="primary" disabled={empty || busy} onClick={() => setDialog("save")} title="저장 (Ctrl+S)">
+        <button className="primary" disabled={empty || busy} onClick={() => void openSave()} title="저장 (Ctrl+S)">
           <IconDeviceFloppy size={18} />저장
         </button>
       </header>
@@ -849,10 +879,11 @@ export default function Editor() {
               <CropView
                 frame={cur}
                 scale={scale}
+                applyRef={toolApplyRef}
                 onCancel={() => setModeRaw(null)}
                 onApply={(r) => {
                   setModeRaw(null);
-                  run({ op: "crop", ...r });
+                  return run({ op: "crop", ...r });
                 }}
                 onError={showToast}
               />
@@ -860,10 +891,11 @@ export default function Editor() {
               <FilterView
                 frame={cur}
                 scale={scale}
+                applyRef={toolApplyRef}
                 onCancel={() => setModeRaw(null)}
                 onApply={(filters, target) => {
                   setModeRaw(null);
-                  run({ op: "filters", sel: target, filters });
+                  return run({ op: "filters", sel: target, filters });
                 }}
                 onError={showToast}
               />
@@ -871,10 +903,11 @@ export default function Editor() {
               <DrawView
                 frame={cur}
                 scale={scale}
+                applyRef={toolApplyRef}
                 onCancel={() => setModeRaw(null)}
                 onApply={(rgba, w, h, target) => {
                   setModeRaw(null);
-                  exec(() =>
+                  return exec(() =>
                     api.applyOverlay(rgba, { sel: target, w, h, x: 0, y: 0, animIn: "none", animOut: "none", inMs: 0, outMs: 0, kind: "draw" }),
                   );
                 }}
@@ -885,10 +918,11 @@ export default function Editor() {
                 index={current}
                 remainMs={total - curStart}
                 scale={scale}
+                applyRef={toolApplyRef}
                 onCancel={() => setModeRaw(null)}
                 onApply={(zoom) => {
                   setModeRaw(null);
-                  run({ op: "zoom", start: current, zoom });
+                  return run({ op: "zoom", start: current, zoom });
                 }}
                 onError={showToast}
               />
@@ -896,10 +930,11 @@ export default function Editor() {
               <InsertView
                 frame={cur}
                 scale={scale}
+                applyRef={toolApplyRef}
                 onCancel={() => setModeRaw(null)}
                 onApply={(chunks, target) => {
                   setModeRaw(null);
-                  exec(() => api.applyOverlays(chunks.map((c) => ({ rgba: c.rgba, meta: { ...c.meta, sel: target } }))));
+                  return exec(() => api.applyOverlays(chunks.map((c) => ({ rgba: c.rgba, meta: { ...c.meta, sel: target } }))));
                 }}
                 onError={showToast}
               />
@@ -982,7 +1017,7 @@ export default function Editor() {
               sel={sel}
               onSelect={selectFrame}
               threeDigit={settings?.frameTime3digit ?? false}
-              size="medium"
+              size={thumbSize}
               band={band}
               onSeek={(i) => timelineCtx.setCurrent(i)}
               // 효과 기록 띠를 누르면 그 구간을 고른다 (같은 구간에 다른 효과를 입히기 쉽게)
@@ -1027,6 +1062,19 @@ export default function Editor() {
                 <IconStack2 size={18} /><span className="lbl">합치기</span>
               </button>
               <span className="grow" />
+              <span className="ed-thumb-size" title="프레임 썸네일 크기">
+                {(["small", "medium", "large"] as const).map((sz, idx) => (
+                  <button
+                    key={sz}
+                    className={thumbSize === sz ? "on" : "ghost"}
+                    disabled={busy}
+                    onClick={() => changeThumbSize(sz)}
+                    title={`썸네일 크기: ${["작게", "보통", "크게"][idx]}`}
+                  >
+                    {["소", "중", "대"][idx]}
+                  </button>
+                ))}
+              </span>
               <span className={`ed-count ${sel.length ? "on" : ""}`}>{sel.length ? `${sel.length}장 선택` : "선택 없음"}</span>
             </div>
           )}
@@ -1186,6 +1234,7 @@ export default function Editor() {
           onClose={closeDialog}
           onCreate={async (w, h, fps, sec, color, transparent) => {
             if (blockWhileAppending()) return;
+            if (!(await discardToolChanges())) return;
             if (askDiscard && !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 새로 만들까요?", "버리고 만들기")))
               return;
             if (blockWhileAppending()) return;
@@ -1201,6 +1250,7 @@ export default function Editor() {
           onError={showToast}
           onMake={async (paths, useCurrent, bg, o) => {
             if (blockWhileAppending()) return;
+            if (!(await discardToolChanges())) return;
             if (
               askDiscard &&
               !useCurrent &&

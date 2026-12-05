@@ -1,6 +1,6 @@
 // 줌 애니메이션 화면: 확대할 영역을 고르면, 지금 프레임부터 그 영역이 커지며 보였다가 돌아간다.
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { MutableRefObject, useContext, useEffect, useRef, useState } from "react";
 import { api, FrameInfo, frameUrl, previewMaxW, Region, ZoomFx, ZoomScale } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
@@ -21,14 +21,15 @@ interface Props {
   /** 지금 프레임부터 끝까지 남은 시간(ms) */
   remainMs: number;
   scale: number;
-  onApply: (zoom: ZoomFx) => void;
+  onApply: (zoom: ZoomFx) => Promise<boolean | void> | void;
+  applyRef?: MutableRefObject<(() => Promise<boolean | void> | void) | null>;
   onCancel: () => void;
   onError: (m: string) => void;
 }
 
-type Drag = { kind: "new"; ax: number; ay: number } | { kind: "move"; dx: number; dy: number };
+type Drag = { kind: "new" | "corner"; ax: number; ay: number } | { kind: "move"; dx: number; dy: number };
 
-export default function ZoomView({ frame, index, remainMs, scale, onApply, onCancel, onError }: Props) {
+export default function ZoomView({ frame, index, remainMs, scale, onApply, applyRef, onCancel, onError }: Props) {
   const W = frame.width;
   const H = frame.height;
   const [region, setRegion] = useState<Region>(() => ({
@@ -153,9 +154,27 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
     const r = box.current!.getBoundingClientRect();
     const x = Math.max(0, Math.min(W, (e.clientX - r.left) / scale));
     const y = Math.max(0, Math.min(H, (e.clientY - r.top) / scale));
-    const inside = x > region.x && x < region.x + region.w && y > region.y && y < region.y + region.h;
-    drag.current = inside ? { kind: "move", dx: x - region.x, dy: y - region.y } : { kind: "new", ax: x, ay: y };
+    const near = 10 / scale;
+    const corners = [
+      [region.x, region.y, region.x + region.w, region.y + region.h],
+      [region.x + region.w, region.y, region.x, region.y + region.h],
+      [region.x, region.y + region.h, region.x + region.w, region.y],
+      [region.x + region.w, region.y + region.h, region.x, region.y],
+    ];
+    const c = corners.find(([cx, cy]) => Math.abs(x - cx) < near && Math.abs(y - cy) < near);
+    if (c) drag.current = { kind: "corner", ax: c[2], ay: c[3] };
+    else if (x > region.x && x < region.x + region.w && y > region.y && y < region.y + region.h)
+      drag.current = { kind: "move", dx: x - region.x, dy: y - region.y };
+    else drag.current = { kind: "new", ax: x, ay: y };
   };
+
+  useEffect(() => {
+    if (!applyRef) return;
+    applyRef.current = !valid ? null : () => onApply(zoom);
+    return () => {
+      applyRef.current = null;
+    };
+  });
 
   return (
     <div className="tool">
@@ -176,7 +195,12 @@ export default function ZoomView({ frame, index, remainMs, scale, onApply, onCan
             <div
               className="region zoom-region"
               style={{ left: region.x * scale, top: region.y * scale, width: region.w * scale, height: region.h * scale }}
-            />
+            >
+              <b className="h nw" />
+              <b className="h ne" />
+              <b className="h sw" />
+              <b className="h se" />
+            </div>
           )}
         </div>
       </div>

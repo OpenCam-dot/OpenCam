@@ -1,11 +1,11 @@
 // 그리기 화면 (D): 펜으로 그린 그림을 지금 프레임·선택 구간·전체에 덧씌운다.
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { MutableRefObject, useContext, useEffect, useRef, useState } from "react";
 import { IconColorPicker, IconEraser, IconPencil } from "@tabler/icons-react";
 import { FrameInfo, frameUrl, previewMaxW } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
-import { ColorInput, Field, FrameContext, PanelFoot, Scope, ScopePicker, scopeSel, Section, Segmented, Slider, useReportDirty } from "./Panel";
+import { ColorInput, defaultScope, Field, FrameContext, PanelFoot, Scope, ScopePicker, scopeSel, Section, Segmented, Slider, useReportDirty } from "./Panel";
 
 interface Stroke {
   points: [number, number][];
@@ -21,7 +21,8 @@ interface Props {
   frame: FrameInfo;
   scale: number;
   /** target: 덧씌울 프레임 번호 (빈 목록이면 전체, 여러 장이면 처음~끝 구간) */
-  onApply: (rgba: Uint8Array, w: number, h: number, target: number[]) => void;
+  onApply: (rgba: Uint8Array, w: number, h: number, target: number[]) => Promise<boolean | void> | void;
+  applyRef?: MutableRefObject<(() => Promise<boolean | void> | void) | null>;
   onCancel: () => void;
 }
 
@@ -95,7 +96,7 @@ function paintStroke(ctx: CanvasRenderingContext2D, s: Stroke, w: number, h: num
   ctx.restore();
 }
 
-export default function DrawView({ frame, scale, onApply, onCancel }: Props) {
+export default function DrawView({ frame, scale, onApply, applyRef, onCancel }: Props) {
   const frames = useContext(FrameContext);
   const W = frame.width;
   const H = frame.height;
@@ -110,7 +111,7 @@ export default function DrawView({ frame, scale, onApply, onCancel }: Props) {
   const [soft, setSoft] = useState(false);
   const [shadow, setShadow] = useState(false);
   const [tool, setTool] = useState<"pen" | "erase" | "pick">("pen");
-  const [scope, setScope] = useState<Scope>("current");
+  const [scope, setScope] = useState<Scope>(() => defaultScope(frames));
   useReportDirty(strokes.length > 0);
 
   /** 다 그린 획들을 모아 둔 그림. 획 목록이 바뀔 때만 다시 만든다. */
@@ -215,8 +216,16 @@ export default function DrawView({ frame, scale, onApply, onCancel }: Props) {
   const apply = () => {
     const ctx = canvas.current!.getContext("2d")!;
     const data = ctx.getImageData(0, 0, W, H).data;
-    onApply(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), W, H, scopeSel(scope, frames));
+    return onApply(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), W, H, scopeSel(scope, frames));
   };
+
+  useEffect(() => {
+    if (!applyRef) return;
+    applyRef.current = strokes.length === 0 ? null : apply;
+    return () => {
+      applyRef.current = null;
+    };
+  });
 
   return (
     <div className="tool">

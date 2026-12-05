@@ -1,7 +1,7 @@
 // 삽입 화면 (B): 텍스트·이미지·스티커·말풍선을 여러 개 올리고(레이어), 등장/퇴장 애니메이션과 함께 덧씌운다.
 // 그림은 여기(브라우저 캔버스)에서 만들어 Rust로 보낸다. 그래서 윈도우 글꼴·이모지를 그대로 쓸 수 있다.
 
-import { ComponentType, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ComponentType, MutableRefObject, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   IconAlignCenter,
   IconAlignLeft,
@@ -11,6 +11,7 @@ import {
   IconBold,
   IconChevronDown,
   IconClipboard,
+  IconCopy,
   IconItalic,
   IconMessageCircle,
   IconMoodSmile,
@@ -303,12 +304,13 @@ interface Props {
   frame: FrameInfo;
   scale: number;
   /** target: 덧씌울 프레임 번호 (빈 목록이면 전체, 여러 장이면 처음~끝 구간) */
-  onApply: (chunks: InsertChunk[], target: number[]) => void;
+  onApply: (chunks: InsertChunk[], target: number[]) => Promise<boolean | void> | void;
+  applyRef?: MutableRefObject<(() => Promise<boolean | void> | void) | null>;
   onCancel: () => void;
   onError: (m: string) => void;
 }
 
-export default function InsertView({ frame, scale, onApply, onCancel, onError }: Props) {
+export default function InsertView({ frame, scale, onApply, applyRef, onCancel, onError }: Props) {
   const W = frame.width;
   const H = frame.height;
   const frames = useContext(FrameContext);
@@ -387,9 +389,18 @@ export default function InsertView({ frame, scale, onApply, onCancel, onError }:
     setSelId(it.id);
   };
   const remove = () => {
+    if (!selId) return;
     setTouched(true);
-    setItems((all) => all.filter((i) => i.id !== selId));
-    setSelId(items.find((i) => i.id !== selId)?.id ?? 0);
+    setItems((all) => {
+      const next = all.filter((i) => i.id !== selId);
+      setSelId(next[0]?.id ?? 0);
+      return next;
+    });
+  };
+  const duplicate = () => {
+    if (!sel) return;
+    const clone: Item = { ...sel, style: { ...sel.style }, id: nextId.current++, cx: sel.cx + 12, cy: sel.cy + 12 };
+    add(clone);
   };
   /** 순서: 목록 뒤의 것이 위(앞)에 그려진다. d=1이면 한 칸 앞으로 */
   const move = (d: number) => {
@@ -438,6 +449,34 @@ export default function InsertView({ frame, scale, onApply, onCancel, onError }:
     }
   };
 
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyHandlerRef.current = (e: KeyboardEvent) => {
+    // 위에 확인·설정 같은 대화상자가 떠 있으면 그 창의 키다 (Esc가 도구까지 닫지 않게)
+    if (isModalOpen()) return;
+    const target = e.target as HTMLElement;
+    const tag = target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
+    const k = e.key.toLowerCase();
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (e.key === "Escape") onCancel();
+    else if ((e.key === "Delete" || e.key === "Backspace") && sel) {
+      e.preventDefault();
+      remove();
+    } else if (ctrl && k === "d" && sel) {
+      e.preventDefault();
+      duplicate();
+    } else if (ctrl && k === "v") {
+      e.preventDefault();
+      void pasteImage();
+    } else if (!ctrl && !e.altKey && sel && (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+      const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+      update({ cx: sel.cx + dx, cy: sel.cy + dy });
+    }
+  };
+
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       const d = drag.current;
@@ -449,13 +488,7 @@ export default function InsertView({ frame, scale, onApply, onCancel, onError }:
       setItems((all) => all.map((i) => (i.id === d.id ? { ...i, cx: x, cy: y } : i)));
     };
     const onUp = () => (drag.current = null);
-    const onKey = (e: KeyboardEvent) => {
-      // 위에 확인·설정 같은 대화상자가 떠 있으면 그 창의 키다 (Esc가 도구까지 닫지 않게)
-      if (isModalOpen()) return;
-      const tag = (e.target as HTMLElement).tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "Escape") onCancel();
-    };
+    const onKey = (e: KeyboardEvent) => keyHandlerRef.current(e);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     window.addEventListener("keydown", onKey);
@@ -491,6 +524,14 @@ export default function InsertView({ frame, scale, onApply, onCancel, onError }:
   const visible = items.filter((it) => rendered.get(it.id)).length;
   const why =
     items.length === 0 ? "넣을 개체가 없습니다. 위의 '추가'로 넣으세요" : visible === 0 ? "글자가 비어 있어 넣을 것이 없습니다" : null;
+
+  useEffect(() => {
+    if (!applyRef) return;
+    applyRef.current = why !== null ? null : () => onApply(chunks(), scopeSel(scope, frames));
+    return () => {
+      applyRef.current = null;
+    };
+  });
 
   /** 목록에 보일 이름 */
   const nameOf = (it: Item) => {
@@ -620,7 +661,10 @@ export default function InsertView({ frame, scale, onApply, onCancel, onError }:
                         >
                           <IconArrowDown size={16} />
                         </button>
-                        <button className="ghost icon" title="이 개체 삭제" onClick={remove}>
+                        <button className="ghost icon" title="이 개체 복제 (Ctrl+D)" onClick={duplicate}>
+                          <IconCopy size={16} />
+                        </button>
+                        <button className="ghost icon" title="이 개체 삭제 (Delete)" onClick={remove}>
                           <IconTrash size={16} />
                         </button>
                       </span>

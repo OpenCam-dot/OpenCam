@@ -1,6 +1,6 @@
 // 자르기 화면: 미리보기 위에서 영역을 드래그로 고른다.
 
-import { useEffect, useRef, useState } from "react";
+import { MutableRefObject, useEffect, useRef, useState } from "react";
 import { api, FrameInfo, frameUrl, previewMaxW, Rect } from "./api";
 import { Check, isModalOpen } from "./dialogs";
 import SidePanel from "./SidePanel";
@@ -18,7 +18,8 @@ const RATIOS: Record<string, number | null> = {
 interface Props {
   frame: FrameInfo;
   scale: number;
-  onApply: (r: Rect) => void;
+  onApply: (r: Rect) => Promise<boolean | void> | void;
+  applyRef?: MutableRefObject<(() => Promise<boolean | void> | void) | null>;
   onCancel: () => void;
   onError: (m: string) => void;
 }
@@ -27,7 +28,7 @@ type Drag =
   | { kind: "new" | "corner"; ax: number; ay: number }
   | { kind: "move"; dx: number; dy: number };
 
-export default function CropView({ frame, scale, onApply, onCancel, onError }: Props) {
+export default function CropView({ frame, scale, onApply, applyRef, onCancel, onError }: Props) {
   const W = frame.width;
   const H = frame.height;
   const [rect, setRect] = useState<Rect>(() => ({
@@ -117,6 +118,14 @@ export default function CropView({ frame, scale, onApply, onCancel, onError }: P
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("keydown", onKey);
+    };
+  });
+
+  useEffect(() => {
+    if (!applyRef) return;
+    applyRef.current = full ? null : () => onApply(rect);
+    return () => {
+      applyRef.current = null;
     };
   });
 

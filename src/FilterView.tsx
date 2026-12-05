@@ -1,6 +1,6 @@
 // 필터 화면 (F): 여러 필터를 골라 지금 프레임으로 미리 보고, 선택 프레임이나 전체에 적용한다.
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { MutableRefObject, useContext, useEffect, useRef, useState } from "react";
 import { IconEye } from "@tabler/icons-react";
 import { api, Filter, FrameInfo, frameUrl, hexToRgb, previewMaxW, Region } from "./api";
 import { Check, isModalOpen } from "./dialogs";
@@ -266,12 +266,17 @@ interface Props {
   frame: FrameInfo;
   scale: number;
   /** target: 필터를 쓸 프레임 번호 (빈 목록이면 전체) */
-  onApply: (filters: Filter[], target: number[]) => void;
+  onApply: (filters: Filter[], target: number[]) => Promise<boolean | void> | void;
+  applyRef?: MutableRefObject<(() => Promise<boolean | void> | void) | null>;
   onCancel: () => void;
   onError: (m: string) => void;
 }
 
-export default function FilterView({ frame, scale, onApply, onCancel, onError }: Props) {
+type RegionDrag =
+  | { kind: "new" | "corner"; ax: number; ay: number }
+  | { kind: "move"; dx: number; dy: number };
+
+export default function FilterView({ frame, scale, onApply, applyRef, onCancel, onError }: Props) {
   const frames = useContext(FrameContext);
   const [st, setSt] = useState<State>(initialState);
   const [group, setGroup] = useState<Group>("basic");
@@ -288,7 +293,7 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
   const [presets, setPresets] = useState(loadPresets);
   /** 방금 불러온 저장 설정의 이름 (지우기 단추를 보여 주려고) */
   const [loaded, setLoaded] = useState("");
-  const drag = useRef<{ ax: number; ay: number } | null>(null);
+  const drag = useRef<RegionDrag | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
   const filters = buildFilters(st, region);
@@ -324,13 +329,19 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
       const d = drag.current;
       if (!d) return;
       const p = toImage(e);
-      setRegion((r) => ({
-        ...r,
-        x: Math.round(Math.min(d.ax, p.x)),
-        y: Math.round(Math.min(d.ay, p.y)),
-        w: Math.max(1, Math.round(Math.abs(p.x - d.ax))),
-        h: Math.max(1, Math.round(Math.abs(p.y - d.ay))),
-      }));
+      if (d.kind === "move") {
+        setRegion((r) => ({
+          ...r,
+          x: Math.round(Math.max(0, Math.min(frame.width - r.w, p.x - d.dx))),
+          y: Math.round(Math.max(0, Math.min(frame.height - r.h, p.y - d.dy))),
+        }));
+      } else {
+        const w = Math.min(frame.width, Math.max(4, Math.round(Math.abs(p.x - d.ax))));
+        const h = Math.min(frame.height, Math.max(4, Math.round(Math.abs(p.y - d.ay))));
+        const x = Math.max(0, Math.min(Math.round(Math.min(d.ax, p.x)), frame.width - w));
+        const y = Math.max(0, Math.min(Math.round(Math.min(d.ay, p.y)), frame.height - h));
+        setRegion((r) => ({ ...r, x, y, w, h }));
+      }
     };
     const onUp = () => (drag.current = null);
     const onKey = (e: KeyboardEvent) => {
@@ -371,6 +382,14 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
   const onNames = DEFS.filter((d) => st.on[d.kind]).map((d) => d.label);
   const countIn = (g: Group) => DEFS.filter((d) => GROUP_OF[d.kind] === g && st.on[d.kind]).length;
   const why = filters.length === 0 ? "필터를 하나 이상 켜세요" : null;
+
+  useEffect(() => {
+    if (!applyRef) return;
+    applyRef.current = filters.length === 0 ? null : () => onApply(filters, scopeSel(scope, frames));
+    return () => {
+      applyRef.current = null;
+    };
+  });
 
   /** 필터 하나의 세부 값 (켰을 때만) */
   const detail = (d: Def) => (
@@ -435,10 +454,20 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
             if (!usesRegion || e.button !== 0) return;
             e.preventDefault();
             const r = box.current!.getBoundingClientRect();
-            drag.current = {
-              ax: Math.max(0, Math.min(W, (e.clientX - r.left) / scale)),
-              ay: Math.max(0, Math.min(H, (e.clientY - r.top) / scale)),
-            };
+            const x = Math.max(0, Math.min(W, (e.clientX - r.left) / scale));
+            const y = Math.max(0, Math.min(H, (e.clientY - r.top) / scale));
+            const near = 10 / scale;
+            const corners = [
+              [region.x, region.y, region.x + region.w, region.y + region.h],
+              [region.x + region.w, region.y, region.x, region.y + region.h],
+              [region.x, region.y + region.h, region.x + region.w, region.y],
+              [region.x + region.w, region.y + region.h, region.x, region.y],
+            ];
+            const c = corners.find(([cx, cy]) => Math.abs(x - cx) < near && Math.abs(y - cy) < near);
+            if (c) drag.current = { kind: "corner", ax: c[2], ay: c[3] };
+            else if (x > region.x && x < region.x + region.w && y > region.y && y < region.y + region.h)
+              drag.current = { kind: "move", dx: x - region.x, dy: y - region.y };
+            else drag.current = { kind: "new", ax: x, ay: y };
           }}
         >
           <img
@@ -451,7 +480,12 @@ export default function FilterView({ frame, scale, onApply, onCancel, onError }:
             <div
               className={`region ${previewEllipse ? "ellipse" : ""}`}
               style={{ left: region.x * scale, top: region.y * scale, width: region.w * scale, height: region.h * scale }}
-            />
+            >
+              <b className="h nw" />
+              <b className="h ne" />
+              <b className="h sw" />
+              <b className="h se" />
+            </div>
           )}
         </div>
       </div>

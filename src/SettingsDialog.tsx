@@ -268,6 +268,17 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                   <Field label="JPG 내보내기 화질">
                     <NumInput value={s.jpgExportQuality} min={1} max={100} label="JPG 내보내기 화질" onChange={num("jpgExportQuality", 1, 100)} />
                   </Field>
+                  <Field label="프레임 썸네일 크기">
+                    <select
+                      aria-label="프레임 썸네일 크기"
+                      value={s.thumbSize}
+                      onChange={(e) => set("thumbSize", e.target.value as Settings["thumbSize"])}
+                    >
+                      <option value="small">작게</option>
+                      <option value="medium">보통</option>
+                      <option value="large">크게</option>
+                    </select>
+                  </Field>
                 </Section>
                 <Section title="프레임 줄이기 기본값">
                   <Field label="유사도">

@@ -14,6 +14,26 @@ export default function AreaSelector() {
   const [selection, setSelection] = useState<{ a: Point; b: Point } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<Point | null>(null);
+  const [physScale, setPhysScale] = useState<{ sx: number; sy: number }>({
+    sx: window.devicePixelRatio || 1,
+    sy: window.devicePixelRatio || 1,
+  });
+  const refreshScale = () => {
+    const cssW = window.innerWidth;
+    const cssH = window.innerHeight;
+    if (cssW <= 0 || cssH <= 0) return;
+    win
+      .innerSize()
+      .then((sz) => {
+        if (sz.width > 0 && sz.height > 0) setPhysScale({ sx: sz.width / cssW, sy: sz.height / cssH });
+      })
+      .catch(() => {});
+  };
+  useEffect(() => {
+    refreshScale();
+    window.addEventListener("resize", refreshScale);
+    return () => window.removeEventListener("resize", refreshScale);
+  }, []);
   const cancel = async () => {
     const current = ++generation.current;
     busy.current = true;
@@ -32,6 +52,8 @@ export default function AreaSelector() {
         busy.current = false;
         setSelection(null);
         setError(null);
+      } else {
+        refreshScale();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -47,10 +69,15 @@ export default function AreaSelector() {
   const top = selection ? Math.min(selection.a.y, selection.b.y) : 0;
   const width = selection ? Math.abs(selection.a.x - selection.b.x) : 0;
   const height = selection ? Math.abs(selection.a.y - selection.b.y) : 0;
+  const physW = Math.max(1, Math.round(width * physScale.sx));
+  const physH = Math.max(1, Math.round(height * physScale.sy));
+  const sizeTop = top >= 30 ? top - 28 : Math.min(window.innerHeight - 28, top + 6);
+  const sizeLeft = Math.max(4, Math.min(window.innerWidth - 110, left));
 
   return <div className="area-overlay"
     onPointerDown={(e) => {
       if (e.button !== 0 || busy.current) return;
+      refreshScale();
       const p = point(e); start.current = p; setError(null); setSelection({ a: p, b: p });
       e.currentTarget.setPointerCapture(e.pointerId);
     }}
@@ -80,7 +107,16 @@ export default function AreaSelector() {
         if (generation.current === current) { setSelection(null); busy.current = false; }
       }
     }}>
-    <div className="area-hint" style={hint ? { left: hint.x, top: hint.y, transform: "none" } : undefined}>{error ?? "드래그하여 녹화 영역을 선택하세요 · Esc 취소"}</div>
-    {selection && <div className="area-box" style={{ left, top, width, height }} />}
+    {(error || !selection) && (
+      <div className="area-hint" style={hint ? { left: hint.x, top: hint.y, transform: "none" } : undefined}>{error ?? "드래그하여 녹화 영역을 선택하세요 · Esc 취소"}</div>
+    )}
+    {selection && (
+      <>
+        <div className="area-box" style={{ left, top, width, height }} />
+        <div className="area-size" style={{ left: sizeLeft, top: sizeTop }}>
+          {physW} × {physH}
+        </div>
+      </>
+    )}
   </div>;
 }
