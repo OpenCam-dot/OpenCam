@@ -347,13 +347,12 @@ impl Format {
     }
 }
 
-fn to16(v: f32) -> i16 {
-    (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
-}
-
 /// 장치 형식의 소리를 16비트 스테레오로 바꿔 out 뒤에 붙인다.
 /// 1채널은 양쪽에 똑같이, 5.1·7.1은 가운데·뒤 스피커 소리를 양쪽에 섞는다.
 fn to_stereo16(fmt: &Format, data: &[u8], out: &mut Vec<u8>) {
+    if fmt.sample == Sample::F32 && fmt.channels == 2 {
+        return crate::simd::stereo16(data, out);
+    }
     let n = fmt.sample_bytes();
     let read = |frame: &[u8], ch: usize| -> f32 {
         let b = &frame[ch * n..];
@@ -375,8 +374,8 @@ fn to_stereo16(fmt: &Format, data: &[u8], out: &mut Vec<u8>) {
                 (read(frame, 0) + center + read(frame, 4) * 0.707, read(frame, 1) + center + read(frame, 5) * 0.707)
             }
         };
-        out.extend_from_slice(&to16(l).to_le_bytes());
-        out.extend_from_slice(&to16(r).to_le_bytes());
+        out.extend_from_slice(&crate::simd::pcm16(l).to_le_bytes());
+        out.extend_from_slice(&crate::simd::pcm16(r).to_le_bytes());
     }
 }
 

@@ -72,7 +72,7 @@ import { alertAsk, AskHost, confirmAsk } from "./ask";
 import { SidePanelTarget } from "./SidePanel";
 import { ModalInPanel } from "./dialogs";
 import { bandSelect, DirtyReport, FrameContext, TimelineContext, TimelineCtx } from "./Panel";
-import { Band, prefixMs, range } from "./timeline";
+import { Band, frameStarts, range } from "./timeline";
 import { checkForUpdate } from "./updater";
 
 type Dialog = null | "reduce" | "resize" | "delay" | "cut" | "save" | "settings" | "transition" | "summary" | "upscale" | "newBlank" | "collage" | "manage" | "exportFrames";
@@ -169,7 +169,7 @@ export default function Editor() {
 
   const frames = view.frames;
   const cur = frames[Math.min(current, frames.length - 1)];
-  const startMs = useMemo(() => prefixMs(frames.map((f) => f.delayMs)), [frames]);
+  const startMs = useMemo(() => frameStarts(frames.map((f) => f.delayMs)), [frames]);
   const total = startMs[frames.length] ?? 0;
   const curStart = startMs[Math.min(current, frames.length)] ?? 0;
 

@@ -1,0 +1,55 @@
+//! 픽셀·소리 계산. 원본과 출력이 겹치지 않는지, 몇 바이트까지 읽을 수 있는지는 여기서 정한다.
+//! x64 어셈블리는 Windows 호출 규약을 쓴다. 같은 코드를 Linux에서도 직접 시험한다.
+//! 지원하지 않는 CPU와 한 묶음이 안 되는 나머지에는 Rust 계산을 쓴다.
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux"), not(feature = "force-rust")))]
+mod x64;
+
+macro_rules! avx2 {
+    ($body:block) => {
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux"), not(feature = "force-rust")))]
+        if std::is_x86_feature_detected!("avx2") $body
+    };
+}
+
+/// 어셈블리에 맡길 수 있는 온전한 묶음의 길이. Rust로만 계산할 때는 0이다.
+#[inline]
+fn prefix<const BLOCK: usize>(_len: usize) -> usize {
+    avx2!({
+        return _len / BLOCK * BLOCK;
+    });
+    0
+}
+
+mod alpha;
+pub use alpha::{flatten, has_alpha, over, premultiply, rgb_on_white, unpremultiply};
+
+mod color;
+pub use color::{Tone, fill, grayscale, invert, luma, luminance, table, tone};
+
+mod compare;
+pub use compare::{changed_pixels, disposal_span, equal, gif_update, visible_span};
+
+mod compute;
+pub use compute::{accumulate, pcm16, stereo16};
+
+mod mix;
+pub use mix::{Mix, mix};
+
+mod geometry;
+pub use geometry::{reverse, transpose};
+
+mod screen;
+pub use screen::rotated_screen;
+
+mod neighbors;
+pub use neighbors::{blur, median};
+
+mod scan;
+pub use scan::{Weight, chroma, hdr, key_distance, sum};
+
+mod palette;
+pub use palette::Palette;
+
+#[cfg(test)]
+mod tests;

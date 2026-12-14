@@ -7,6 +7,10 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/OpenCam-dot/OpenCam"
 edition = "2024"
 
+[features]
+# 같은 PC에서 어셈블리와 기존 계산을 비교할 때 쓴다.
+force-rust = []
+
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.

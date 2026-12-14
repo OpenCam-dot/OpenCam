@@ -15,6 +15,7 @@ mod project;
 mod recorder;
 mod recovery;
 mod settings;
+mod simd;
 mod superres;
 mod window_picker;
 
@@ -1692,14 +1693,7 @@ fn clipboard_image_png() -> CmdResult<tauri::ipc::Response> {
 fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality: u8) -> anyhow::Result<()> {
     let ext = import::ext_of(path);
     // JPG·BMP는 투명을 못 쓰므로 흰 바탕에 합성
-    let opaque = || -> Vec<u8> {
-        rgba.chunks_exact(4)
-            .flat_map(|p| {
-                let a = p[3] as u32;
-                [0, 1, 2].map(|k| ((p[k] as u32 * a + 255 * (255 - a)) / 255) as u8)
-            })
-            .collect()
-    };
+    let opaque = || crate::simd::rgb_on_white(rgba);
     match ext.as_str() {
         "jpg" | "jpeg" => {
             let file = std::io::BufWriter::new(std::fs::File::create(path)?);

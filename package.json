@@ -9,6 +9,13 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "node --test \"tests/*.test.mjs\"",
+    "asm:build": "npm run build && node scripts/asm/build.mjs",
+    "asm:test": "node scripts/asm/build.mjs --tests",
+    "asm:bench": "node scripts/asm/bench.mjs",
+    "asm:bench:web": "node --expose-gc scripts/asm/bench-web.mjs",
+    "asm:wasm": "node scripts/asm/wasm.mjs",
+    "asm:check": "node scripts/asm/check.mjs",
+    "asm:compare": "node scripts/asm/compare.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

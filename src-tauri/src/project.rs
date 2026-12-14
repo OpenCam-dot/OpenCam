@@ -746,13 +746,12 @@ impl Project {
                 let px = f.rgba();
                 let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
                 for y in 0..h {
-                    for x in 0..w {
-                        if px[((y * w + x) * 4 + 3) as usize] != 0 {
-                            x0 = x0.min(x);
-                            y0 = y0.min(y);
-                            x1 = x1.max(x);
-                            y1 = y1.max(y);
-                        }
+                    let start = y as usize * w as usize * 4;
+                    if let Some((left, right)) = crate::simd::visible_span(&px[start..][..w as usize * 4]) {
+                        x0 = x0.min(left as u32);
+                        y0 = y0.min(y);
+                        x1 = x1.max(right as u32);
+                        y1 = y1.max(y);
                     }
                 }
                 (x1 >= x0 && y1 >= y0).then_some((x0, y0, x1, y1))
@@ -859,6 +858,12 @@ pub fn change_ratio(a: &[u8], b: &[u8], w: u32, h: u32) -> f32 {
         return 1.0;
     }
     let step = ((w as f64 * h as f64 / 40_000.0).sqrt() as u32).max(1);
+    if step == 1 {
+        // 모든 픽셀을 볼 때는 네 채널 각각만 비교한다. 차이 합은 1020을 넘을 수 없다.
+        let n = w as usize * h as usize;
+        let changed = crate::simd::changed_pixels(&a[..n * 4], &b[..n * 4], 20, 1020, usize::MAX);
+        return changed as f32 / n.max(1) as f32;
+    }
     let (mut changed, mut total) = (0u32, 0u32);
     for y in (0..h).step_by(step as usize) {
         for x in (0..w).step_by(step as usize) {
@@ -879,23 +884,13 @@ pub fn is_similar(a: &[u8], b: &[u8], w: u32, h: u32, ratio: f32, t: i32) -> boo
         return false;
     }
     if ratio <= 0.0 {
-        return a == b;
+        return crate::simd::equal(a, b);
     }
-    let limit = ((w * h) as f32 * ratio) as u32;
-    let mut changed = 0u32;
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-        let d0 = (pa[0] as i32 - pb[0] as i32).abs();
-        let d1 = (pa[1] as i32 - pb[1] as i32).abs();
-        let d2 = (pa[2] as i32 - pb[2] as i32).abs();
-        let d3 = (pa[3] as i32 - pb[3] as i32).abs();
-        if d0 > t || d1 > t || d2 > t || d3 > t || d0 + d1 + d2 + d3 > t * 2 {
-            changed += 1;
-            if changed > limit {
-                return false;
-            }
-        }
+    let limit = ((w * h) as f32 * ratio) as u32 as usize;
+    if t < 0 {
+        return a.len() / 4 <= limit;
     }
-    true
+    crate::simd::changed_pixels(a, b, t.min(255) as u8, t.saturating_mul(2), limit) <= limit
 }
 
 /// 기준 프레임과 비교해 비슷한 프레임들의 번호를 돌려준다
@@ -951,18 +946,23 @@ pub fn rotate_rgba(w: u32, h: u32, px: &[u8], r: Rotate) -> (u32, u32, Vec<u8>) 
         _ => (w, h),
     };
     let mut out = vec![0u8; px.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (nx, ny) = match r {
-                Rotate::Right => (h - 1 - y, x),
-                Rotate::Left => (y, w - 1 - x),
-                Rotate::Half => (w - 1 - x, h - 1 - y),
-                Rotate::FlipH => (w - 1 - x, y),
-                Rotate::FlipV => (x, h - 1 - y),
-            };
-            let s = ((y * w + x) * 4) as usize;
-            let d = ((ny * nw + nx) * 4) as usize;
-            out[d..d + 4].copy_from_slice(&px[s..s + 4]);
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 {
+        return (nw, nh, out);
+    }
+    match r {
+        Rotate::Right => crate::simd::transpose(px, &mut out, w, h, true, false),
+        Rotate::Left => crate::simd::transpose(px, &mut out, w, h, false, true),
+        Rotate::Half => crate::simd::reverse(px, &mut out),
+        Rotate::FlipH => {
+            for (s, d) in px.chunks_exact(w * 4).zip(out.chunks_exact_mut(w * 4)) {
+                crate::simd::reverse(s, d);
+            }
+        }
+        Rotate::FlipV => {
+            for (s, d) in px.chunks_exact(w * 4).rev().zip(out.chunks_exact_mut(w * 4)) {
+                d.copy_from_slice(s);
+            }
         }
     }
     (nw, nh, out)

@@ -2,6 +2,7 @@
 //! 아스키 아트, 잔상 효과, 크로마키, 지우개. 모두 RGBA 한 장을 제자리에서 바꾼다(잔상 효과만 프레임 사이).
 
 use crate::effects::{Region, Rgb, box_blur, clamp8, luma};
+use crate::simd::{Mix, mix};
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
@@ -61,22 +62,15 @@ pub fn curve_lut(shadows: f32, midtones: f32, highlights: f32) -> [u8; 256] {
 }
 
 pub fn apply_curve(px: &mut [u8], lut: &[u8; 256]) {
-    for p in px.chunks_exact_mut(4) {
-        for c in &mut p[..3] {
-            *c = lut[*c as usize];
-        }
-    }
+    crate::simd::table(px, &[*lut; 3]);
 }
 
 /// 색상 채널: 밝기와 빨강·녹색·파랑을 따로 (-100 ~ 100)
 pub fn channels(px: &mut [u8], brightness: f32, rgb: [f32; 3]) {
     let b = brightness.clamp(-100.0, 100.0) * 2.55;
     let k = rgb.map(|v| 1.0 + v.clamp(-100.0, 100.0) / 100.0);
-    for p in px.chunks_exact_mut(4) {
-        for c in 0..3 {
-            p[c] = clamp8(p[c] as f32 * k[c] + b);
-        }
-    }
+    let lut = k.map(|gain| std::array::from_fn(|v| clamp8(v as f32 * gain + b)));
+    crate::simd::table(px, &lut);
 }
 
 /// 화이트밸런스. reference가 있으면 그 색이 흰색이 되게, 없으면 전체 평균이 회색이 되게(자동)
@@ -84,56 +78,27 @@ pub fn white_balance(px: &mut [u8], reference: Option<Rgb>) {
     let gains = match reference {
         Some([r, g, b]) => [r, g, b].map(|v| 255.0 / (v.max(1) as f32)),
         None => {
-            let mut sum = [0f64; 3];
-            let mut n = 0f64;
-            for p in px.chunks_exact(4) {
-                if p[3] == 0 {
-                    continue;
-                }
-                for c in 0..3 {
-                    sum[c] += p[c] as f64;
-                }
-                n += 1.0;
-            }
-            if n == 0.0 {
+            let [r, g, b, count] = crate::simd::sum(px, crate::simd::Weight::Visible);
+            if count == 0 {
                 return;
             }
-            let avg = sum.map(|s| (s / n) as f32);
+            let avg = [r, g, b].map(|s| (s as f64 / count as f64) as f32);
             let gray = (avg[0] + avg[1] + avg[2]) / 3.0;
             avg.map(|a| (gray / a.max(1.0)).clamp(0.5, 2.0))
         }
     };
-    for p in px.chunks_exact_mut(4) {
-        for c in 0..3 {
-            p[c] = clamp8(p[c] as f32 * gains[c]);
-        }
-    }
+    let lut = gains.map(|gain| std::array::from_fn(|v| clamp8(v as f32 * gain)));
+    crate::simd::table(px, &lut);
 }
 
 /// 노이즈 감소: 3×3 가운데값(median)을 strength번
 pub fn denoise(px: &mut [u8], w: u32, h: u32, strength: u32) {
-    let (w, h) = (w as usize, h as usize);
-    for _ in 0..strength.clamp(1, 3) {
-        let src = px.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                for c in 0..3 {
-                    let mut v = [0u8; 9];
-                    let mut k = 0;
-                    for dy in 0..3 {
-                        for dx in 0..3 {
-                            let yy = (y + dy).saturating_sub(1).min(h - 1);
-                            let xx = (x + dx).saturating_sub(1).min(w - 1);
-                            v[k] = src[(yy * w + xx) * 4 + c];
-                            k += 1;
-                        }
-                    }
-                    v.sort_unstable();
-                    px[i + c] = v[4];
-                }
-            }
+    let mut src = px.to_vec();
+    for pass in 0..strength.clamp(1, 3) {
+        if pass > 0 {
+            src.copy_from_slice(px);
         }
+        crate::simd::median(&src, px, w as usize, h as usize);
     }
 }
 
@@ -142,13 +107,7 @@ pub fn bloom(px: &mut [u8], w: u32, h: u32, radius: u32, amount: f32, shiny: boo
     let a = amount.clamp(0.0, 100.0) / 100.0;
     let mut soft = px.to_vec();
     box_blur(&mut soft, w, h, radius.clamp(1, 60), 3);
-    for (p, s) in px.chunks_exact_mut(4).zip(soft.chunks_exact(4)) {
-        for c in 0..3 {
-            let (o, b) = (p[c] as f32 / 255.0, s[c] as f32 / 255.0);
-            let v = if shiny { 1.0 - (1.0 - o) * (1.0 - b * a) } else { o + (b - o) * a * 0.7 };
-            p[c] = clamp8(v * 255.0);
-        }
-    }
+    mix(px, Mix::Bloom(&soft, shiny), a);
 }
 
 /// 카툰: 색을 몇 단계로 줄이고 윤곽선을 검게
@@ -158,7 +117,7 @@ pub fn cartoon(px: &mut [u8], w: u32, h: u32, edges: f32, levels: u32) {
     denoise(&mut flat, w, h, 1);
     let lv = levels.clamp(2, 16) as f32;
     let step = 255.0 / (lv - 1.0);
-    let lum: Vec<f32> = px.chunks_exact(4).map(luma).collect();
+    let lum = crate::simd::luminance(px);
     let at = |x: usize, y: usize| lum[y.min(hi - 1) * wi + x.min(wi - 1)];
     // 윤곽 세기가 이 값을 넘으면 선 (edges가 클수록 선이 많다)
     let thr = 255.0 * (1.0 - edges.clamp(0.0, 100.0) / 100.0).max(0.05);
@@ -184,10 +143,7 @@ pub fn cartoon(px: &mut [u8], w: u32, h: u32, edges: f32, levels: u32) {
 /// 판화: 밝기가 threshold(0 ~ 100%)를 넘으면 흰색, 아니면 검정
 pub fn print(px: &mut [u8], threshold: f32) {
     let t = threshold.clamp(0.0, 100.0) * 2.55;
-    for p in px.chunks_exact_mut(4) {
-        let v = if luma(p) > t { 255 } else { 0 };
-        p[..3].fill(v);
-    }
+    crate::simd::grayscale(px, Some(t));
 }
 
 /// 아스키 아트용 5×7 글자 (어두운 것부터 밝은 것 순서)
@@ -214,18 +170,15 @@ pub fn ascii(px: &mut [u8], w: u32, h: u32, cell: u32, color: bool) {
     for by in (0..h).step_by(cell as usize) {
         for bx in (0..w).step_by(cell as usize) {
             let (x1, y1) = ((bx + cell).min(w), (by + cell).min(h));
-            let mut sum = [0u32; 3];
-            let mut n = 0;
+            let mut sum = [0u64; 4];
             for y in by..y1 {
-                for x in bx..x1 {
-                    let i = ((y * w + x) * 4) as usize;
-                    for c in 0..3 {
-                        sum[c] += src[i + c] as u32;
-                    }
-                    n += 1;
+                let row = &src[((y * w + bx) * 4) as usize..((y * w + x1) * 4) as usize];
+                for (s, v) in sum.iter_mut().zip(crate::simd::sum(row, crate::simd::Weight::All)) {
+                    *s += v;
                 }
             }
-            let avg = sum.map(|s| (s / n.max(1)) as u8);
+            let [r, g, b, n] = sum;
+            let avg = [r, g, b].map(|s| (s / n.max(1)) as u8);
             let l = luma(&[avg[0], avg[1], avg[2], 255]);
             let glyph = &ASCII_GLYPHS[((l / 256.0) * 10.0) as usize];
             let ink = if color { avg } else { [255, 255, 255] };
@@ -254,56 +207,48 @@ pub fn afterimage(px: &mut [u8], prev: &[u8], strength: f32) {
         return;
     }
     let s = strength.clamp(0.0, 95.0) / 100.0;
-    for (p, q) in px.iter_mut().zip(prev) {
-        *p = clamp8(*p as f32 * (1.0 - s) + *q as f32 * s);
-    }
+    mix(px, Mix::Trail(prev), s);
 }
 
 /// 크로마키: key 색과 range(%) 안의 색을 투명하게(또는 replace 색으로).
 /// adjacent면 가장자리에서 이어진 부분만 (그림 속 같은 색은 남긴다)
 pub fn chroma_key(px: &mut [u8], w: u32, h: u32, key: Rgb, range: f32, adjacent: bool, replace: Option<Rgb>) {
     let r = (range.clamp(0.0, 100.0) / 100.0 * 441.7).max(1.0);
-    let dist = |p: &[u8]| {
-        let d: f32 = (0..3).map(|c| (p[c] as f32 - key[c] as f32).powi(2)).sum();
-        d.sqrt()
-    };
+    if !adjacent {
+        return crate::simd::chroma(px, key, r, replace);
+    }
+    let dist = |p: &[u8]| crate::simd::key_distance(p, key);
     let n = (w * h) as usize;
     let mut hit = vec![false; n];
-    if adjacent {
-        // 가장자리에서 시작해 이어진 key 색만 (넓이 우선 탐색)
-        let mut queue = std::collections::VecDeque::new();
-        let wi = w as usize;
-        for i in 0..n {
-            let (x, y) = (i % wi, i / wi);
-            if (x == 0 || y == 0 || x == wi - 1 || y == h as usize - 1) && dist(&px[i * 4..i * 4 + 4]) <= r {
-                hit[i] = true;
-                queue.push_back(i);
-            }
+    // 가장자리에서 시작해 이어진 key 색만 (넓이 우선 탐색)
+    let mut queue = std::collections::VecDeque::new();
+    let wi = w as usize;
+    for i in 0..n {
+        let (x, y) = (i % wi, i / wi);
+        if (x == 0 || y == 0 || x == wi - 1 || y == h as usize - 1) && dist(&px[i * 4..i * 4 + 4]) <= r {
+            hit[i] = true;
+            queue.push_back(i);
         }
-        while let Some(i) = queue.pop_front() {
-            let (x, y) = (i % wi, i / wi);
-            let mut visit = |j: usize| {
-                if !hit[j] && dist(&px[j * 4..j * 4 + 4]) <= r {
-                    hit[j] = true;
-                    queue.push_back(j);
-                }
-            };
-            if x > 0 {
-                visit(i - 1);
+    }
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % wi, i / wi);
+        let mut visit = |j: usize| {
+            if !hit[j] && dist(&px[j * 4..j * 4 + 4]) <= r {
+                hit[j] = true;
+                queue.push_back(j);
             }
-            if x + 1 < wi {
-                visit(i + 1);
-            }
-            if y > 0 {
-                visit(i - wi);
-            }
-            if y + 1 < h as usize {
-                visit(i + wi);
-            }
+        };
+        if x > 0 {
+            visit(i - 1);
         }
-    } else {
-        for (i, h) in hit.iter_mut().enumerate() {
-            *h = dist(&px[i * 4..i * 4 + 4]) <= r;
+        if x + 1 < wi {
+            visit(i + 1);
+        }
+        if y > 0 {
+            visit(i - wi);
+        }
+        if y + 1 < h as usize {
+            visit(i + wi);
         }
     }
     for (i, p) in px.chunks_exact_mut(4).enumerate() {

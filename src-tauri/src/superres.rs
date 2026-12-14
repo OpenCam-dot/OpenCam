@@ -104,14 +104,7 @@ fn conv(input: &[f32], h: usize, w: usize, l: &Conv, relu: bool) -> Vec<f32> {
                     let Some(sx) = (x + kx).checked_sub(p).filter(|&v| v < w) else { continue };
                     let src = &input[(sy * w + sx) * l.cin..][..l.cin];
                     let wk = &l.w[(ky * l.k + kx) * l.cin * l.cout..][..l.cin * l.cout];
-                    for (ci, &v) in src.iter().enumerate() {
-                        if v == 0.0 {
-                            continue;
-                        }
-                        for (a, &wt) in acc.iter_mut().zip(&wk[ci * l.cout..(ci + 1) * l.cout]) {
-                            *a += v * wt;
-                        }
-                    }
+                    crate::simd::accumulate(acc, src, wk);
                 }
             }
             if relu {
@@ -129,10 +122,10 @@ pub fn upscale_rgba(w: u32, h: u32, px: &[u8], r: u32) -> (u32, u32, Vec<u8>) {
     let r = r.clamp(2, 4);
     let model = Espcn::new(r as usize);
     let (nw, nh) = (w * r, h * r);
-    let y: Vec<f32> = px
-        .chunks_exact(4)
-        .map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0)
-        .collect();
+    let mut y = crate::simd::luminance(px);
+    for v in &mut y {
+        *v /= 255.0;
+    }
     let big_y = model.run(&y, h as usize, w as usize);
     // 색과 투명도: 부드럽게 늘린 그림의 Cr·Cb·알파를 쓴다
     let mut out = resize_rgba(w, h, px, nw, nh, true);

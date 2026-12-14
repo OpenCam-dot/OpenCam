@@ -1,0 +1,82 @@
+# Windows x64 어셈블리 실험
+
+기준은 OpenCam 0.2.8의 `bc44b6f`다. `experiment/x86-64-asm`에서만 작업한다. 사용자 요청에 따라 원격 저장소에는 올리지 않는다.
+
+## 어디까지 바꿨나
+
+| 구분 | 현재 상태 | 고칠 곳 |
+|---|---|---|
+| Windows 본체 | 릴리스 실행 파일에 쓰이는 Rust 코드와 함께 최적화된 Rust 의존성을 하나의 x86-64 어셈블리 파일로 출력한다. 이 파일을 다시 조립하고 라이브러리를 연결해 실행 파일을 만든다. | 빌드 결과의 `opencam.s` 또는 원본 `src-tauri/src/` |
+| 픽셀과 소리 계산 | 직접 쓴 x64 함수 40개와 인라인 어셈블리를 실제 편집·녹화·저장 경로에 연결했다. | [simd](../src-tauri/src/simd/)와 [bgra.rs](../src-tauri/src/capture/bgra.rs) |
+| 편집 화면 | 재생 시간 누적, 선택 범위 양 끝, 정렬된 선택 구간 묶기, 효과 변화 지점을 WebAssembly로 계산한다. | [timeline.wat](../src/asm/timeline.wat) |
+| 창, 메뉴와 입력 | React와 TypeScript가 WebView2에서 계속 실행된다. 화면 번들은 본체에 리소스로 들어간다. | [src](../src/) |
+
+직접 작성한 어셈블리와 컴파일러가 생성한 코드는 구분한다. 창·장치 제어, 파일 읽기, 편집 이력 등의 원본 Rust는 유지했다. 최적화하면서 사라진 함수와 개발 전용 코드까지 기계적으로 일대일 변환한 것은 아니다. 외부 코덱, Windows 시스템 라이브러리, WebView2와 FFmpeg는 각자의 구현을 쓴다.
+
+## 원본 프로젝트에서 실행 파일 만들기
+
+Node.js 24, Rust 2024판을 지원하는 도구 모음, MinGW-w64 x64의 GCC와 binutils, 프로젝트의 빌드 의존성이 필요하다. 이번에 사용한 조합은 Linux x86-64, rustc 1.100.1, LLVM 23.1.5, GCC 14-posix다. Windows에서는 MinGW 도구가 PATH에 있어야 한다. GCC 이름이 다르면 환경 변수 `OPENCAM_ASM_CC`에 실행 파일 이름이나 경로를 지정한다.
+
+```sh
+npm ci
+rustup target add x86_64-pc-windows-gnu
+npm run asm:build
+npm run asm:test
+```
+
+- `asm:build`는 화면을 빌드한 뒤 본체를 최적화하고 재조립한다. `src-tauri/target/asm/app-…`에 `OpenCam.exe`와 `WebView2Loader.dll`이 생긴다. 두 파일은 같은 폴더에 둔다. 실행하려면 Windows x64와 WebView2 Runtime이 필요하다.
+- `asm:test`는 테스트가 포함된 본체를 따로 조립한다. Windows에서는 `OpenCam-tests.exe`를 실행한다. `npm run asm:test -- --no-run`으로 실행을 생략할 수 있다. 다른 운영체제에서는 `tests-…` 폴더의 실행 파일을 Windows나 Wine으로 확인한다.
+- `CARGO_TARGET_DIR`를 설정했으면 그 폴더 아래의 `asm`을 쓴다. 빌드마다 새 폴더를 만들어 수정 중인 어셈블리를 보존한다.
+- `npm run asm:build -- --force-rust`와 `npm run asm:test -- --force-rust`는 직접 쓴 x64 계산을 끈다. 일반 Cargo 빌드에서도 `--features force-rust`를 쓸 수 있다. 이 설정은 웹뷰 계산과 컴파일러 자체 최적화에는 영향을 주지 않는다.
+
+## 생성한 어셈블리를 수정해서 다시 조립하기
+
+출력 폴더나 재조립 묶음을 푼 폴더에서 작업한다. **LLVM 23과 MinGW만 있으면** 다음 두 명령으로 본체를 다시 만들 수 있다. 테스트 폴더에서는 마지막 파일 이름을 `OpenCam-tests.exe`로 바꾼다.
+
+```sh
+llvm-mc --triple=x86_64-pc-windows-gnu --mcpu=x86-64 --filetype=obj -o opencam.o opencam.s
+x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
+```
+
+원하는 계산만 찾아 고치려면 다음 순서를 쓴다. [재조립 안내](../scripts/asm/REBUILD.md)는 빌드 결과에도 들어 있다.
+
+1. `opencam-symbols.tsv`에서 함수 이름을 찾아 `opencam.s`의 해당 줄로 간다. `symbols.tsv`에는 의존성 기호도 들어 있다. 함수가 인라인되면 호출한 쪽에 코드가 합쳐진다. 줄 번호는 처음 만들었을 때 기준이다.
+2. `opencam.s`를 복사해 둔다. 이 파일은 AT&T 문법이며 저장소의 직접 작성한 `.s`는 Intel 문법이다. 편집할 때 Windows 예외 처리에 필요한 `.seh_*` 지시문을 함께 보존한다.
+3. 한 파일이 너무 크면 원본을 고치기 전에 `node parts.mjs`로 나눈다. 이미 `parts.s`가 있으면 이 단계는 생략한다. `parts.tsv`에서 기호를 찾아 해당 파일을 고친 뒤 위 조립 명령 마지막 인자로 `parts.s`를 쓴다. 원본과 나눈 파일은 서로 독립적이다.
+4. 명령 두 개를 한 번에 실행할 때는 `node rebuild.mjs --llvm`을 쓴다. `--parts`를 덧붙이면 나눈 파일을 쓴다. 같은 폴더의 실행 파일이 새 결과로 바뀐다.
+
+`--llvm`을 생략하면 `rebuild.mjs`는 rustc에 포함된 LLVM 조립기로 `opencam.s`를 읽어 `build/opencam.o`를 만든다. 생성되는 `build/assemble.rs`는 텍스트를 조립기에 전달하는 역할만 한다. 링커는 `link.txt`에 적힌 순서대로 `lib/` 안의 라이브러리와 리소스를 연결한다. 일반 컴파일 결과와 재조립 결과의 코드 배치나 바이트는 달라질 수 있다.
+
+## 직접 작성한 계산
+
+| 위치 | 연결한 기능 |
+|---|---|
+| `capture/bgra.rs`, `screen.rs`, `scan.s`, `transpose.s`, `reverse.s` | 화면의 BGRA 변환, 커서 타일의 알파 보존, HDR 색상 표 읽기, 90도·180도·270도 돌린 모니터 일부 복사 |
+| `compare.s`, `palette.s` | 녹화 화면 비교, 바뀐 픽셀 수, 투명 테두리 자르기, GIF 변경·삭제 영역과 가장 가까운 팔레트 색 |
+| `alpha.s` | 알파 검사, 흐리기 전후 알파 계산, 콜라주 합성, 동영상·JPEG·BMP 배경 처리 |
+| `color.s`, `tone.s`, `scan.s` | 반전, 흑백, 판화, 채도, 세피아, 단색·두 색, 밝기와 색상 표, 화이트밸런스, 크로마키, 모자이크와 아스키 아트의 색 합산 |
+| `mix.s`, `median.s`, `blur.s` | 페이드와 화면 전환, 잔상, 선명하게, 틸트 시프트, 뽀샤시, 노이즈 감소, 상자 흐리기 |
+| `transpose.s`, `reverse.s` | 90도·180도 회전, 좌우 반전, 흐리기용 행·열 교환 |
+| `compute.s` | 32비트 실수 스테레오를 16비트 PCM으로 변환, ESPCN 확대 모델의 채널별 곱셈과 누적 |
+
+- CPU와 운영체제의 AVX2 지원을 실행 중 확인한다. 픽셀 수를 세는 경로는 POPCNT도 확인한다. 지원하지 않거나 한 묶음에 못 미치는 끝부분은 Rust로 계산한다.
+- Rust에서 슬라이스 길이와 크기 곱을 확인한다. `x64.rs`의 독립 함수는 Windows x64 호출 규약을 따른다. 인라인 코드가 변경하는 레지스터는 컴파일러에 알려 준다.
+- 흐리기에서는 알파를 먼저 곱한다. 정수 나눗셈은 나머지를 검사해 몫을 보정한다. GIF는 알파 128 경계, 비슷한 색 기준, 다음 프레임의 투명 영역, 팔레트의 같은 거리 처리 순서를 유지한다.
+- WebAssembly는 한 번에 최대 16 MiB의 작업 공간을 사용한다. 작은 목록, 지원하지 않는 웹뷰, 할당 실패에는 TypeScript 계산을 쓴다. 콘텐츠 보안 정책에는 WebAssembly 컴파일을 허용하는 `'wasm-unsafe-eval'`을 추가했다. JavaScript 문자열 실행은 계속 차단한다.
+- `timeline.wat`를 고치면 WABT의 `wat2wasm`이 있는 환경에서 `npm run asm:wasm`으로 `timeline.generated.ts`를 갱신한다. 평소 빌드에는 WABT가 필요 없다.
+
+## 검사와 시간 비교
+
+```sh
+npm run asm:check
+npm run asm:compare
+npm run asm:bench -- --native --repeat
+npm run asm:bench -- --native --repeat --4k
+npm run asm:bench:web
+```
+
+- `asm:check`는 캡처·픽셀·소리 계산을 기본 경로와 Rust 전용 경로로 각각 실행하고 화면 테스트를 돌린다. Linux와 Windows x64에서는 버퍼 양쪽에 접근을 막은 메모리를 두고 범위를 넘어 읽거나 쓰는지도 검사한다. Linux에 QEMU가 있으면 `-- --qemu`를 붙여 AVX2 지원 전후 CPU에서 비교한다. `--msvc`는 Rust의 x64·ARM64 Windows MSVC 대상을 설치한 경우 해당 계산 모듈을 오브젝트로도 컴파일한다.
+- `asm:compare`에는 `bc44b6f` 기록이 있는 로컬 Git 저장소가 필요하다. 따로 받은 Git 번들을 복원해도 된다. 두 버전의 실제 화면 복사·소리 변환·편집·저장 코드를 임시 폴더에서 빌드하고 결과를 바이트별로 비교한다. GIF 저장은 실행 순서를 번갈아 바꾸며 10회 중앙값을 낸다. `-- --force-rust`로 실험판의 Rust 경로도 원본과 비교한다.
+- `asm:bench`는 실험판 안에서 직접 쓴 어셈블리를 켰을 때와 껐을 때의 개별 계산을 비교한다. 두 실행 파일 모두 같은 최적화 수준을 쓰며 `--native`는 양쪽 모두에 현재 CPU의 명령어를 허용한다. 입력 복원과 출력 해시 검사는 측정에서 뺀다. 계산 결과의 해시가 다르면 멈춘다. 일반 화면은 1920×1080, `--4k`는 3840×2160이다. 일부 항목은 표시된 크기나 반복 횟수를 고정한다. 매번 순서를 바꿔 두 방식으로 7회씩 두 번 잰다. `--repeat`를 붙이면 이 과정을 3번 반복해 항목별로 42회 중앙값을 낸다.
+- `asm:bench:web`은 같은 로컬 Git 기록에서 타임라인 코드를 읽어 실험판과 비교한다. Node.js에서 4번 예열 후 21회 중앙값을 구한다. 화면 표시 시간은 포함하지 않는다.
+- 실제 앱에서 확인할 항목과 측정값은 [작업 기록](TODO.md)에 있다. 실행 파일은 서명하지 않은 실험 빌드다. 정식판과 설정 폴더를 공유하므로 실제 녹화 비교 전에는 정식판을 종료하고 필요한 설정과 작업을 보관한다.

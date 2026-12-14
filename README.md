@@ -4,6 +4,8 @@
 
 *Screen recorder and GIF/video editor for Windows. The UI is in Korean.*
 
+> 이 브랜치는 0.2.8에서 분리한 Windows x64 어셈블리 실험입니다. [실험 범위와 검사 방법](docs/assembly.md), [어셈블리 재조립 방법](scripts/asm/REBUILD.md)을 참고하세요. 아래 다운로드는 정식판입니다.
+
 ## 다운로드
 
 [Releases](https://github.com/OpenCam-dot/OpenCam/releases) 페이지에서 받으세요.

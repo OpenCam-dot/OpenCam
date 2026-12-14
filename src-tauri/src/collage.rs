@@ -132,19 +132,11 @@ fn fit_rounded(w: u32, h: u32, px: &[u8], cw: u32, ch: u32, radius: u32) -> Vec<
 
 /// 칸 그림(cw×ch)을 바탕 위에 알파 합성
 fn paste(dst: &mut [u8], dw: u32, src: &[u8], x: u32, y: u32, cw: u32, ch: u32) {
-    for yy in 0..ch {
-        for xx in 0..cw {
-            let s = ((yy * cw + xx) * 4) as usize;
-            let d = (((y + yy) * dw + x + xx) * 4) as usize;
-            let a = src[s + 3] as u32;
-            if a == 0 {
-                continue;
-            }
-            for k in 0..3 {
-                dst[d + k] = ((src[s + k] as u32 * a + dst[d + k] as u32 * (255 - a)) / 255) as u8;
-            }
-            dst[d + 3] = (a + dst[d + 3] as u32 * (255 - a) / 255).min(255) as u8;
-        }
+    let bytes = cw as usize * 4;
+    for yy in 0..ch as usize {
+        let s = yy * bytes;
+        let d = ((y as usize + yy) * dw as usize + x as usize) * 4;
+        crate::simd::over(&src[s..][..bytes], &mut dst[d..][..bytes]);
     }
 }
 

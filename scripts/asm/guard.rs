@@ -1,0 +1,211 @@
+//! 버퍼의 왼쪽과 오른쪽을 차례로 접근 금지 영역에 붙여 읽기와 쓰기의 경계를 검사한다.
+//! 실제로 범위를 넘으면 이 별도 실행 파일이 바로 멈춘다.
+#![allow(dead_code, unused_imports)]
+#[path = "../../src-tauri/src/capture/bgra.rs"]
+mod bgra;
+#[path = "../../src-tauri/src/simd/mod.rs"]
+mod simd;
+
+use std::ffi::c_void;
+
+const PAGE: usize = 65536;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut c_void, length: usize) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protection: u32) -> *mut c_void;
+    fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+}
+
+struct TestPage(*mut u8);
+
+impl TestPage {
+    fn new() -> Self {
+        // 처음에 3칸을 모두 막고 가운데 1칸만 읽고 쓸 수 있게 한다.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                let p = mmap(std::ptr::null_mut(), 3 * PAGE, 0, 0x22, -1, 0).cast::<u8>();
+                assert_ne!(p as usize, usize::MAX);
+                assert!(!p.is_null());
+                assert_eq!(mprotect(p.add(PAGE).cast(), PAGE, 3), 0);
+                Self(p)
+            }
+            #[cfg(windows)]
+            {
+                let p = VirtualAlloc(std::ptr::null_mut(), 3 * PAGE, 0x2000, 1).cast::<u8>();
+                assert!(!p.is_null());
+                let middle = p.add(PAGE).cast();
+                assert_eq!(VirtualAlloc(middle, PAGE, 0x1000, 4), middle);
+                Self(p)
+            }
+        }
+    }
+
+    fn buffer(&mut self, n: usize, left: bool) -> &mut [u8] {
+        assert!(n <= PAGE);
+        let offset = if left { PAGE } else { PAGE * 2 - n };
+        // 이 슬라이스는 가운데 칸에만 있고, 빌려 쓰는 동안 다른 곳에서 접근할 수 없다.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(offset), n) }
+    }
+
+    fn floats(&mut self, n: usize, left: bool) -> &mut [f32] {
+        let bytes = self.buffer(n.checked_mul(4).unwrap(), left);
+        // 양 끝이 모두 4바이트 경계이고 f32는 모든 비트 모양을 허용한다.
+        unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), n) }
+    }
+}
+
+impl Drop for TestPage {
+    fn drop(&mut self) {
+        // 할당 때 받은 시작 주소 전체를 한 번만 반환한다.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            assert_eq!(munmap(self.0.cast(), PAGE * 3), 0);
+            #[cfg(windows)]
+            assert_ne!(VirtualFree(self.0.cast(), 0, 0x8000), 0);
+        }
+    }
+}
+
+fn main() {
+    let (mut a, mut b, mut c, mut d) = (
+        TestPage::new(),
+        TestPage::new(),
+        TestPage::new(),
+        TestPage::new(),
+    );
+    let lut = [[0u8; 256]; 3];
+    let mut cases = 0usize;
+    for left in [true, false] {
+        let tbl: &[u8; 65536] = (&*d.buffer(65536, left)).try_into().unwrap();
+        for i in (0..=520).chain([1023, 1024, 4095, 4096, 4097, 8192, 8193, 12353, 16383]) {
+            let x = a.buffer(i, left);
+            let y = b.buffer(i, left);
+            let z = c.buffer(i * 2, left);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = (j * 419 + 247) as u8;
+            }
+            y.copy_from_slice(x);
+            std::hint::black_box(simd::equal(x, y));
+            std::hint::black_box(simd::changed_pixels(x, y, 5, 7, usize::MAX));
+            std::hint::black_box(simd::visible_span(x));
+            std::hint::black_box(simd::disposal_span(x, y));
+            std::hint::black_box(simd::sum(x, simd::Weight::Alpha));
+            std::hint::black_box(simd::sum(x, simd::Weight::Visible));
+            std::hint::black_box(simd::sum(x, simd::Weight::All));
+            std::hint::black_box(simd::has_alpha(x));
+            std::hint::black_box(simd::luminance(x));
+            std::hint::black_box(simd::rgb_on_white(x));
+            simd::gif_update(x, y, 0);
+            simd::chroma(x, [124, 174, 99], 33., Some([255, 127, 0]));
+            simd::fill(y, [0, 255, 1, 255]);
+            simd::flatten(x, [140, 150, 255]);
+            simd::hdr(z, y, tbl);
+            bgra::bgra_row_to_rgba(x, y);
+            bgra::rgba_row_to_bgra(y, x);
+            simd::over(x, y);
+            simd::premultiply(x);
+            simd::unpremultiply(x);
+            simd::invert(x);
+            simd::grayscale(x, None);
+            simd::grayscale(x, Some(123.));
+            simd::table(x, &lut);
+            simd::stereo16(x, &mut vec![1]);
+            for m in [
+                simd::Mix::Fade(255),
+                simd::Mix::Rgb(y),
+                simd::Mix::Rgba(y),
+                simd::Mix::Trail(y),
+                simd::Mix::Bloom(y, true),
+                simd::Mix::Bloom(y, false),
+            ] {
+                simd::mix(x, m, 0.17);
+            }
+            for t in [
+                simd::Tone::Saturation(1.31),
+                simd::Tone::Sepia(0.76),
+                simd::Tone::Duo([10, 72, 3], [120, 10, 15]),
+            ] {
+                simd::tone(x, t);
+            }
+            if i % 4 == 0 {
+                simd::reverse(x, y);
+            }
+            if i > 0 && i % 4 == 0 {
+                x.fill(0);
+                y.fill(127);
+                assert_eq!(simd::visible_span(x), None);
+                x[3] = 255;
+                assert_eq!(simd::disposal_span(x, y), Some((0, 0)));
+                x[3] = 0;
+                x[i - 1] = 255;
+                assert_eq!(simd::disposal_span(x, y), Some((i / 4 - 1, i / 4 - 1)));
+            }
+            cases += 1;
+        }
+        for w in 0..=86 {
+            for h in [0, 1, 7, 8, 9, 15, 16, 17, 27] {
+                let i = w * h * 4;
+                let src = a.buffer(i, left);
+                let output = b.buffer(i, left);
+                simd::transpose(src, output, w, h, true, false);
+                simd::transpose(src, output, w, h, false, true);
+                simd::median(src, output, w, h);
+                simd::blur(output, w, h, 3, 1);
+                cases += 1;
+                for turn in 1..=3 {
+                    let pitch = if turn == 2 { w } else { h };
+                    let hdr = c.buffer(i * 2, left);
+                    assert!(simd::rotated_screen(
+                        src,
+                        pitch * 4,
+                        output,
+                        w * 4,
+                        (w, h),
+                        turn,
+                        None
+                    ));
+                    assert!(simd::rotated_screen(
+                        hdr,
+                        pitch * 8,
+                        output,
+                        w * 4,
+                        (w, h),
+                        turn,
+                        Some(tbl)
+                    ));
+                    cases += 2;
+                }
+            }
+        }
+        for channels in [1, 4, 32, 64] {
+            for width in [4, 9, 16, 32, 64] {
+                let acc = a.floats(width, left);
+                let input = b.floats(channels, left);
+                let weight = c.floats(width * channels, left);
+                input.fill(1.0);
+                weight.fill(1.0);
+                acc.fill(0.0);
+                simd::accumulate(acc, input, weight);
+                assert!(acc.iter().all(|&v| v == channels as f32));
+                cases += 1;
+            }
+        }
+    }
+    println!("보호 페이지 양쪽 경계 검사 통과 {}건", cases);
+}

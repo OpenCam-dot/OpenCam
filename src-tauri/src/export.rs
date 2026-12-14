@@ -518,12 +518,10 @@ fn draw_progress(px: &mut [u8], w: u32, h: u32, pos: f32, s: &Settings) {
     let bg = bgr(s.embed_progress_bg_color);
     let filled = (w as f32 * pos.clamp(0.0, 1.0)).round() as u32;
     for y in h - lw..h {
-        for x in 0..w {
-            let c = if x < filled { fg } else { bg };
-            let i = ((y * w + x) * 4) as usize;
-            px[i..i + 3].copy_from_slice(&c);
-            px[i + 3] = 255;
-        }
+        let row = &mut px[(y * w * 4) as usize..][..(w * 4) as usize];
+        let (filled, empty) = row.split_at_mut((filled * 4) as usize);
+        crate::simd::fill(filled, [fg[0], fg[1], fg[2], 255]);
+        crate::simd::fill(empty, [bg[0], bg[1], bg[2], 255]);
     }
 }
 
@@ -693,8 +691,9 @@ fn write_gif<W: Write>(
         Some(n) => enc.set_repeat(gif::Repeat::Finite(n - 1))?,
         None => enc.set_repeat(gif::Repeat::Infinite)?,
     }
-    // 캔버스에 남아 있는 픽셀의 원본 색. None은 투명한 곳이며 숨은 RGB와는 비교하지 않는다.
-    let mut sent: Vec<Option<[u8; 3]>> = vec![None; w * h];
+    // 보낸 원본 색을 RGBA로 기억한다. 알파가 0이면 빈 곳이라서 숨은 RGB와 비교하지 않는다.
+    let mut sent = vec![0u8; w * h * 4];
+    let tolerance = if s.gif_remove_similar_pixels { tol } else { 0 };
     let delays = gif_delays_cs(frames);
     // 어느 픽셀을 새로 쓸지는 원본만 보고 정해지므로 순서대로 빠르게 정하고,
     // 무거운 색 줄이기·압축은 여러 프레임을 한꺼번에 나눠 한다 (메모리를 위해 몇 장씩 끊어서).
@@ -706,47 +705,27 @@ fn write_gif<W: Write>(
         let jobs: Vec<(usize, usize, usize, usize, usize, gif::DisposalMethod, Vec<imagequant::RGBA>)> = chunk
             .iter()
             .map(|&i| {
-                let px = next_rgba.take().unwrap();
+                let mut px = next_rgba.take().unwrap();
                 next_rgba = frames.get(i + 1).map(Frame::rgba);
-                // 첫 장은 전체 영역을 쓴다. 지워진 곳은 색이 같아도 반드시 다시 쓴다.
-                let changed: Vec<bool> = if i == 0 {
-                    vec![true; w * h]
-                } else {
-                    (0..w * h)
-                        .map(|k| {
-                            let p = &px[k * 4..k * 4 + 4];
-                            p[3] >= 128
-                                && match sent[k] {
-                                    None => true,
-                                    Some(rgb) if s.gif_remove_similar_pixels => (0..3).any(|c| p[c].abs_diff(rgb[c]) > tol),
-                                    Some(rgb) => p[..3] != rgb,
-                                }
-                        })
-                        .collect()
-                };
-                let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+                crate::simd::gif_update(&mut px, &mut sent, tolerance);
+                // 첫 장은 투명한 곳까지 포함해 전체 영역을 쓴다.
+                let (mut x0, mut y0, mut x1, mut y1) = if i == 0 { (0, 0, w, h) } else { (w, h, 0, 0) };
+                let mut dispose = gif::DisposalMethod::Keep;
                 for y in 0..h {
-                    for x in 0..w {
-                        let k = y * w + x;
-                        if changed[k] {
-                            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
-                            if px[k * 4 + 3] >= 128 {
-                                sent[k] = Some([px[k * 4], px[k * 4 + 1], px[k * 4 + 2]]);
-                            }
+                    let row = y * w * 4..(y + 1) * w * 4;
+                    let mut include = |(left, right): (usize, usize)| {
+                        (x0, y0, x1, y1) = (x0.min(left), y0.min(y), x1.max(right + 1), y1.max(y + 1));
+                    };
+                    if i > 0 {
+                        if let Some(span) = crate::simd::visible_span(&px[row.clone()]) {
+                            include(span);
                         }
                     }
-                }
-                // Background는 이 프레임의 표시가 끝난 뒤 자기 사각형만 비운다.
-                // 다음 장에서 투명해질 곳까지 넓히되, 넓힌 부분은 투명 색으로 넣어 지금 화면을 유지한다.
-                let mut dispose = gif::DisposalMethod::Keep;
-                if let Some(next) = &next_rgba {
-                    for y in 0..h {
-                        for x in 0..w {
-                            let k = y * w + x;
-                            if sent[k].is_some() && next[k * 4 + 3] < 128 {
-                                dispose = gif::DisposalMethod::Background;
-                                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
-                            }
+                    // 다음 장에서 투명해질 곳까지 사각형을 넓힌다. 지금 장의 색은 그대로 둔다.
+                    if let Some(next) = &next_rgba {
+                        if let Some(span) = crate::simd::disposal_span(&sent[row.clone()], &next[row]) {
+                            dispose = gif::DisposalMethod::Background;
+                            include(span);
                         }
                     }
                 }
@@ -760,14 +739,13 @@ fn write_gif<W: Write>(
                     for x in x0..x1 {
                         let k = y * w + x;
                         let p = &px[k * 4..k * 4 + 4];
-                        let a = if changed[k] && p[3] >= 128 { 255 } else { 0 };
-                        rgba.push(imagequant::RGBA::new(p[0], p[1], p[2], a));
+                        rgba.push(imagequant::RGBA::new(p[0], p[1], p[2], p[3]));
                     }
                 }
                 if dispose == gif::DisposalMethod::Background {
                     // 다음 장은 표시 뒤 사각형 전체가 지워진 상태를 기준으로 판단한다.
                     for y in y0..y1 {
-                        sent[y * w + x0..y * w + x1].fill(None);
+                        sent[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
                     }
                 }
                 (i, x0, y0, x1 - x0, y1 - y0, dispose, rgba)
@@ -845,15 +823,10 @@ fn refine_nearest(px: &[imagequant::RGBA], palette: &mut [imagequant::RGBA], ind
                 }
             }
         }
-        // 초록 값 순으로 늘어놓고, 픽셀의 초록 값 자리에서 양옆으로 넓혀 가다가 초록 차이만으로도
-        // 지금까지 찾은 거리보다 멀어지면 멈춘다. 같은 색 픽셀이 많아서 색마다 한 번만 찾는다.
-        let mut by_g: Vec<(i32, i32, i32, u8)> = palette
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.a != 0)
-            .map(|(j, c)| (i32::from(c.g), i32::from(c.r), i32::from(c.b), j as u8))
-            .collect();
-        by_g.sort_unstable();
+        // 한 팔레트에 대해 같은 색은 한 번만 찾는다.
+        let search = crate::simd::Palette::new(
+            palette.iter().enumerate().filter(|(_, c)| c.a != 0).map(|(j, c)| [c.r, c.g, c.b, j as u8]),
+        );
         let mut cache: std::collections::HashMap<u32, u8, std::hash::BuildHasherDefault<ColorHasher>> = Default::default();
         for (p, i) in px.iter().zip(indices.iter_mut()) {
             if p.a == 0 {
@@ -863,48 +836,7 @@ fn refine_nearest(px: &[imagequant::RGBA], palette: &mut [imagequant::RGBA], ind
                 continue;
             }
             let key = u32::from(p.r) << 16 | u32::from(p.g) << 8 | u32::from(p.b);
-            *i = *cache.entry(key).or_insert_with(|| nearest_by_g(&by_g, i32::from(p.r), i32::from(p.g), i32::from(p.b)));
-        }
-    }
-}
-
-/// by_g(초록, 빨강, 파랑, 번호, 초록 순 정렬)에서 (r, g, b)와 가장 가까운 색의 번호
-fn nearest_by_g(by_g: &[(i32, i32, i32, u8)], r: i32, g: i32, b: i32) -> u8 {
-    let start = by_g.partition_point(|e| e.0 < g);
-    let (mut best_d, mut best) = (i32::MAX, by_g.first().map_or(0, |e| e.3));
-    let (mut lo, mut hi) = (start, start);
-    loop {
-        let mut moved = false;
-        if hi < by_g.len() {
-            let (cg, cr, cb, j) = by_g[hi];
-            let dg = (cg - g).pow(2);
-            if dg < best_d {
-                let d = dg + (cr - r).pow(2) + (cb - b).pow(2);
-                if d < best_d {
-                    (best_d, best) = (d, j);
-                }
-                hi += 1;
-                moved = true;
-            } else {
-                hi = by_g.len();
-            }
-        }
-        if lo > 0 {
-            let (cg, cr, cb, j) = by_g[lo - 1];
-            let dg = (cg - g).pow(2);
-            if dg < best_d {
-                let d = dg + (cr - r).pow(2) + (cb - b).pow(2);
-                if d < best_d {
-                    (best_d, best) = (d, j);
-                }
-                lo -= 1;
-                moved = true;
-            } else {
-                lo = 0;
-            }
-        }
-        if !moved {
-            return best;
+            *i = *cache.entry(key).or_insert_with(|| search.nearest(p.r, p.g, p.b));
         }
     }
 }
@@ -1539,16 +1471,7 @@ pub fn finish_mp4(video: &Path, audio: Option<&Path>, total: std::time::Duration
 
 /// 투명한 부분을 배경색(RGB, `bgr()`로 바꾼 값) 위에 합성한다 (MP4는 투명을 지원하지 않는다)
 fn composite_over(px: &mut [u8], rgb: [u8; 3]) {
-    for p in px.chunks_exact_mut(4) {
-        let a = p[3] as u32;
-        if a == 255 {
-            continue;
-        }
-        for k in 0..3 {
-            p[k] = ((p[k] as u32 * a + rgb[k] as u32 * (255 - a)) / 255) as u8;
-        }
-        p[3] = 255;
-    }
+    crate::simd::flatten(px, rgb);
 }
 
 /// name.png → name_0001.png, name_0002.png ...
@@ -2433,8 +2356,9 @@ mod tests {
 
         // 초록 순 탐색이 모든 색을 보는 방법과 같은 답을 내는지 무작위로 확인
         let pal: Vec<(i32, i32, i32)> = (0..64u32).map(|i| ((i * 37 % 256) as i32, (i * 91 % 256) as i32, (i * 53 % 256) as i32)).collect();
-        let mut by_g: Vec<(i32, i32, i32, u8)> = pal.iter().enumerate().map(|(j, &(r, g, b))| (g, r, b, j as u8)).collect();
-        by_g.sort_unstable();
+        let search = crate::simd::Palette::new(
+            pal.iter().enumerate().map(|(j, &(r, g, b))| [r as u8, g as u8, b as u8, j as u8]),
+        );
         let dist = |j: u8, r: i32, g: i32, b: i32| {
             let (pr, pg, pb) = pal[j as usize];
             (pr - r).pow(2) + (pg - g).pow(2) + (pb - b).pow(2)
@@ -2442,7 +2366,7 @@ mod tests {
         for k in 0..2000i32 {
             let (r, g, b) = (k * 17 % 256, k * 29 % 256, k * 43 % 256);
             let brute = (0..64u8).min_by_key(|&j| dist(j, r, g, b)).unwrap();
-            assert_eq!(dist(nearest_by_g(&by_g, r, g, b), r, g, b), dist(brute, r, g, b));
+            assert_eq!(dist(search.nearest(r as u8, g as u8, b as u8), r, g, b), dist(brute, r, g, b));
         }
     }
 

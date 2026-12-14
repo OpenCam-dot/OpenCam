@@ -10,7 +10,7 @@
 mod bgra;
 
 use anyhow::{Context, Result, anyhow};
-use bgra::{bgra_pixel_to_rgba, bgra_row_to_rgba};
+use bgra::bgra_row_to_rgba;
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -321,7 +321,12 @@ impl Output {
             }
             let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             let bpp = if hdr { 8 } else { 4 };
-            let src = std::slice::from_raw_parts(map.pData as *const u8, (map.RowPitch * h) as usize);
+            let Some(bytes) = (map.RowPitch as usize).checked_mul(h as usize).filter(|&n| n <= isize::MAX as usize)
+            else {
+                self.context.Unmap(staging, 0);
+                return Err(anyhow!("화면 이미지 크기가 너무 큽니다"));
+            };
+            let src = std::slice::from_raw_parts(map.pData as *const u8, bytes);
             let copied = copy_part(
                 &Texture { px: src, pitch: map.RowPitch as usize, w: w as usize, h: h as usize, bpp, hdr },
                 self.quarter,
@@ -415,43 +420,53 @@ fn copy_part(
     let (need_w, need_h) = if quarter % 2 == 1 { (mh, mw) } else { (mw, mh) };
     if tex.w < need_w
         || tex.h < need_h
-        || tex.pitch < tex.w * tex.bpp
-        || tex.px.len() < tex.pitch * tex.h
-        || fx + w > mw
-        || fy + h > mh
+        || tex.bpp != if tex.hdr { 8 } else { 4 }
+        || tex.w.checked_mul(tex.bpp).is_none_or(|n| n > tex.pitch)
+        || tex.pitch.checked_mul(tex.h).is_none_or(|n| n > tex.px.len())
+        || fx.checked_add(w).is_none_or(|n| n > mw)
+        || fy.checked_add(h).is_none_or(|n| n > mh)
     {
         return Err(anyhow!("화면 이미지 크기({}×{})가 모니터({mw}×{mh})와 맞지 않습니다", tex.w, tex.h));
     }
-    let put = |s: &[u8], d: &mut [u8]| if tex.hdr { hdr_pixel_to_rgba(s, d) } else { bgra_pixel_to_rgba(s, d) };
-    for row in 0..h {
-        let d = &mut canvas[((ty + row) * canvas_w + tx) * 4..][..w * 4];
-        let y = fy + row;
-        if quarter == 0 {
-            let src = &tex.px[y * tex.pitch + fx * tex.bpp..][..w * tex.bpp];
-            if tex.hdr {
-                hdr_row_to_rgba(src, d);
-            } else {
-                bgra_row_to_rgba(src, d);
-            }
-            continue;
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let last = ty.checked_add(h - 1).and_then(|y| y.checked_mul(canvas_w)).and_then(|n| n.checked_add(tx));
+    if canvas_w > usize::MAX / 4
+        || tx.checked_add(w).is_none_or(|n| n > canvas_w)
+        || last.and_then(|n| n.checked_add(w)).is_none_or(|n| n > canvas.len() / 4)
+    {
+        return Err(anyhow!("녹화 영역이 캔버스보다 큽니다"));
+    }
+    let dst = &mut canvas[(ty * canvas_w + tx) * 4..];
+    if quarter != 0 {
+        // 회전 전 이미지에서 잘라낼 직사각형의 왼쪽 위를 먼저 구한다.
+        let (sx, sy) = match quarter {
+            1 => (fy, mw - fx - w),
+            2 => (mw - fx - w, mh - fy - h),
+            _ => (mh - fy - h, fx),
+        };
+        let src = &tex.px[sy * tex.pitch + sx * tex.bpp..];
+        let lut = tex.hdr.then(hdr_srgb_lut);
+        if !crate::simd::rotated_screen(src, tex.pitch, dst, canvas_w * 4, (w, h), quarter, lut) {
+            return Err(anyhow!("회전한 화면의 줄 간격이나 크기가 맞지 않습니다"));
         }
-        for (col, dp) in d.chunks_exact_mut(4).enumerate() {
-            let x = fx + col;
-            let (sx, sy) = match quarter {
-                1 => (y, mw - 1 - x),
-                2 => (mw - 1 - x, mh - 1 - y),
-                _ => (mh - 1 - y, x),
-            };
-            put(&tex.px[sy * tex.pitch + sx * tex.bpp..][..tex.bpp], dp);
+        return Ok(());
+    }
+    for row in 0..h {
+        let d = &mut dst[row * canvas_w * 4..][..w * 4];
+        let src = &tex.px[(fy + row) * tex.pitch + fx * tex.bpp..][..w * tex.bpp];
+        if tex.hdr {
+            hdr_row_to_rgba(src, d);
+        } else {
+            bgra_row_to_rgba(src, d);
         }
     }
     Ok(())
 }
 
 fn clear_canvas_black(buf: &mut [u8]) {
-    for p in buf.chunks_exact_mut(4) {
-        p.copy_from_slice(&[0, 0, 0, 255]);
-    }
+    crate::simd::fill(buf, [0, 0, 0, 255]);
 }
 
 /// 모든 FP16 비트 값(65536개) → sRGB 8비트 변환표
@@ -468,24 +483,9 @@ fn hdr_srgb_lut() -> &'static [u8; 65536] {
     })
 }
 
-#[inline]
-fn hdr_pixel_to_rgba(s: &[u8], d: &mut [u8]) {
-    let lut = hdr_srgb_lut();
-    d[0] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
-    d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
-    d[2] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
-    d[3] = 255;
-}
-
 /// scRGB(선형, 1.0 = 80nit 흰색) FP16 → sRGB 8비트 RGBA
 fn hdr_row_to_rgba(src: &[u8], dst: &mut [u8]) {
-    let lut = hdr_srgb_lut();
-    for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
-        d[0] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
-        d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
-        d[2] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
-        d[3] = 255;
-    }
+    crate::simd::hdr(src, dst, hdr_srgb_lut());
 }
 
 /// 원을 반투명하게 덮는다(RGBA 캔버스). ring이면 테두리만.
@@ -592,12 +592,7 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, opt: &CursorOptions) {
                 let t = &mut tile[(ty * S as usize + tx) * 4..][..area.w as usize * 4];
                 let c = &mut canvas[(((area.y + y) * region.w + area.x) * 4) as usize..][..area.w as usize * 4];
                 if to_tile {
-                    for (tp, cp) in t.chunks_exact_mut(4).zip(c.chunks_exact(4)) {
-                        tp[0] = cp[2];
-                        tp[1] = cp[1];
-                        tp[2] = cp[0];
-                        tp[3] = cp[3];
-                    }
+                    bgra::rgba_row_to_bgra(c, t);
                 } else {
                     bgra_row_to_rgba(t, c);
                 }
@@ -681,6 +676,52 @@ mod tests {
                 for x in 0..2 {
                     assert_eq!(&canvas[(y * 2 + x) * 4..][..4], &expected_rgba(1 + x, 1 + y), "회전 {quarter}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_crop_respects_padding_and_canvas_offsets_in_hdr_and_bgra() {
+        let (mw, mh) = (41, 93);
+        let (w, h) = (27, 73);
+        let (fx, fy) = (9, 4);
+        let (tx, ty, stride) = (3, 2, 35);
+        for quarter in 0..4 {
+            let (tw, th, bgra) = rotated_texture(mw, mh, quarter);
+            for hdr in [false, true] {
+                let bpp = if hdr { 8 } else { 4 };
+                let pitch = tw * bpp + 24;
+                let mut px = vec![0x99; pitch * th];
+                let fp = |v: u8| half::f16::from_f32(v as f32 / 100.0);
+                for (i, p) in bgra.chunks_exact(4).enumerate() {
+                    let d = &mut px[i / tw * pitch + i % tw * bpp..][..bpp];
+                    if hdr {
+                        for (pair, &v) in d.chunks_exact_mut(2).zip([&p[2], &p[1], &p[0], &p[3]]) {
+                            pair.copy_from_slice(&fp(v).to_le_bytes());
+                        }
+                    } else {
+                        d.copy_from_slice(p);
+                    }
+                }
+                let tex = Texture { px: &px, pitch, w: tw, h: th, bpp, hdr };
+                let mut canvas = vec![0x5a; ((ty + h - 1) * stride + tx + w) * 4];
+                let mut expected = canvas.clone();
+                assert!(
+                    copy_part(&tex, quarter, (mw, mh), (fx, fy), (w, h), &mut canvas[1..], stride, (tx, ty)).is_err()
+                );
+                copy_part(&tex, quarter, (mw, mh), (fx, fy), (w, h), &mut canvas, stride, (tx, ty)).unwrap();
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut rgba = expected_rgba(fx + x, fy + y);
+                        if hdr {
+                            for v in &mut rgba[..3] {
+                                *v = hdr_srgb_lut()[fp(*v).to_bits() as usize];
+                            }
+                        }
+                        expected[((ty + y) * stride + tx + x) * 4..][..4].copy_from_slice(&rgba);
+                    }
+                }
+                assert_eq!(canvas, expected, "회전 {quarter}, HDR {hdr}");
             }
         }
     }

@@ -1,0 +1,196 @@
+# 입력 두 개와 양쪽에서 읽을 바이트 수(32의 배수, 0 제외)
+.text
+.p2align 4
+.globl oc_equal
+oc_equal:
+    # 화면이 바뀌었으면 첫 묶음에서 바로 끝낸다. 같으면 네 묶음씩 합쳐 검사한다.
+    vmovdqu ymm0, [rcx]
+    vpxor ymm0, ymm0, [rdx]
+    vptest ymm0, ymm0
+    jnz .Lnot_equal
+    mov eax, 32
+    mov r9, r8
+    sub r9, 128
+    jb .Lsame_tail
+    cmp rax, r9
+    ja .Lsame_tail
+.Lsame_row:
+    vmovdqu ymm0, [rcx + rax]
+    vmovdqu ymm1, [rcx + rax + 32]
+    vmovdqu ymm2, [rcx + rax + 64]
+    vmovdqu ymm3, [rcx + rax + 96]
+    vpxor ymm0, ymm0, [rdx + rax]
+    vpxor ymm1, ymm1, [rdx + rax + 32]
+    vpxor ymm2, ymm2, [rdx + rax + 64]
+    vpxor ymm3, ymm3, [rdx + rax + 96]
+    vpor ymm0, ymm0, ymm1
+    vpor ymm2, ymm2, ymm3
+    vpor ymm0, ymm0, ymm2
+    vptest ymm0, ymm0
+    jnz .Lnot_equal
+    add rax, 128
+    cmp rax, r9
+    jbe .Lsame_row
+.Lsame_tail:
+    cmp rax, r8
+    je .Lsame_end
+    vmovdqu ymm0, [rcx + rax]
+    vpxor ymm0, ymm0, [rdx + rax]
+    vptest ymm0, ymm0
+    jnz .Lnot_equal
+    add rax, 32
+    jmp .Lsame_tail
+.Lsame_end:
+    mov eax, 1
+    vzeroupper
+    ret
+.Lnot_equal:
+    xor eax, eax
+    vzeroupper
+    ret
+
+# R9D는 채널 기준, 다섯 번째 인자는 네 채널 합 기준, 여섯 번째 인자는 허용 픽셀 수
+.p2align 4
+.globl oc_changed
+oc_changed:
+    vmovd xmm0, r9d
+    vpbroadcastb ymm0, xmm0
+    vpbroadcastd ymm1, dword ptr [rsp + 40]
+    mov r11, [rsp + 48]
+    vpxor ymm5, ymm5, ymm5
+    xor eax, eax
+.Ldiff_loop:
+    vmovdqu ymm2, [rcx]
+    vmovdqu ymm3, [rdx]
+    # 양 방향으로 0 아래를 잘라 빼고 합쳐서 절댓값을 만든다.
+    vpsubusb ymm4, ymm2, ymm3
+    vpsubusb ymm3, ymm3, ymm2
+    vpor ymm4, ymm3, ymm4
+    vpsubusb ymm3, ymm4, ymm0
+    # 인접한 두 채널씩 더하고 두 쌍을 다시 더한다. 최대 1020이다.
+    vpmaddubsw ymm4, ymm4, [rip + .Lbyte_ones]
+    vpmaddwd ymm4, ymm4, [rip + .Lword_ones]
+    vpcmpgtd ymm4, ymm4, ymm1
+    vpor ymm3, ymm3, ymm4
+    vpcmpeqd ymm3, ymm3, ymm5
+    vmovmskps r10d, ymm3
+    xor r10d, 255
+    popcnt r10d, r10d
+    add rax, r10
+    cmp rax, r11
+    ja .Ldiff_end
+    add rcx, 32
+    add rdx, 32
+    sub r8, 32
+    jnz .Ldiff_loop
+.Ldiff_end:
+    vzeroupper
+    ret
+
+.p2align 5
+.Lbyte_ones:
+    .fill 32, 1, 1
+.Lword_ones:
+    .fill 16, 2, 1
+
+# RCX는 RGBA, RDX는 32 이상인 4의 배수. 하위 32비트는 첫 좌표, 상위는 끝 좌표.
+.p2align 4
+.globl oc_visible
+oc_visible:
+    # 다음 그림을 주면 그 자리의 알파가 128 미만인 픽셀만 남긴다.
+    mov r11, r8
+    sub rdx, 32
+    xor r8d, r8d
+    vpxor ymm1, ymm1, ymm1
+.Lfrom_left:
+    vmovdqu ymm0, [rcx + r8]
+    test r11, r11
+    jz .Lalpha_left
+    vmovdqu ymm2, [r11 + r8]
+    vpsrad ymm2, ymm2, 31
+    vpandn ymm0, ymm2, ymm0
+.Lalpha_left:
+    vpsrld ymm0, ymm0, 24
+    vpcmpeqd ymm0, ymm0, ymm1
+    vmovmskps eax, ymm0
+    xor eax, 255
+    jnz .Lgot_left
+    cmp r8, rdx
+    je .Lempty
+    add r8, 32
+    cmp r8, rdx
+    cmova r8, rdx
+    jmp .Lfrom_left
+.Lgot_left:
+    bsf eax, eax
+    shr r8, 2
+    add eax, r8d
+.Lfrom_right:
+    vmovdqu ymm0, [rcx + rdx]
+    test r11, r11
+    jz .Lalpha_right
+    vmovdqu ymm2, [r11 + rdx]
+    vpsrad ymm2, ymm2, 31
+    vpandn ymm0, ymm2, ymm0
+.Lalpha_right:
+    vpsrld ymm0, ymm0, 24
+    vpcmpeqd ymm0, ymm0, ymm1
+    vmovmskps r9d, ymm0
+    xor r9d, 255
+    jnz .Lgot_right
+    xor r10d, r10d
+    sub rdx, 32
+    cmovb rdx, r10
+    jmp .Lfrom_right
+.Lgot_right:
+    bsr r9d, r9d
+    shr rdx, 2
+    add edx, r9d
+    shl rdx, 32
+    or rax, rdx
+    vzeroupper
+    ret
+.Lempty:
+    mov rax, -1
+    vzeroupper
+    ret
+
+.p2align 5
+.Lgif_rgb:
+    .fill 8, 4, 0x00ffffff
+.Lgif_alpha:
+    .fill 8, 4, 0xff000000
+
+# 현재 그림(RCX)의 RGB와 마지막으로 보낸 색(RDX)을 비교한다.
+.p2align 4
+.globl oc_gif_update
+oc_gif_update:
+    vmovd xmm5, r9d
+    vpbroadcastb ymm5, xmm5
+.Lgif_compare:
+    vmovdqu ymm0, [rcx]
+    vmovdqu ymm1, [rdx]
+    vpsubusb ymm2, ymm0, ymm1
+    vpsubusb ymm3, ymm1, ymm0
+    vpor ymm2, ymm2, ymm3
+    vpsubusb ymm2, ymm2, ymm5
+    vpand ymm2, ymm2, [rip + .Lgif_rgb]
+    vpxor ymm3, ymm3, ymm3
+    vpcmpeqd ymm2, ymm2, ymm3
+    # 직전에 불투명한 색을 보냈고 RGB 차이가 기준 안이면 건너뛴다.
+    vpsrad ymm3, ymm1, 31
+    vpand ymm2, ymm2, ymm3
+    vpsrad ymm4, ymm0, 31
+    vpandn ymm4, ymm2, ymm4
+    vpand ymm0, ymm0, [rip + .Lgif_rgb]
+    vpand ymm2, ymm4, [rip + .Lgif_alpha]
+    vpor ymm0, ymm0, ymm2
+    vpblendvb ymm1, ymm1, ymm0, ymm4
+    vmovdqu [rcx], ymm0
+    vmovdqu [rdx], ymm1
+    add rcx, 32
+    add rdx, 32
+    sub r8, 32
+    jnz .Lgif_compare
+    vzeroupper
+    ret

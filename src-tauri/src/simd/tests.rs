@@ -1,0 +1,651 @@
+use super::*;
+
+// 같은 입력으로 CPU와 빌드 옵션을 바꿔 가며 비교한다.
+fn bytes(len: usize, seed: u32) -> Vec<u8> {
+    let mut s = seed;
+    (0..len)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s as u8
+        })
+        .collect()
+}
+
+#[test]
+fn equal_checks_every_byte_and_length() {
+    let a = bytes(193, 402);
+    for len in 0..=a.len() {
+        let mut b = a[..len].to_vec();
+        assert_eq!(equal(&a, &b), len == a.len());
+        assert!(equal(&a[..len], &b));
+        for i in 0..len {
+            b[i] ^= 1;
+            assert!(!equal(&a[..len], &b));
+            b[i] ^= 1;
+        }
+    }
+}
+
+#[test]
+fn changed_counts_rgba_once_and_uses_strict_limits() {
+    let a = bytes(2071, 1007);
+    let b = bytes(2114, 3024);
+    for offset in 0..32 {
+        let (a, b) = (&a[offset..], &b[32 - offset..]);
+        for t in [0u8, 1, 20, 30, 63, 127, 128, 200, 254, 255] {
+            for sum in [2 * i32::from(t), 1020] {
+                let n = a
+                    .chunks_exact(4)
+                    .zip(b.chunks_exact(4))
+                    .filter(|(p, q)| {
+                        let mut total = 0;
+                        for i in 0..4 {
+                            let delta = p[i].abs_diff(q[i]);
+                            if delta > t {
+                                return true;
+                            }
+                            total += i32::from(delta);
+                        }
+                        total > sum
+                    })
+                    .count();
+                for limit in [0, 1, 8, 61, n.saturating_sub(1), n, usize::MAX] {
+                    let found = changed_pixels(a, b, t, sum, limit);
+                    if n > limit {
+                        assert!(found > limit && found <= n);
+                    } else {
+                        assert_eq!(found, n);
+                    }
+                }
+            }
+        }
+    }
+    let mut b = [0; 36];
+    b[..4].copy_from_slice(&[20, 20, 0, 0]);
+    b[4..8].copy_from_slice(&[15, 16, 10, 0]);
+    b[31] = 21;
+    b[35] = 20;
+    assert_eq!(changed_pixels(&[0; 36], &b, 20, 40, 10), 2);
+}
+
+#[test]
+fn visible_span_handles_transparent_pixels_and_overlapping_reads() {
+    for len in 0..69 {
+        let mut row = [100, 200, 255, 0].repeat(len);
+        assert_eq!(visible_span(&row), None);
+        for x in 0..len {
+            row[x * 4 + 3] = 1;
+            for y in x..len {
+                row[y * 4 + 3] = 255;
+                assert_eq!(visible_span(&row), Some((x, y)));
+                row[y * 4 + 3] = 0;
+                row[x * 4 + 3] = 1;
+            }
+            row[x * 4 + 3] = 0;
+        }
+    }
+}
+
+#[test]
+fn blend_matches_integer_division_and_preserves_padding() {
+    let bg = [0u8, 128, 255];
+    for offset in 0..32 {
+        for count in [0, 1, 3, 4, 5, 7, 8, 15, 16, 21, 255, 256, 1025] {
+            let src = bytes(offset + count * 4 + 1, (offset + 211) as u32);
+            let row = &src[offset..];
+            let sentinel = bytes(offset + row.len() + 5, 581);
+            let mut dst = sentinel.clone();
+            let mut expected = sentinel.clone();
+            let end = offset + row.len();
+            for (p, q) in row.chunks_exact(4).zip(expected[offset..end].chunks_exact_mut(4)) {
+                let a = u32::from(p[3]);
+                for k in 0..3 {
+                    q[k] = ((p[k] as u32 * a + q[k] as u32 * (255 - a)) / 255) as u8;
+                }
+                q[3] = (a + q[3] as u32 * (255 - a) / 255) as u8;
+            }
+            over(row, &mut dst[offset..end]);
+            assert_eq!(dst, expected);
+            let mut v = row.to_vec();
+            let mut w = row.to_vec();
+            flatten(&mut v, bg);
+            premultiply(&mut w);
+            let rgb = rgb_on_white(row);
+            assert_eq!(rgb.len(), count * 3);
+            for (i, p) in row.chunks_exact(4).enumerate() {
+                let a = p[3] as u32;
+                for k in 0..3 {
+                    let c = u32::from(p[k]);
+                    assert_eq!(w[i * 4 + k], ((c * a + 127) / 255) as u8);
+                    assert_eq!(v[i * 4 + k], ((c * a + bg[k] as u32 * (255 - a)) / 255) as u8);
+                    assert_eq!(rgb[i * 3 + k], ((c * a + 255 * (255 - a)) / 255) as u8);
+                }
+                assert_eq!(v[i * 4 + 3], 255);
+                assert_eq!(w[i * 4 + 3], p[3]);
+            }
+            assert_eq!(v.last(), row.last());
+            assert_eq!(w.last(), row.last());
+            assert!(!has_alpha(&v));
+            assert_eq!(has_alpha(row), row.chunks_exact(4).any(|p| p[3] != 255));
+        }
+    }
+}
+
+#[test]
+fn every_alpha_and_channel_value() {
+    let mut p = Vec::with_capacity(256 * 256 * 4);
+    for a in 0..=255u8 {
+        for c in 0..=255u8 {
+            p.extend_from_slice(&[c, 255 - c, a, a]);
+        }
+    }
+    let mut q = p.clone();
+    let mut premul = p.clone();
+    flatten(&mut q, [255, 0, 17]);
+    premultiply(&mut premul);
+    let rgb = rgb_on_white(&p);
+    for i in 0..256 * 256 {
+        let a = i / 256;
+        let c = i % 256;
+        assert_eq!(q[4 * i], ((c * a + 255 * (255 - a)) / 255) as u8);
+        assert_eq!(q[4 * i + 1], ((255 - c) * a / 255) as u8);
+        assert_eq!(q[4 * i + 2], ((a * a + 17 * (255 - a)) / 255) as u8);
+        assert_eq!(rgb[3 * i], q[4 * i]);
+        assert_eq!(premul[4 * i], ((c * a + 127) / 255) as u8);
+        assert_eq!(premul[4 * i + 3], a as u8);
+    }
+}
+
+#[test]
+fn color_table_and_fill_match_each_channel() {
+    let lut: [[u8; 256]; 3] = std::array::from_fn(|k| std::array::from_fn(|c| (c * (41 + k) + 71 * k) as u8));
+    for len in [0, 3, 12, 31, 32, 33, 100, 4095, 4096, 4097, 65567] {
+        let src = bytes(len, 48329);
+        let mut dst = src.clone();
+        table(&mut dst, &lut);
+        for (p, q) in src.chunks_exact(4).zip(dst.chunks_exact(4)) {
+            assert_eq!(q, [lut[0][p[0] as usize], lut[1][p[1] as usize], lut[2][p[2] as usize], p[3]]);
+        }
+        fill(&mut dst, [255, 83, 9, 203]);
+        invert(&mut dst);
+        for q in dst.chunks_exact(4) {
+            assert_eq!(q, [0, 172, 246, 203]);
+        }
+        assert_eq!(&dst[len / 4 * 4..], &src[len / 4 * 4..]);
+    }
+}
+
+#[test]
+fn luma_matches_f32_order_threshold_and_rounding() {
+    let mut src = bytes(8195 * 4, 8805021);
+    for c in 0..=255u8 {
+        src.extend_from_slice(&[c, c, c, c]);
+    }
+    let lum: Vec<f32> =
+        src.chunks_exact(4).map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).collect();
+    assert_eq!(luminance(&src), lum);
+    for t in [None, Some(0.), Some(127.5), Some(255.), Some(lum[42])] {
+        let mut dst = src.clone();
+        grayscale(&mut dst, t);
+        for ((p, q), &y) in src.chunks_exact(4).zip(dst.chunks_exact(4)).zip(&lum) {
+            let v = match t {
+                Some(th) => (y > th) as u8 * 255,
+                None => y.round() as u8,
+            };
+            assert_eq!(q, [v, v, v, p[3]]);
+        }
+    }
+}
+
+#[test]
+fn float_stereo_rounds_halves_clips_and_keeps_pairs() {
+    let mut data = vec![42u8];
+    for v in [-0., 0., -1., 1., -2., 2., f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.005, 0.25, -0.25] {
+        data.extend(v.to_le_bytes());
+    }
+    for i in -32767..32767 {
+        let v = (i as f32 + 0.5) / 32767.;
+        for sample in [v.next_down(), v, v.next_up()] {
+            data.extend(sample.to_le_bytes());
+        }
+    }
+    data.extend(bytes(8192, 42));
+    for len in (0..=95).chain([data.len() - 1]) {
+        let mut out = vec![1, 2, 3];
+        let mut expected = out.clone();
+        let input = &data[1..1 + len];
+        for s in input[..len / 8 * 8].chunks_exact(4) {
+            let v = f32::from_le_bytes(s.try_into().unwrap());
+            expected.extend(((v.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
+        }
+        stereo16(input, &mut out);
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(out.iter().zip(&expected).position(|(a, b)| a != b), None);
+    }
+}
+
+#[test]
+fn convolution_follows_input_order_and_ignores_zero_weights_rows() {
+    for width in [0, 4, 7, 9, 16, 32, 64] {
+        for channels in [0, 1, 5, 32, 64] {
+            let input: Vec<_> = bytes(channels, 123)
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| match i % 6 {
+                    1 => -0.,
+                    3 => 0.,
+                    _ => v as f32 / 91. - 1.2,
+                })
+                .collect();
+            let mut weights: Vec<_> =
+                bytes(1 + width * channels, 53).into_iter().map(|v| v as f32 / 255. - 0.5).collect();
+            let mut got = vec![0.99; width + 2];
+            let mut want = got.clone();
+            for (i, &v) in input.iter().enumerate() {
+                for j in 0..width {
+                    let w = &mut weights[1 + i * width + j];
+                    if v != 0. {
+                        want[j + 1] += v * *w;
+                    } else {
+                        *w = f32::NAN;
+                    }
+                }
+            }
+            accumulate(&mut got[1..1 + width], &input, &weights[1..]);
+            assert_eq!(got, want, "{width} / {channels}");
+        }
+    }
+}
+
+#[test]
+fn mixes_keep_the_same_alpha_and_rounding_as_the_filters() {
+    let input = bytes(65537, 7);
+    let other = bytes(65536, 12345);
+    for len in [0, 4, 8, 13, 259, 65536] {
+        let data = &input[1..1 + len];
+        let q = &other[..len];
+        for t in [-2., -0.9, 0., 0.07, 0.3, 0.5, 0.7, 1., f32::NAN] {
+            for mode in [
+                Mix::Rgb(q),
+                Mix::Rgba(q),
+                Mix::Trail(q),
+                Mix::Fade(0),
+                Mix::Fade(255),
+                Mix::Bloom(q, false),
+                Mix::Bloom(q, true),
+            ] {
+                let mut got = data.to_vec();
+                mix(&mut got, mode, t);
+                for i in 0..len {
+                    if i % 4 == 3 && !matches!(mode, Mix::Trail(_) | Mix::Rgba(_)) {
+                        assert_eq!(got[i], data[i]);
+                        continue;
+                    }
+                    let (a, b) = (data[i] as f32, q[i] as f32);
+                    let expected = match mode {
+                        Mix::Fade(color) => a + (color as f32 - a) * t,
+                        Mix::Rgb(_) if t < 0. => a + (a - b) * -t,
+                        Mix::Rgb(_) | Mix::Rgba(_) => a + (b - a) * t,
+                        Mix::Trail(_) => a * (1. - t) + b * t,
+                        Mix::Bloom(_, true) => (1. - (1. - a / 255.) * (1. - b / 255. * t)) * 255.,
+                        Mix::Bloom(_, false) => (a / 255. + (b / 255. - a / 255.) * t * 0.7) * 255.,
+                    };
+                    assert_eq!(got[i], expected.round().clamp(0., 255.) as u8, "i={i}, t={t}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tiles_flip_both_axes_with_non_square_and_short_edges() {
+    for w in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 40, 257] {
+        for h in [0, 1, 5, 8, 9, 13, 16, 17, 25] {
+            let n = w * h * 4;
+            let input = bytes(n + 1, 899);
+            let src = &input[1..];
+            let mut got = vec![42; n + 5];
+            reverse(src, &mut got[2..2 + n]);
+            assert!(src.chunks_exact(4).rev().eq(got[2..2 + n].chunks_exact(4)));
+            for flip_y in [true, false] {
+                for flip_x in [true, false] {
+                    transpose(src, &mut got[2..2 + n], w, h, flip_y, flip_x);
+                    assert_eq!(&got[..2], &[42; 2]);
+                    assert_eq!(&got[2 + n..], &[42; 3]);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let nx = if flip_y { h - 1 - y } else { y };
+                            let ny = if flip_x { w - 1 - x } else { x };
+                            let i = (y * w + x) * 4;
+                            let j = (ny * h + nx) * 4 + 2;
+                            assert_eq!(&got[j..j + 4], &src[i..i + 4], "{w}x{h}, {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn median_matches_sort_including_clamped_edges_and_alpha() {
+    for w in [0, 1, 2, 3, 8, 9, 10, 11, 16, 18, 19, 1921] {
+        for h in [0, 1, 2, 4, 9] {
+            let input = bytes(w * h * 4 + 1, 111);
+            let src = &input[1..];
+            let mut dst = vec![0; src.len() + 6];
+            median(src, &mut dst[3..3 + src.len()], w, h);
+            for i in 0..src.len() {
+                let (x, y, c) = (i / 4 % w, i / 4 / w, i % 4);
+                let mut v = [0u8; 9];
+                for (k, b) in v.iter_mut().enumerate() {
+                    let xx = (x + k % 3).saturating_sub(1).min(w - 1);
+                    let yy = (y + k / 3).saturating_sub(1).min(h - 1);
+                    *b = src[(yy * w + xx) * 4 + c];
+                }
+                v.sort();
+                assert_eq!(dst[3 + i], if c == 3 { src[i] } else { v[4] }, "{w}x{h} at {i}");
+            }
+            assert_eq!(dst[..3], [0; 3]);
+            assert_eq!(dst[3 + src.len()..], [0; 3]);
+        }
+    }
+}
+
+#[test]
+fn unpremultiply_keeps_zero_alpha_and_clips_the_quotient() {
+    let mut px: Vec<u8> = (0..65536).flat_map(|i| [i as u8, !i as u8, (i / 319) as u8, (i / 256) as u8]).collect();
+    px.extend([1, 2, 3, 5, 6]);
+    let mut expected = px.clone();
+    for p in expected.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    unpremultiply(&mut px);
+    assert_eq!(px.iter().zip(expected).position(|(&x, y)| x != y), None);
+}
+
+#[test]
+fn blur_matches_the_clamped_average_with_and_without_tiles() {
+    for (w, h) in [(0, 0), (1, 5), (7, 9), (8, 8), (9, 11), (16, 17), (18, 15), (47, 25)] {
+        for (r, passes) in [(0, 1), (1, 0), (1, 1), (2, 3), (7, 1), (12, 1), (100, 1), (128, 1), (129, 1)] {
+            let mut expected = bytes(w * h * 4, 991);
+            let mut got = expected.clone();
+            blur(&mut got, w, h, r, passes);
+            for _ in 0..passes {
+                for horizontal in [true, false] {
+                    let input = expected.clone();
+                    for (i, out) in expected.iter_mut().enumerate() {
+                        let (x, y) = (i / 4 % w, i / 4 / w);
+                        let mut sum = 0;
+                        for offset in 0..=r * 2 {
+                            let sx = if horizontal { (x + offset).saturating_sub(r).min(w - 1) } else { x };
+                            let sy = if horizontal { y } else { (y + offset).saturating_sub(r).min(h - 1) };
+                            sum += input[(sy * w + sx) * 4 + i % 4] as usize;
+                        }
+                        *out = (sum / (2 * r + 1)) as u8;
+                    }
+                }
+            }
+            assert_eq!(got.iter().zip(expected).position(|(&a, b)| a != b), None, "{w}x{h}, r={r}, passes={passes}");
+        }
+    }
+    for r in 1..=128 {
+        let mut flat = vec![255; 9 * 9 * 4];
+        blur(&mut flat, 9, 9, r, 1);
+        assert!(flat.iter().all(|&v| v == 255));
+    }
+}
+
+#[test]
+fn weighted_sums_keep_the_four_channels_separate() {
+    let all = bytes(2 * 65536 * 4 + 69, 55981);
+    for len in [0, 7, 8, 13, 24, 256, 65536 * 4 - 1, 65536 * 4, all.len() - 1] {
+        for input in [&all[1..1 + len], &vec![255; len]] {
+            for mode in [Weight::All, Weight::Alpha, Weight::Visible] {
+                let mut expected = [0u64; 4];
+                for p in input.chunks_exact(4) {
+                    let w = match mode {
+                        Weight::Alpha => p[3] as u64,
+                        Weight::Visible if p[3] == 0 => 0,
+                        _ => 1,
+                    };
+                    for i in 0..3 {
+                        expected[i] += p[i] as u64 * w;
+                    }
+                    expected[3] += w;
+                }
+                assert_eq!(sum(input, mode), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn chroma_includes_the_boundary_and_keeps_removed_colors() {
+    let data = bytes(2061, 8499);
+    for key in [[0; 3], [255; 3], [0, 255, 0], [18, 58, 144]] {
+        for color in [None, Some([0; 3]), Some([255, 14, 235])] {
+            let distance = |p: &[u8]| (0..3).map(|c| (p[c] as f32 - key[c] as f32).powi(2)).sum::<f32>().sqrt();
+            let r = distance(&data[12..16]);
+            for radius in [1., 48., 250., 442., r.next_down(), r, r.next_up(), f32::NAN] {
+                let mut want = data.clone();
+                let mut got = data.clone();
+                for p in want.chunks_exact_mut(4) {
+                    if distance(p) <= radius {
+                        if let Some([r, g, b]) = color {
+                            p.copy_from_slice(&[r, g, b, 255]);
+                        } else {
+                            p[3] = 0;
+                        }
+                    }
+                }
+                chroma(&mut got, key, radius, color);
+                assert_eq!(got.iter().zip(&want).position(|(a, b)| a != b), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn hdr_lut_accepts_all_half_bits_and_honors_short_destinations() {
+    let lut: Box<[u8; 65536]> = bytes(65536, 200).into_boxed_slice().try_into().unwrap();
+    let mut src = vec![42];
+    for i in 0..=u16::MAX {
+        for v in [i, !i, i.swap_bytes(), 5] {
+            src.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for n in (0..=65).chain([65536 * 8]) {
+        for m in [n / 2, n / 2 + 7, n / 3] {
+            let mut dst = vec![7; m + 1];
+            hdr(&src[1..1 + n], &mut dst[1..], &lut);
+            let used = (m / 4).min(n / 8);
+            for i in 0..used {
+                let j = i * 4 + 1;
+                assert_eq!(&dst[j..j + 4], [lut[i], lut[65535 - i], lut[(i as u16).swap_bytes() as usize], 255]);
+            }
+            assert_eq!(dst[0], 7);
+            assert!(dst[used * 4 + 1..].iter().all(|&v| v == 7));
+        }
+    }
+}
+
+#[test]
+fn tone_filters_match_one_pixel_at_a_time_without_changing_alpha() {
+    let input = bytes(20003, 118);
+    for mode in [
+        Tone::Saturation(0.),
+        Tone::Saturation(0.275),
+        Tone::Saturation(1.),
+        Tone::Saturation(1.99),
+        Tone::Saturation(2.),
+        Tone::Sepia(0.),
+        Tone::Sepia(0.137),
+        Tone::Sepia(0.5),
+        Tone::Sepia(1.),
+        Tone::Duo([0; 3], [200, 110, 30]),
+        Tone::Duo([218, 17, 145], [0, 210, 22]),
+    ] {
+        let mut expected = input.clone();
+        for p in expected.chunks_exact_mut(4) {
+            let alpha = p[3];
+            // 한 픽셀만 주면 같은 옵션으로 Rust 계산만 실행된다.
+            tone(p, mode);
+            assert_eq!(p[3], alpha);
+        }
+        let mut got = input.clone();
+        tone(&mut got, mode);
+        assert_eq!(got.iter().zip(expected).position(|(&a, b)| a != b), None);
+    }
+}
+
+#[test]
+fn gif_updates_only_new_opaque_colors_and_expands_to_clear_the_next_frame() {
+    let frame = bytes(1056, 1019);
+    let next = bytes(1056, 205);
+    for len in (0..=89).chain([127, 1024, 1052]) {
+        for tol in [0, 1, 30, 127, 128, 254, 255] {
+            let mut sent = vec![0; len];
+            let mut reference: Vec<Option<[u8; 3]>> = vec![None; len / 4];
+            for round in 0..5 {
+                let mut px = frame[round..round + len].to_vec();
+                if round == 2 {
+                    px = frame[1..1 + len].to_vec();
+                }
+                for (i, p) in px.chunks_exact_mut(4).enumerate() {
+                    p[3] = [0, 127, 128, 192, 255][i % 5];
+                }
+                let mut expected = px.clone();
+                for (p, s) in expected.chunks_exact_mut(4).zip(&mut reference) {
+                    let changed = p[3] >= 128 && s.is_none_or(|rgb| (0..3).any(|k| p[k].abs_diff(rgb[k]) > tol));
+                    if changed {
+                        *s = Some([p[0], p[1], p[2]]);
+                    }
+                    p[3] = if changed { 255 } else { 0 };
+                }
+                gif_update(&mut px, &mut sent, tol);
+                assert_eq!(px, expected);
+                for (s, orig) in sent.chunks_exact(4).zip(&reference) {
+                    let color = (s[3] != 0).then_some([s[0], s[1], s[2]]);
+                    assert_eq!(color, *orig);
+                }
+                let q = &next[round..round + len];
+                let to_clear: Vec<_> = (0..len / 4).filter(|&i| reference[i].is_some() && q[i * 4 + 3] < 128).collect();
+                let bounds = to_clear.first().copied().zip(to_clear.last().copied());
+                assert_eq!(disposal_span(&sent, q), bounds);
+                if let Some((x0, x1)) = bounds {
+                    sent[x0 * 4..(x1 + 1) * 4].fill(0);
+                    reference[x0..=x1].fill(None);
+                }
+            }
+        }
+    }
+    let sent = [0, 0, 0, 255].repeat(41);
+    let mut next = [0, 0, 0, 128].repeat(41);
+    assert_eq!(disposal_span(&sent, &next), None);
+    for pos in 0..41 {
+        next[pos * 4 + 3] = 127;
+        assert_eq!(disposal_span(&sent, &next), Some((pos, pos)));
+        next[pos * 4 + 3] = 128;
+    }
+}
+
+#[test]
+fn palette_matches_original_walk_order_for_ties_and_partial_blocks() {
+    let random = bytes(1024, 372);
+    for n in [0, 1, 6, 7, 8, 9, 13, 16, 17, 31, 32, 63, 129, 244, 249, 255, 256] {
+        let mut colors: Vec<_> =
+            random.chunks_exact(4).take(n).enumerate().map(|(j, x)| [x[0], x[1], x[2], j as u8]).collect();
+        if n >= 8 {
+            colors[0] = [11, 140, 80, 0];
+            colors[1] = [9, 140, 80, 1];
+            colors[2] = [12, 139, 80, 2];
+            colors[3] = [9, 140, 80, 3];
+        }
+        let palette = Palette::new(colors.iter().copied());
+        colors.sort_unstable_by_key(|&[r, g, b, j]| (g, r, b, j));
+        for [r, g, b] in [[10, 140, 80], [9, 140, 80], [0, 0, 0], [255, 255, 255]]
+            .into_iter()
+            .chain(random.windows(3).map(|v| [v[0], v[1], v[2]]))
+        {
+            let start = colors.partition_point(|p| p[1] < g);
+            let order = (0..n).flat_map(|i| [Some(start + i), start.checked_sub(i + 1)]);
+            let want = order
+                .flatten()
+                .filter_map(|i| colors.get(i))
+                .min_by_key(|c| {
+                    (i32::from(c[0]) - r as i32).pow(2)
+                        + (i32::from(c[1]) - g as i32).pow(2)
+                        + (i32::from(c[2]) - b as i32).pow(2)
+                })
+                .map_or(0, |p| p[3]);
+            assert_eq!(palette.nearest(r, g, b), want, "{n}색 {r}/{g}/{b}");
+        }
+    }
+    // 정렬 순서의 양 끝에서도 마지막 9비트 순번을 정확히 읽어야 한다.
+    let full = Palette::new((0..=255).map(|v| [v, 127, v, v]));
+    assert_eq!(full.nearest(255, 0, 255), 255);
+    assert_eq!(full.nearest(0, 255, 0), 0);
+}
+
+#[test]
+fn portrait_capture_reads_only_the_cropped_rows_in_both_color_formats() {
+    let table: Box<[u8; 65536]> = bytes(65536, 81).into_boxed_slice().try_into().unwrap();
+    for quarter in 1..=3 {
+        for lut in [None, Some(&*table)] {
+            let bpp = if lut.is_some() { 8 } else { 4 };
+            for w in [1, 7, 8, 9, 16, 17, 31, 62, 79] {
+                for h in [1, 7, 8, 9, 17, 63, 64, 65, 71, 72, 128, 137] {
+                    let (sw, sh) = if quarter == 2 { (w, h) } else { (h, w) };
+                    let (pitch, stride) = (sw * bpp + 7, w * 4 + 19);
+                    let input = bytes(3 + (sh - 1) * pitch + sw * bpp, (w * 1049 + h) as u32);
+                    let mut want = vec![0x31; 13 + (h - 1) * stride + w * 4];
+                    let mut got = want.clone();
+                    // 기준은 반대로 입력의 각 픽셀이 출력 어디로 가는지를 따라간다.
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let (dx, dy) = match quarter {
+                                1 => (w - 1 - y, x),
+                                2 => (w - 1 - x, h - 1 - y),
+                                _ => (y, h - 1 - x),
+                            };
+                            let s = &input[3 + y * pitch + x * bpp..][..bpp];
+                            let d = &mut want[13 + dy * stride + dx * 4..][..4];
+                            d[3] = 255;
+                            if let Some(t) = lut {
+                                for (out, pair) in d[..3].iter_mut().zip(s.chunks_exact(2)) {
+                                    *out = t[pair[0] as usize + 256 * pair[1] as usize];
+                                }
+                            } else {
+                                d[..3].copy_from_slice(&[s[2], s[1], s[0]]);
+                            }
+                        }
+                    }
+                    assert!(rotated_screen(&input[3..], pitch, &mut got[13..], stride, (w, h), quarter, lut));
+                    assert_eq!(want, got, "{quarter}회 회전, {w}×{h}, 픽셀당 {bpp}바이트");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_capture_rejects_short_rows_before_any_write() {
+    let src = [1u8; 16 * 8 * 4];
+    let mut dst = [0u8; 16 * 8 * 4];
+    assert!(!rotated_screen(&src[1..], 64, &mut dst, 32, (8, 16), 1, None));
+    assert!(!rotated_screen(&src, 64, &mut dst[1..], 32, (8, 16), 3, None));
+    assert!(!rotated_screen(&src, 63, &mut dst, 32, (8, 16), 1, None));
+    assert!(!rotated_screen(&src, 32, &mut dst, 31, (8, 16), 2, None));
+    assert!(!rotated_screen(&src, usize::MAX, &mut dst, 32, (8, 16), 1, None));
+    assert!(!rotated_screen(&src, 64, &mut dst, 32, (8, usize::MAX), 1, None));
+    assert!(!rotated_screen(&src, 64, &mut dst, 32, (8, 16), 0, None));
+    assert_eq!(dst, [0; 16 * 8 * 4]);
+}

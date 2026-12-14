@@ -1,6 +1,7 @@
 //! 2단계 효과: 필터, 화면 전환, 그림·텍스트·이미지 덧씌우기(등장/퇴장 애니메이션).
 //! 모두 RGBA 픽셀 한 장을 제자리에서 바꾸는 함수들이다. 어느 프레임에 쓸지는 project.rs가 정한다.
 
+use crate::simd::{Mix, Tone, mix, tone};
 use serde::Deserialize;
 
 /// 일부 영역에만 쓰는 필터(흐리게·모자이크)의 영역
@@ -165,18 +166,12 @@ pub(crate) fn clamp8(v: f32) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
 }
 
-pub(crate) fn luma(p: &[u8]) -> f32 {
-    0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
-}
+pub(crate) use crate::simd::luma;
 
 /// 색 채널(R,G,B)마다 같은 표를 적용한다
 fn apply_lut(px: &mut [u8], f: impl Fn(f32) -> f32) {
-    let lut: Vec<u8> = (0..256).map(|v| clamp8(f(v as f32))).collect();
-    for p in px.chunks_exact_mut(4) {
-        for c in &mut p[..3] {
-            *c = lut[*c as usize];
-        }
-    }
+    let lut = std::array::from_fn(|v| clamp8(f(v as f32)));
+    crate::simd::table(px, &[lut; 3]);
 }
 
 pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
@@ -196,43 +191,19 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
         }
         Filter::Saturation { value } => {
             let s = 1.0 + value.clamp(-100.0, 100.0) / 100.0;
-            for p in px.chunks_exact_mut(4) {
-                let l = luma(p);
-                for c in &mut p[..3] {
-                    *c = clamp8(l + (*c as f32 - l) * s);
-                }
-            }
+            tone(px, Tone::Saturation(s));
         }
-        Filter::Grayscale => {
-            for p in px.chunks_exact_mut(4) {
-                let l = clamp8(luma(p));
-                p[..3].fill(l);
-            }
-        }
+        Filter::Grayscale => crate::simd::grayscale(px, None),
         Filter::Sepia { amount } => {
             let a = amount.clamp(0.0, 100.0) / 100.0;
-            for p in px.chunks_exact_mut(4) {
-                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
-                let s = [
-                    0.393 * r + 0.769 * g + 0.189 * b,
-                    0.349 * r + 0.686 * g + 0.168 * b,
-                    0.272 * r + 0.534 * g + 0.131 * b,
-                ];
-                for k in 0..3 {
-                    p[k] = clamp8(p[k] as f32 * (1.0 - a) + s[k] * a);
-                }
-            }
+            tone(px, Tone::Sepia(a));
         }
-        Filter::Invert => apply_lut(px, |v| 255.0 - v),
+        Filter::Invert => crate::simd::invert(px),
         Filter::Sharpen { amount } => {
             let a = amount.clamp(0.0, 100.0) / 50.0;
             let mut soft = px.to_vec();
             box_blur(&mut soft, w, h, 1, 1);
-            for (p, s) in px.chunks_exact_mut(4).zip(soft.chunks_exact(4)) {
-                for k in 0..3 {
-                    p[k] = clamp8(p[k] as f32 + (p[k] as f32 - s[k] as f32) * a);
-                }
-            }
+            mix(px, Mix::Rgb(&soft), -a);
         }
         Filter::Blur { radius, region } => {
             let rad = radius.clamp(1, 100);
@@ -291,13 +262,9 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
                     // 색은 불투명도만큼 무게를 둬서 평균한다 (투명한 픽셀에 남은 색이 섞이지 않게)
                     let mut sum = [0u64; 4];
                     for y in by..y1 {
-                        for x in bx..x1 {
-                            let i = ((y * wi + x) * 4) as usize;
-                            let a = px[i + 3] as u64;
-                            for k in 0..3 {
-                                sum[k] += px[i + k] as u64 * a;
-                            }
-                            sum[3] += a;
+                        let row = &px[((y * wi + bx) * 4) as usize..((y * wi + x1) * 4) as usize];
+                        for (s, v) in sum.iter_mut().zip(crate::simd::sum(row, crate::simd::Weight::Alpha)) {
+                            *s += v;
                         }
                     }
                     let n = ((x1 - bx) * (y1 - by)) as u64;
@@ -309,10 +276,8 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
                         avg[3] = (sum[3] / n) as u8;
                     }
                     for y in by..y1 {
-                        for x in bx..x1 {
-                            let i = ((y * wi + x) * 4) as usize;
-                            out[i..i + 4].copy_from_slice(&avg);
-                        }
+                        let row = &mut out[((y * wi + bx) * 4) as usize..((y * wi + x1) * 4) as usize];
+                        crate::simd::fill(row, avg);
                     }
                     bx += size;
                 }
@@ -339,38 +304,19 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
         Filter::Scanline { gap, strength } => {
             let gap = gap.clamp(2, 20);
             let k = 1.0 - strength.clamp(0.0, 100.0) / 100.0;
+            let lut = [std::array::from_fn(|v| clamp8(v as f32 * k)); 3];
             for y in (0..h).step_by(gap as usize) {
                 let row = &mut px[(y * w * 4) as usize..][..(w * 4) as usize];
-                for p in row.chunks_exact_mut(4) {
-                    for c in &mut p[..3] {
-                        *c = clamp8(*c as f32 * k);
-                    }
-                }
+                crate::simd::table(row, &lut);
             }
         }
         Filter::Temperature { value } => {
             let d = value.clamp(-100.0, 100.0) * 0.4;
-            for p in px.chunks_exact_mut(4) {
-                p[0] = clamp8(p[0] as f32 + d);
-                p[2] = clamp8(p[2] as f32 - d);
-            }
+            let lut = [d, 0., -d].map(|offset| std::array::from_fn(|v| clamp8(v as f32 + offset)));
+            crate::simd::table(px, &lut);
         }
-        Filter::Monotone { color } => {
-            for p in px.chunks_exact_mut(4) {
-                let l = luma(p) / 255.0;
-                for k in 0..3 {
-                    p[k] = clamp8(color[k] as f32 * l);
-                }
-            }
-        }
-        Filter::Duotone { dark, light } => {
-            for p in px.chunks_exact_mut(4) {
-                let l = luma(p) / 255.0;
-                for k in 0..3 {
-                    p[k] = clamp8(dark[k] as f32 + (light[k] as f32 - dark[k] as f32) * l);
-                }
-            }
-        }
+        Filter::Monotone { color } => tone(px, Tone::Duo([0; 3], color)),
+        Filter::Duotone { dark, light } => tone(px, Tone::Duo(dark, light)),
         Filter::IrisBlur { cx, cy, rx, ry, radius, feather } => {
             crate::filters::iris_blur(px, w, h, cx, cy, rx, ry, radius, feather)
         }
@@ -405,9 +351,7 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
                 // 띠 안은 0, 띠 밖으로 띠 폭만큼 가면서 1까지
                 let t = (((y as f32 + 0.5 - cy).abs() - half) / half).clamp(0.0, 1.0);
                 let row = (y * wi * 4) as usize..((y + 1) * wi * 4) as usize;
-                for (p, s) in px[row.clone()].iter_mut().zip(&soft[row]) {
-                    *p = clamp8(*p as f32 + (*s as f32 - *p as f32) * t);
-                }
+                mix(&mut px[row.clone()], Mix::Rgba(&soft[row]), t);
             }
         }
     }
@@ -435,56 +379,13 @@ fn copy_in_region(px: &mut [u8], src: &[u8], w: i32, h: i32, region: Option<Regi
 /// (크로마키로 지운 초록 등)이 가장자리로 번져 테두리가 생긴다.
 pub fn box_blur(px: &mut [u8], w: u32, h: u32, r: u32, passes: u32) {
     let (w, h, r) = (w as usize, h as usize, r as usize);
-    let has_alpha = px.chunks_exact(4).any(|p| p[3] != 255);
+    let has_alpha = crate::simd::has_alpha(px);
     if has_alpha {
-        for p in px.chunks_exact_mut(4) {
-            let a = p[3] as u32;
-            for c in &mut p[..3] {
-                *c = ((*c as u32 * a + 127) / 255) as u8;
-            }
-        }
+        crate::simd::premultiply(px);
     }
-    let mut tmp = vec![0u8; px.len()];
-    for _ in 0..passes {
-        blur_line(px, &mut tmp, w, h, r, true);
-        blur_line(&tmp, px, w, h, r, false);
-    }
+    crate::simd::blur(px, w, h, r, passes);
     if has_alpha {
-        for p in px.chunks_exact_mut(4) {
-            let a = p[3] as u32;
-            if a > 0 && a < 255 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
-    }
-}
-
-/// 가로(horizontal) 또는 세로 한 방향 상자 흐리기. 가장자리는 끝 픽셀을 늘려 쓴다.
-fn blur_line(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (lines, len) = if horizontal { (h, w) } else { (w, h) };
-    let idx = |line: usize, k: usize| if horizontal { (line * w + k) * 4 } else { (k * w + line) * 4 };
-    let n = (2 * r + 1) as u32;
-    for line in 0..lines {
-        let mut sum = [0u32; 4];
-        for k in 0..=2 * r {
-            let i = idx(line, k.saturating_sub(r).min(len - 1));
-            for c in 0..4 {
-                sum[c] += src[i + c] as u32;
-            }
-        }
-        for k in 0..len {
-            let o = idx(line, k);
-            for c in 0..4 {
-                dst[o + c] = (sum[c] / n) as u8;
-            }
-            let add = idx(line, (k + r + 1).min(len - 1));
-            let sub = idx(line, k.saturating_sub(r));
-            for c in 0..4 {
-                sum[c] = sum[c] + src[add + c] as u32 - src[sub + c] as u32;
-            }
-        }
+        crate::simd::unpremultiply(px);
     }
 }
 
@@ -503,16 +404,12 @@ pub enum TransitionKind {
 }
 
 /// 두 색을 섞는다: t=0이면 a, 1이면 b
-fn mix_into(px: &mut [u8], other: impl Fn(usize) -> u8, t: f32) {
+fn mix_into(px: &mut [u8], other: Mix<'_>, t: f32) {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
         return;
     }
-    for (i, v) in px.iter_mut().enumerate() {
-        if i % 4 != 3 {
-            *v = clamp8(*v as f32 + (other(i) as f32 - *v as f32) * t);
-        }
-    }
+    mix(px, other, t);
 }
 
 /// 전환 효과. tm: 이 프레임의 가운데 시각, total: 구간 전체 시간, ms: 효과 길이, first: 구간 첫 프레임 픽셀
@@ -522,14 +419,14 @@ pub fn apply_transition(px: &mut [u8], kind: TransitionKind, tm: f32, total: f32
     let head = (1.0 - tm / ms).max(0.0); // 앞부분 효과 세기 (처음 1 → 0)
     let tail = (1.0 - (total - tm) / ms).max(0.0); // 뒷부분 효과 세기 (0 → 끝 1)
     match kind {
-        TransitionKind::FadeInWhite => mix_into(px, |_| 255, head),
-        TransitionKind::FadeInBlack => mix_into(px, |_| 0, head),
-        TransitionKind::FadeOutWhite => mix_into(px, |_| 255, tail),
-        TransitionKind::FadeOutBlack => mix_into(px, |_| 0, tail),
-        TransitionKind::Flash => mix_into(px, |_| 255, head * head),
+        TransitionKind::FadeInWhite => mix_into(px, Mix::Fade(255), head),
+        TransitionKind::FadeInBlack => mix_into(px, Mix::Fade(0), head),
+        TransitionKind::FadeOutWhite => mix_into(px, Mix::Fade(255), tail),
+        TransitionKind::FadeOutBlack => mix_into(px, Mix::Fade(0), tail),
+        TransitionKind::Flash => mix_into(px, Mix::Fade(255), head * head),
         TransitionKind::CrossfadeLoop => {
             if first.len() == px.len() {
-                mix_into(px, |i| first[i], tail);
+                mix_into(px, Mix::Rgb(first), tail);
             }
         }
     }
