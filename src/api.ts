@@ -118,12 +118,18 @@ export interface Settings {
   reduceKeepSpeed: boolean;
 }
 
+export interface SpaceWarning {
+  urgent: boolean;
+  message: string;
+}
+
 export interface RecStatus {
   recording: boolean;
   paused: boolean;
   frames: number;
   elapsedMs: number;
   memoryMb: number;
+  spaceWarning: SpaceWarning | null;
   stopReason: string | null;
 }
 
@@ -407,6 +413,7 @@ export const api = {
   recStop: () => invoke<void>("rec_stop"),
   recPause: () => invoke<boolean>("rec_pause"),
   recStatus: () => invoke<RecStatus | null>("rec_status"),
+  recSpaceWarning: () => invoke<SpaceWarning | null>("rec_space_warning"),
   recSaveImage: () => invoke<string>("rec_save_image"),
   recSnapshotGlobalActive: () => invoke<boolean>("rec_snapshot_global_active"),
   showRecorder: () => invoke<void>("show_recorder"),

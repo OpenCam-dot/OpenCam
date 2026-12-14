@@ -1,7 +1,7 @@
 //! 저장: GIF(libimagequant) / WebP / APNG / MP4·WebM(ffmpeg) / PNG 연속 이미지.
 //! 저장 전 "파일 크기 줄이기"(FPS 제한, 비슷한 이미지 건너뛰기, 크기 %)와 진행 막대 넣기도 여기서 한다.
 
-use crate::frame::Frame;
+use crate::frame::{CaptureFormat, Frame};
 use crate::h264::{self, Encoder as H264};
 use crate::project::{find_similar, resize_rgba};
 use crate::settings::Settings;
@@ -677,6 +677,11 @@ fn gif_direct(
     write_gif(frames, file, quality, colors, tol, s, progress)
 }
 
+fn gif_batch(pixels: usize, workers: usize) -> usize {
+    // 동시에 색을 줄일 원본은 192MiB까지, 4K라면 6장이다. 더 큰 그림도 한 장은 허용한다.
+    (48 * 1024 * 1024 / pixels.max(1)).clamp(1, workers.max(1) * 2)
+}
+
 fn write_gif<W: Write>(
     frames: &[Frame],
     file: W,
@@ -696,75 +701,71 @@ fn write_gif<W: Write>(
     let mut sent = vec![0u8; w * h * 4];
     let tolerance = if s.gif_remove_similar_pixels { tol } else { 0 };
     let delays = gif_delays_cs(frames);
-    // 어느 픽셀을 새로 쓸지는 원본만 보고 정해지므로 순서대로 빠르게 정하고,
-    // 무거운 색 줄이기·압축은 여러 프레임을 한꺼번에 나눠 한다 (메모리를 위해 몇 장씩 끊어서).
-    let batch = rayon::current_num_threads().max(1) * 2;
+    // 한 장의 압축이 끝나면 곧바로 다음 장을 맡는다. 저장 순서를 기다리는 압축 결과도 제한한다.
+    let parallel = gif_batch(w * h, rayon::current_num_threads());
+    let batch = parallel * 2;
     let mut done = 0;
     // 다음 한 장만 미리 읽고 묶음이 바뀌어도 이어 쓴다. 모든 원본을 한꺼번에 풀지 않는다.
     let mut next_rgba = Some(frames[0].rgba());
-    for chunk in (0..frames.len()).collect::<Vec<_>>().chunks(batch) {
-        let jobs: Vec<(usize, usize, usize, usize, usize, gif::DisposalMethod, Vec<imagequant::RGBA>)> = chunk
-            .iter()
-            .map(|&i| {
-                let mut px = next_rgba.take().unwrap();
-                next_rgba = frames.get(i + 1).map(Frame::rgba);
-                crate::simd::gif_update(&mut px, &mut sent, tolerance);
-                // 첫 장은 투명한 곳까지 포함해 전체 영역을 쓴다.
-                let (mut x0, mut y0, mut x1, mut y1) = if i == 0 { (0, 0, w, h) } else { (w, h, 0, 0) };
-                let mut dispose = gif::DisposalMethod::Keep;
-                for y in 0..h {
-                    let row = y * w * 4..(y + 1) * w * 4;
-                    let mut include = |(left, right): (usize, usize)| {
-                        (x0, y0, x1, y1) = (x0.min(left), y0.min(y), x1.max(right + 1), y1.max(y + 1));
-                    };
-                    if i > 0 {
-                        if let Some(span) = crate::simd::visible_span(&px[row.clone()]) {
-                            include(span);
-                        }
-                    }
-                    // 다음 장에서 투명해질 곳까지 사각형을 넓힌다. 지금 장의 색은 그대로 둔다.
-                    if let Some(next) = &next_rgba {
-                        if let Some(span) = crate::simd::disposal_span(&sent[row.clone()], &next[row]) {
-                            dispose = gif::DisposalMethod::Background;
-                            include(span);
-                        }
+    for first in (0..frames.len()).step_by(batch) {
+        let jobs = (first..(first + batch).min(frames.len())).map(|i| {
+            let mut px = next_rgba.take().unwrap();
+            next_rgba = frames.get(i + 1).map(Frame::rgba);
+            // 첫 장은 투명한 곳까지 포함해 전체 영역을 쓴다.
+            let (mut x0, mut y0, mut x1, mut y1) = if i == 0 { (0, 0, w, h) } else { (w, h, 0, 0) };
+            let mut dispose = gif::DisposalMethod::Keep;
+            for y in 0..h {
+                let row = y * w * 4..(y + 1) * w * 4;
+                // 바뀐 곳과 다음 장에서 지울 곳을 한 번에 찾는다.
+                let next = next_rgba.as_ref().map(|v| &v[row.clone()]);
+                if let Some((left, right, clear)) =
+                    crate::simd::gif_update(&mut px[row.clone()], &mut sent[row], tolerance, next)
+                {
+                    (x0, y0, x1, y1) = (x0.min(left), y0.min(y), x1.max(right + 1), y1.max(y + 1));
+                    if clear {
+                        dispose = gif::DisposalMethod::Background;
                     }
                 }
-                if x0 >= x1 {
-                    // 바뀐 곳이 없으면 1×1 투명 프레임으로 시간만 잇는다
-                    (x0, y0, x1, y1) = (0, 0, 1, 1);
-                }
-                // 바뀌지 않은 픽셀은 알파 0으로 넣어 투명 색 하나로 모이게 한다
-                let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            }
+            if x0 >= x1 {
+                // 바뀐 곳이 없으면 1×1 투명 프레임으로 시간만 잇는다
+                (x0, y0, x1, y1) = (0, 0, 1, 1);
+            }
+            // 바뀌지 않은 픽셀은 알파 0으로 넣어 투명 색 하나로 모이게 한다
+            let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            for y in y0..y1 {
+                let row = &px[(y * w + x0) * 4..(y * w + x1) * 4];
+                rgba.extend(row.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| imagequant::RGBA::new(r, g, b, a)));
+            }
+            if dispose == gif::DisposalMethod::Background {
+                // 다음 장은 표시 뒤 사각형 전체가 지워진 상태를 기준으로 판단한다.
                 for y in y0..y1 {
-                    for x in x0..x1 {
-                        let k = y * w + x;
-                        let p = &px[k * 4..k * 4 + 4];
-                        rgba.push(imagequant::RGBA::new(p[0], p[1], p[2], p[3]));
-                    }
+                    sent[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
                 }
-                if dispose == gif::DisposalMethod::Background {
-                    // 다음 장은 표시 뒤 사각형 전체가 지워진 상태를 기준으로 판단한다.
-                    for y in y0..y1 {
-                        sent[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
-                    }
-                }
-                (i, x0, y0, x1 - x0, y1 - y0, dispose, rgba)
-            })
-            .collect();
-        let encoded: Vec<Result<gif::Frame<'static>>> = jobs
+            }
+            (i, x0, y0, x1 - x0, y1 - y0, dispose, rgba)
+        });
+        // 앞 장을 기준으로 바뀐 영역을 구할 때만 순서를 지킨다.
+        // 다른 작업이 다음 장을 준비하는 동안에는 잠금을 풀고 색을 줄여 압축한다.
+        let jobs = std::sync::Mutex::new(jobs);
+        let mut encoded: Vec<_> = (0..parallel.min(frames.len() - first))
             .into_par_iter()
-            .map(|(i, x0, y0, bw, bh, dispose, rgba)| -> Result<gif::Frame<'static>> {
+            .flat_map_iter(|_| std::iter::from_fn(|| jobs.lock().unwrap().next()))
+            .map(|(i, x0, y0, bw, bh, dispose, px)| -> Result<_> {
+                check_cancel()?;
                 let mut attr = imagequant::new();
                 attr.set_quality(0, quality.clamp(1, 100))?;
-                let px = rgba.clone();
-                let mut img = attr.new_image(rgba, bw, bh, 0.0)?;
+                // 팔레트를 다듬을 때도 원본이 필요하다. 색을 줄일 때 잠깐 빌려서 한 장 더 복사하지 않는다.
+                let mut img = attr.new_image_borrowed(&px, bw, bh, 0.0)?;
                 for &[r, g, b] in colors.iter().take(255) {
                     img.add_fixed_color(imagequant::RGBA::new(r, g, b, 255))?;
                 }
                 let mut res = attr.quantize(&mut img)?;
                 res.set_dithering_level(0.0)?;
                 let (mut palette, mut indices) = res.remapped(&mut img)?;
+                drop(res);
+                drop(img);
+                check_cancel()?;
                 refine_nearest(&px, &mut palette, &mut indices, colors, 3);
                 if s.gif_dither {
                     // 다듬은 팔레트로 디더링만 다시 한다
@@ -785,12 +786,13 @@ fn write_gif<W: Write>(
                     ..Default::default()
                 };
                 frame.make_lzw_pre_encoded();
-                Ok(frame)
+                Ok((i, frame))
             })
-            .collect();
-        for frame in encoded {
+            .collect::<Result<_>>()?;
+        encoded.sort_unstable_by_key(|(i, _)| *i);
+        for (_, frame) in encoded {
             check_cancel()?;
-            enc.write_lzw_pre_encoded_frame(&frame?)?;
+            enc.write_lzw_pre_encoded_frame(&frame)?;
             done += 1;
             progress(done as f32 / frames.len() as f32, "GIF 인코딩 중");
         }
@@ -805,41 +807,148 @@ fn write_gif<W: Write>(
 /// 화질이 높고 압축도 잘 된다(TODO.md). 알파 0 픽셀은 투명 색으로, 보호할 색(fixed)은 옮기지 않는다.
 fn refine_nearest(px: &[imagequant::RGBA], palette: &mut [imagequant::RGBA], indices: &mut [u8], fixed: &[[u8; 3]], rounds: usize) {
     let transparent = palette.iter().position(|c| c.a == 0).map(|t| t as u8);
+    let mut grouped = group_colors(px);
     for round in 0..=rounds {
         if round > 0 {
-            let mut sum = vec![[0u64; 4]; palette.len()];
-            for (p, &i) in px.iter().zip(indices.iter()) {
-                if p.a != 0 {
-                    let s = &mut sum[i as usize];
-                    s[0] += u64::from(p.r);
-                    s[1] += u64::from(p.g);
-                    s[2] += u64::from(p.b);
-                    s[3] += 1;
+            let mut sum = [[0u64; 4]; 256];
+            let mut add = |p: &imagequant::RGBA, index: u8, n: u64| {
+                let s = &mut sum[index as usize];
+                s[0] += u64::from(p.r) * n;
+                s[1] += u64::from(p.g) * n;
+                s[2] += u64::from(p.b) * n;
+                s[3] += n;
+            };
+            if let Some((colors, _)) = &grouped {
+                for c in colors {
+                    add(&c.color, c.index, u64::from(c.count));
+                }
+            } else {
+                for (p, &i) in px.iter().zip(indices.iter()) {
+                    if p.a != 0 {
+                        add(p, i, 1);
+                    }
                 }
             }
+            let mut changed = false;
             for (c, s) in palette.iter_mut().zip(&sum) {
                 if s[3] > 0 && c.a != 0 && !fixed.contains(&[c.r, c.g, c.b]) {
                     let avg = |v: u64| ((v + s[3] / 2) / s[3]) as u8;
-                    *c = imagequant::RGBA::new(avg(s[0]), avg(s[1]), avg(s[2]), 255);
+                    let next = imagequant::RGBA::new(avg(s[0]), avg(s[1]), avg(s[2]), 255);
+                    changed |= *c != next;
+                    *c = next;
                 }
             }
+            if !changed {
+                break;
+            }
         }
-        // 한 팔레트에 대해 같은 색은 한 번만 찾는다.
-        let search = crate::simd::Palette::new(
+        let mut search = crate::simd::Palette::new(
             palette.iter().enumerate().filter(|(_, c)| c.a != 0).map(|(j, c)| [c.r, c.g, c.b, j as u8]),
         );
-        let mut cache: std::collections::HashMap<u32, u8, std::hash::BuildHasherDefault<ColorHasher>> = Default::default();
-        for (p, i) in px.iter().zip(indices.iter_mut()) {
-            if p.a == 0 {
-                if let Some(t) = transparent {
+        if let Some((colors, _)) = &mut grouped {
+            search.prepare(colors.len());
+            for c in colors {
+                let p = c.color;
+                c.index = search.nearest(p.r, p.g, p.b);
+            }
+        } else {
+            // 색이 대부분 다르면 큰 색 목록을 보관하지 않고 바로 찾는다.
+            search.prepare(px.len());
+            for (p, i) in px.iter().zip(indices.iter_mut()) {
+                if p.a != 0 {
+                    *i = search.nearest(p.r, p.g, p.b);
+                } else if let Some(t) = transparent {
                     *i = t;
                 }
-                continue;
             }
-            let key = u32::from(p.r) << 16 | u32::from(p.g) << 8 | u32::from(p.b);
-            *i = *cache.entry(key).or_insert_with(|| search.nearest(p.r, p.g, p.b));
         }
     }
+    if let Some((colors, runs)) = grouped {
+        let mut start = 0;
+        for run in runs {
+            let end = start + run.len();
+            if run.id() != GifRun::TRANSPARENT {
+                indices[start..end].fill(colors[run.id() as usize].index);
+            } else if let Some(t) = transparent {
+                indices[start..end].fill(t);
+            }
+            start = end;
+        }
+        debug_assert_eq!(start, indices.len());
+    }
+}
+
+struct GifColor {
+    color: imagequant::RGBA,
+    count: u32,
+    index: u8,
+}
+
+/// 연속된 같은 색을 4바이트로 기록한다. 위 20비트는 색 번호, 아래 12비트는 길이에서 1을 뺀 값이다.
+struct GifRun(u32);
+
+impl GifRun {
+    const MAX_LEN: usize = 1 << 12;
+    // 색 목록은 262,144개까지 만들고 그 다음 번호는 투명한 구간에 쓴다.
+    const TRANSPARENT: u32 = 1 << 18;
+
+    fn new(id: u32, len: usize) -> Self {
+        debug_assert!(id <= Self::TRANSPARENT && (1..=Self::MAX_LEN).contains(&len));
+        Self((id << 12) | (len as u32 - 1))
+    }
+
+    fn id(&self) -> u32 {
+        self.0 >> 12
+    }
+
+    fn len(&self) -> usize {
+        (self.0 as usize & (Self::MAX_LEN - 1)) + 1
+    }
+}
+
+/// 팔레트를 바꿔도 같은 원본 색은 항상 같은 번호를 받는다. 묶음과 개수를 한 번만 구한다.
+fn group_colors(px: &[imagequant::RGBA]) -> Option<(Vec<GifColor>, Vec<GifRun>)> {
+    use std::collections::hash_map::{Entry, HashMap};
+    if px.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut map: HashMap<u32, u32, std::hash::BuildHasherDefault<ColorHasher>> = HashMap::default();
+    let mut colors = Vec::new();
+    let mut runs = Vec::with_capacity(px.len().min(262_144));
+    let mut first = 0;
+    while first < px.len() {
+        let p = px[first];
+        let stop = (first + GifRun::MAX_LEN).min(px.len());
+        let mut end = first + 1;
+        if p.a == 0 {
+            while end < stop && px[end].a == 0 {
+                end += 1;
+            }
+            runs.push(GifRun::new(GifRun::TRANSPARENT, end - first));
+        } else {
+            while end < stop && px[end] == p {
+                end += 1;
+            }
+            let key = u32::from(p.r) << 16 | u32::from(p.g) << 8 | u32::from(p.b);
+            let id = match map.entry(key) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    // 처음부터 색이 대부분 다르거나 목록이 너무 크면 직접 찾는다.
+                    if (first < 16_384 && colors.len() >= 12_288) || colors.len() == GifRun::TRANSPARENT as usize {
+                        return None;
+                    }
+                    let id = colors.len() as u32;
+                    colors.push(GifColor { color: p, count: 0, index: 0 });
+                    e.insert(id);
+                    id
+                }
+            };
+            colors[id as usize].count += (end - first) as u32;
+            runs.push(GifRun::new(id, end - first));
+        }
+        first = end;
+    }
+    Some((colors, runs))
 }
 
 /// RGB 색 하나(u32)용 해시. 기본 해시(SipHash)는 이 용도에 느리다.
@@ -1373,6 +1482,7 @@ fn queue_frames(frame_bytes: usize) -> usize {
 /// 녹화하면서 MP4로 바로 저장. 프레임은 다른 스레드에서 ffmpeg로 보낸다.
 pub struct Mp4Stream {
     pub path: PathBuf,
+    pub format: CaptureFormat,
     child: std::process::Child,
     frame_bytes: usize,
     tx: Option<std::sync::mpsc::SyncSender<(std::sync::Arc<Vec<u8>>, u32)>>,
@@ -1386,17 +1496,30 @@ impl Mp4Stream {
     /// 뒤에 소리를 넣으면서 어차피 다시 쓸 때는 끈다.
     #[cfg(test)]
     pub fn start(path: &Path, w: u32, h: u32, fps: u32, quality: u8, faststart: bool) -> Result<Self> {
-        Self::start_with(path, w, h, fps, quality, faststart, H264::Cpu)
+        Self::start_with(path, (w, h), fps, quality, faststart, H264::Cpu, CaptureFormat::Rgba)
     }
 
-    pub fn start_with(path: &Path, w: u32, h: u32, fps: u32, quality: u8, faststart: bool, enc: H264) -> Result<Self> {
+    pub fn start_with(
+        path: &Path,
+        (w, h): (u32, u32),
+        fps: u32,
+        quality: u8,
+        faststart: bool,
+        enc: H264,
+        format: CaptureFormat,
+    ) -> Result<Self> {
         let mut cmd = ffmpeg().ok_or_else(|| anyhow!("MP4로 바로 저장하려면 ffmpeg가 필요합니다"))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let frame_bytes =
+        let rgba_bytes =
             crate::frame::rgba_len(w, h).filter(|&n| n != 0).ok_or_else(|| anyhow!("녹화 크기가 잘못됐습니다"))?;
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
+        let frame_bytes = rgba_bytes / 4 * format.bytes();
+        let input = match format {
+            CaptureFormat::Rgb24 => "rgb24",
+            CaptureFormat::Rgba => "rgba",
+        };
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", input])
             .args(["-s", &format!("{w}x{h}"), "-r", &fps.clamp(1, 100).to_string(), "-i", "-"])
             .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
         enc.configure(&mut cmd, quality, true);
@@ -1430,7 +1553,15 @@ impl Mp4Stream {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        Ok(Mp4Stream { path: path.to_path_buf(), child, frame_bytes, tx: Some(tx), writer: Some(writer), failed })
+        Ok(Mp4Stream {
+            path: path.to_path_buf(),
+            format,
+            child,
+            frame_bytes,
+            tx: Some(tx),
+            writer: Some(writer),
+            failed,
+        })
     }
 
     /// 더 저장할 수 없게 됐나 (디스크가 가득 참 등). 녹화하는 쪽이 보고 녹화를 멈춘다.
@@ -1741,6 +1872,48 @@ mod tests {
         assert_eq!(queue_frames(1920 * 1080 * 4), 8);
         assert_eq!(queue_frames(3840 * 2160 * 4), 2);
         assert_eq!(queue_frames(7680 * 4320 * 4), 1);
+        assert_eq!(queue_frames(1920 * 1080 * 3), 8);
+        assert_eq!(queue_frames(3840 * 2160 * 3), 2);
+        assert_eq!(queue_frames(7680 * 4320 * 3), 1);
+    }
+
+    #[test]
+    fn packed_direct_video_decodes_like_rgba_even_at_odd_width() -> Result<()> {
+        if find_ffmpeg().is_none() {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("opencam_rgb24_{}", std::process::id()));
+        let mut decoded = Vec::new();
+        for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
+            let path = dir.join(format!("{format:?}.mp4"));
+            let stream = Mp4Stream::start_with(&path, (321, 181), 10, 90, true, H264::Cpu, format)?;
+            for i in 0..5 {
+                let mut px = Vec::new();
+                for y in 0..181 {
+                    for x in 0..321 {
+                        let color = [(x + i * 8) as u8, (y * 3) as u8, (x ^ y ^ i) as u8, 255];
+                        px.extend_from_slice(&color[..format.bytes()]);
+                    }
+                }
+                stream.push(std::sync::Arc::new(px), 2);
+            }
+            stream.finish()?;
+            let info = crate::import::probe_video(&path.to_string_lossy())?;
+            assert_eq!((info.width, info.height, info.duration_ms), (322, 182, 1000));
+            let out = ffmpeg()
+                .unwrap()
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .output()?;
+            assert!(out.status.success() && out.stderr.is_empty());
+            assert_eq!(out.stdout.len(), 322 * 182 * 3 / 2 * 10);
+            decoded.push(out.stdout);
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::remove_dir(dir)?;
+        assert!(decoded[0] == decoded[1], "RGB24로 저장한 화면과 RGBA로 저장한 화면이 다릅니다");
+        Ok(())
     }
 
     #[test]
@@ -2389,7 +2562,7 @@ mod tests {
     #[test]
     fn gif_checks_transparency_across_parallel_batch_boundary() {
         let s = Settings::default();
-        let batch = rayon::current_num_threads().max(1) * 2;
+        let batch = gif_batch(16, rayon::current_num_threads()) * 2;
         let red = [255, 0, 0, 255].repeat(16);
         let mut holes = red.clone();
         holes[(2 * 4 + 2) * 4 + 3] = 0;
@@ -2439,6 +2612,113 @@ mod tests {
         assert!(decoded.iter().all(|f| f.dispose == gif::DisposalMethod::Keep));
         assert_eq!(decoded_gif_delays_ms(&path), vec![100, 100, 100]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gif_parallel_writes_keep_order_delays_and_progress() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let frames: Vec<_> = (0..33)
+            .map(|i| {
+                // 큰 변화와 작은 변화를 섞어 압축이 끝나는 순서가 달라져도 확인한다.
+                let mut px = vec![0; 81 * 37 * 4];
+                let n = if i % 4 == 0 { 81 * 37 } else { i * 11 + 1 };
+                for p in px[..n * 4].as_chunks_mut::<4>().0 {
+                    *p = [i as u8 * 7, 88, 221, 255];
+                }
+                Frame::from_rgba(81, 37, &px, (i as u32 + 2) * 10)
+            })
+            .collect();
+        for threads in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+            let calls = AtomicUsize::new(0);
+            let mut bytes = Vec::new();
+            let progress = |value, _: &str| {
+                let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+                assert_eq!(value, n as f32 / frames.len() as f32);
+            };
+            pool.install(|| write_gif(&frames, &mut bytes, 100, &[], 0, &Settings::default(), &progress))?;
+            assert_eq!(calls.load(Ordering::Relaxed), frames.len());
+            let decoded = composite_gif(&bytes);
+            assert_eq!(decoded.len(), frames.len());
+            for (frame, original) in decoded.iter().zip(&frames) {
+                assert_eq!(u32::from(frame.delay_cs) * 10, original.delay_ms);
+                assert_gif_canvas(&frame.canvas, &original.rgba());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gif_batches_limit_pixel_buffers_even_with_many_workers() {
+        assert_eq!(gif_batch(16, 3), 6);
+        assert_eq!(gif_batch(1920 * 1080, 24), 24);
+        assert_eq!(gif_batch(3840 * 2160, 24), 6);
+        assert_eq!(gif_batch(7680 * 4320, 24), 1);
+        assert_eq!(gif_batch(9999 * 9999, 24), 1);
+    }
+
+    #[test]
+    fn gif_runs_split_long_colors_and_limit_the_color_list() {
+        use imagequant::RGBA;
+        let limit = GifRun::TRANSPARENT as usize;
+        let mut px = vec![RGBA::new(0, 0, 0, 0); GifRun::MAX_LEN + 1];
+        px[1].r = 15;
+        px.extend(std::iter::repeat_n(RGBA::new(0, 0, 0, 255), GifRun::MAX_LEN * 4 + 1));
+        px.extend((1..limit).map(|i| RGBA::new(i as u8, (i >> 8) as u8, (i >> 16) as u8, 255)));
+        let (colors, runs) = group_colors(&px).unwrap();
+        assert_eq!(colors.len(), limit);
+        assert_eq!(colors[0].count as usize, GifRun::MAX_LEN * 4 + 1);
+        assert_eq!(runs[0].id(), GifRun::TRANSPARENT);
+        assert_eq!(runs[0].len(), GifRun::MAX_LEN);
+        assert_eq!(runs[1].len(), 1);
+        assert_eq!(runs[2].id(), 0);
+        assert_eq!(runs.last().unwrap().id() as usize, limit - 1);
+        assert_eq!(runs.iter().map(GifRun::len).sum::<usize>(), px.len());
+        px.push(RGBA::new(0, 0, (limit >> 16) as u8, 255));
+        assert!(group_colors(&px).is_none());
+    }
+
+    #[test]
+    fn grouped_and_direct_gif_colors_match_per_pixel_averages() {
+        use imagequant::RGBA;
+        // 반복 색, 대부분 다른 색, 16비트 번호에 투명 구간까지 넣기 어려운 경우.
+        for (width, repeated, grouped) in [(6000, 3, true), (16_384, 1, false), (65_536, 2, true)] {
+            let mut px = vec![RGBA::new(44, 55, 66, 0)];
+            for i in 0..width {
+                px.extend(std::iter::repeat_n(RGBA::new(i as u8, (i >> 8) as u8, (i * 13) as u8, 255), repeated));
+            }
+            assert_eq!(group_colors(&px).is_some(), grouped);
+            let mut palette: Vec<_> = (0..37)
+                .map(|i| RGBA::new((i * 33) as u8, (i * 29) as u8, i as u8, if i == 0 { 0 } else { 255 }))
+                .collect();
+            let mut indices = vec![1; px.len()];
+            let fixed = [[33, 29, 1]];
+            let mut expected = palette.clone();
+            let mut ids = indices.clone();
+            for pass in 0..=3 {
+                let lookup = crate::simd::Palette::new(
+                    expected.iter().enumerate().skip(1).map(|(i, c)| [c.r, c.g, c.b, i as u8]),
+                );
+                let mut sums = [[0u64; 4]; 37];
+                for (c, id) in px.iter().zip(&mut ids) {
+                    *id = if c.a == 0 { 0 } else { lookup.nearest(c.r, c.g, c.b) };
+                    for (v, add) in sums[*id as usize].iter_mut().zip([c.r, c.g, c.b, 1]) {
+                        *v += u64::from(add);
+                    }
+                }
+                if pass < 3 {
+                    for (c, [r, g, b, n]) in expected.iter_mut().zip(sums) {
+                        if n != 0 && c.a != 0 && !fixed.contains(&[c.r, c.g, c.b]) {
+                            let avg = |x: u64| ((x + n / 2) / n) as u8;
+                            *c = RGBA::new(avg(r), avg(g), avg(b), 255);
+                        }
+                    }
+                }
+            }
+            refine_nearest(&px, &mut palette, &mut indices, &fixed, 3);
+            assert_eq!(palette, expected);
+            assert_eq!(indices, ids);
+        }
     }
 
     #[test]

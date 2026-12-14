@@ -30,8 +30,8 @@ pub use scale::{rotate_overlay, scale_overlay};
 mod color;
 pub use color::{Tone, fill, grayscale, invert, luma, luminance, table, tone};
 
-mod compare;
-pub use compare::{changed_pixels, disposal_span, equal, gif_update, visible_span};
+pub(crate) mod compare;
+pub use compare::{changed_pixels, equal, gif_update, visible_span};
 
 mod compute;
 pub use compute::{accumulate, pcm16, stereo16};
@@ -43,7 +43,7 @@ mod geometry;
 pub use geometry::{reverse, transpose};
 
 mod screen;
-pub use screen::rotated_screen;
+pub use screen::{pack_rgb, rotated_screen, same_bgra};
 
 mod neighbors;
 pub use neighbors::{blur, median, outline};

@@ -17,6 +17,7 @@ mod recorder;
 mod recovery;
 mod settings;
 mod simd;
+mod storage;
 mod superres;
 mod window_picker;
 
@@ -420,24 +421,23 @@ fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encod
         // 소리를 넣을 때는 녹화 끝에 파일을 다시 쓰므로, 영상만 만들 때의 마무리(faststart)는 그때 한 번만 한다
         let stream = export::Mp4Stream::start_with(
             &path,
-            region.w as u32,
-            region.h as u32,
+            (region.w as u32, region.h as u32),
             s.fps.clamp(1, 100),
             s.rec_direct_save_quality,
             audio.is_none(),
             encoder,
+            frame::CaptureFormat::for_mp4(s.rec_direct_only),
         )
         .map_err(|e| format!("{e:#}"))?;
         (Some(stream), audio)
     } else {
         (None, None)
     };
-    let no_limit = s.rec_no_time_limit || (direct.is_some() && s.rec_direct_save_no_time_limit);
     let opts = RecordOptions {
         region,
         fps: s.fps.clamp(1, 100),
         skip_same_frame: s.skip_same_frame,
-        max_ms: (!no_limit).then(|| s.max_rec_sec.clamp(1, 3600) as u64 * 1000),
+        max_ms: s.recording_limit_ms(direct.is_some()),
         direct,
         direct_only: s.rec_direct_only,
         audio,
@@ -518,7 +518,7 @@ fn finish_recording(app: &AppHandle) {
         None => None,
     };
     if result.dropped {
-        notes.push("메모리 한도에 닿아 편집 창에는 앞부분만 있습니다 (MP4에는 전부 저장됨)".into());
+        notes.push("메모리 한도에 닿아 편집 창에는 앞부분만 있습니다.".into());
     }
     notes.extend(reason.clone());
     if let Ok(w) = recorder_window(app) {
@@ -532,6 +532,7 @@ fn finish_recording(app: &AppHandle) {
             frames: frames.len(),
             elapsed_ms: 0,
             memory_mb: 0,
+            space_warning: None,
             stop_reason: reason,
         },
     );
@@ -639,6 +640,12 @@ fn rec_pause(state: State<AppState>) -> bool {
 #[tauri::command]
 fn rec_status(state: State<AppState>) -> Option<RecStatus> {
     state.recorder.lock().as_ref().map(|r| r.status())
+}
+
+#[tauri::command]
+async fn rec_space_warning(state: State<'_, AppState>) -> CmdResult<Option<storage::Warning>> {
+    let dir = state.settings.lock().output_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::check(Path::new(&dir), None)).await.map_err(err)
 }
 
 #[tauri::command]
@@ -2456,6 +2463,7 @@ pub fn run() {
             rec_stop,
             rec_pause,
             rec_status,
+            rec_space_warning,
             rec_snapshot_global_active,
             rec_save_image,
             show_recorder,

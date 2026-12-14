@@ -1,5 +1,36 @@
-//! 돌린 모니터의 녹화 영역을 원래 방향으로 읽는다. 입력과 출력은 서로 다른 줄 간격을 쓴다.
+//! 모니터에서 받은 화면을 녹화에 쓸 방향과 색 순서로 바꾼다.
 use super::prefix;
+
+/// MP4만 저장할 때 알파를 빼고 바로 RGB를 만든다. 크기가 맞지 않으면 쓰지 않는다.
+pub fn pack_rgb(src: &[u8], dst: &mut [u8], bgra: bool) {
+    assert!(src.len().is_multiple_of(4) && dst.len() == src.len() / 4 * 3);
+    let n = prefix::<64>(src.len());
+    avx2!({
+        if n != 0 {
+            // 64바이트를 읽을 때마다 출력에는 정확히 48바이트가 남아 있다.
+            unsafe { super::x64::oc_pack_rgb(src.as_ptr(), dst.as_mut_ptr(), n, bgra as u32) }
+        }
+    });
+    let (r, b) = if bgra { (2, 0) } else { (0, 2) };
+    for (p, d) in src[n..].as_chunks::<4>().0.iter().zip(dst[n / 4 * 3..].as_chunks_mut::<3>().0) {
+        *d = [p[r], p[1], p[b]];
+    }
+}
+
+/// 화면의 BGRA 한 줄을 불투명한 RGBA로 바꾸면 직전 줄과 같은가.
+pub fn same_bgra(src: &[u8], previous: &[u8]) -> bool {
+    if !src.len().is_multiple_of(4) || src.len() != previous.len() {
+        return false;
+    }
+    let n = prefix::<128>(src.len());
+    avx2!({
+        // 둘 다 같은 길이다. 양쪽에서 온전한 32픽셀 묶음만 읽는다.
+        if n != 0 && unsafe { super::x64::oc_same_bgra(src.as_ptr(), previous.as_ptr(), n) } == 0 {
+            return false;
+        }
+    });
+    src[n..].as_chunks::<4>().0.iter().zip(previous[n..].as_chunks::<4>().0).all(|(s, p)| *p == [s[2], s[1], s[0], 255])
+}
 
 fn fits(len: usize, pitch: usize, w: usize, h: usize, bpp: usize) -> bool {
     let Some(row) = w.checked_mul(bpp) else { return false };

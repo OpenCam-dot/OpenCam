@@ -74,6 +74,31 @@ fn main() {
         },
         &output
     );
+    let mut rgb = vec![0u8; w * h * 3];
+    measure!(
+        "MP4 캡처 RGB24",
+        {
+            for (s, d) in work.chunks_exact(w * 4).zip(rgb.chunks_exact_mut(w * 3)) {
+                simd::pack_rgb(s, d, true);
+            }
+        },
+        &rgb
+    );
+    let mut same = vec![0u8; h];
+    measure!(
+        "캡처 때 정지 화면 비교",
+        {
+            for ((s, d), keep) in work
+                .chunks_exact(w * 4)
+                .zip(output.chunks_exact(w * 4))
+                .zip(&mut same)
+            {
+                *keep = simd::same_bgra(s, d) as u8;
+            }
+        },
+        &same
+    );
+    assert!(same.iter().all(|&x| x == 1));
     let hdr = data(original.len() * 2, 893);
     let lut16: Box<[u8; 65536]> = data(65536, 707).into_boxed_slice().try_into().unwrap();
     measure!(
@@ -127,13 +152,14 @@ fn main() {
         },
         &output[..8]
     );
-    let palette = simd::Palette::new(
+    let mut palette = simd::Palette::new(
         other
             .chunks_exact(4)
             .enumerate()
             .take(256)
             .map(|(i, p)| [p[0], p[1], p[2], i as u8]),
     );
+    palette.prepare(65536);
     measure!(
         "GIF 256색 찾기 65536회",
         {
@@ -146,7 +172,12 @@ fn main() {
     measure!(
         "GIF 새 픽셀",
         {
-            simd::gif_update(&mut work, &mut sent, black_box(4));
+            black_box(simd::gif_update(
+                &mut work,
+                &mut sent,
+                black_box(4),
+                Some(&other),
+            ));
             black_box(&sent);
         },
         &work,

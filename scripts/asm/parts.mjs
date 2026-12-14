@@ -41,7 +41,7 @@ if (!definitions.length || names.size !== symbols.length) throw new Error("í•¨ìˆ
 
 const modules = new Set([
   "audio", "capture", "collage", "effects", "export", "filters", "frame", "h264", "import", "magnifier",
-  "project", "recorder", "recovery", "settings", "simd", "superres", "window_picker", "e2e_tests",
+  "project", "recorder", "recovery", "settings", "simd", "storage", "superres", "window_picker", "e2e_tests",
 ]);
 function group(name) {
   if (name === "main" || name.startsWith("opencam::")) return "main";

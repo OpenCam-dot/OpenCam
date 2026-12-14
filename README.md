@@ -4,7 +4,11 @@
 
 *Screen recorder and GIF/video editor for Windows. The UI is in Korean.*
 
-> Windows x64 녹화 성능을 확인하기 위한 별도 실험판입니다. [GPU·메모리·MP4·네이티브 녹화기 안내](docs/performance.md)에서 켜는 법과 확인 범위를 볼 수 있습니다. [어셈블리 실험](docs/assembly.md)과 [다시 조립하는 법](scripts/asm/REBUILD.md)도 참고하세요. 아래 다운로드는 정식판입니다.
+> Windows x64 녹화와 GIF 저장 성능을 확인하는 실험판입니다. **MP4 바로 저장은 기본으로 시간 제한이 없고**, 저장 공간이 부족해지면 알려 줍니다. 일반 녹화는 기본 60초입니다.
+>
+> [긴 녹화 설정과 저장 공간 경고](docs/performance.md#mp4를-1분-넘게-녹화하려면) · [GPU와 네이티브 녹화기](docs/performance.md) · [어셈블리 실험](docs/assembly.md) · [다시 조립하는 법](scripts/asm/REBUILD.md)
+>
+> 아래 다운로드는 정식판입니다.
 
 ## 다운로드
 

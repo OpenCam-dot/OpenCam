@@ -6,6 +6,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 녹화 한 번 동안 캡처, 현재 화면 저장, MP4 전송이 공유하는 픽셀 형식.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureFormat {
+    Rgba,
+    Rgb24,
+}
+
+impl CaptureFormat {
+    pub fn for_mp4(direct_only: bool) -> Self {
+        if direct_only { Self::Rgb24 } else { Self::Rgba }
+    }
+
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::Rgba => 4,
+            Self::Rgb24 => 3,
+        }
+    }
+
+    /// 현재 화면을 요청할 때만 PNG용 알파를 채운다.
+    pub fn snapshot(self, pixels: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        if self == Self::Rgba {
+            return pixels;
+        }
+        let mut rgba = Vec::with_capacity(pixels.len() / 3 * 4);
+        for &[r, g, b] in pixels.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        Arc::new(rgba)
+    }
+}
+
 // 불러올 한 장은 image 크레이트의 기본 메모리 한도와 같은 512MiB까지 허용한다.
 pub(crate) const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
 

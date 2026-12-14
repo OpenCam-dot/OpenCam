@@ -17,6 +17,7 @@ mod recorder;
 mod settings;
 #[allow(unused_imports)]
 mod simd;
+mod storage;
 mod superres;
 
 use anyhow::{Result, anyhow, bail};
@@ -47,7 +48,7 @@ const RATES: [u32; 5] = [15, 24, 30, 50, 60];
 struct Control {
     stop: AtomicBool,
     pause: AtomicBool,
-    status: Mutex<Option<(u64, &'static str)>>,
+    status: Mutex<Option<(u64, &'static str, Option<storage::Warning>)>>,
 }
 
 struct Job {
@@ -75,7 +76,15 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
     }
     let name = export::file_name_from_rule(&s.file_name_rule);
     let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
-    let stream = export::Mp4Stream::start_with(&path, r.w as u32, r.h as u32, opt.fps, quality, !opt.sound, encoder)?;
+    let stream = export::Mp4Stream::start_with(
+        &path,
+        (r.w as u32, r.h as u32),
+        opt.fps,
+        quality,
+        !opt.sound,
+        encoder,
+        frame::CaptureFormat::Rgb24,
+    )?;
     // 소리를 선택한 경우 녹음을 시작할 수 없으면 먼저 알린다.
     let audio = if opt.sound { Some(audio::AudioCapture::start(&path.with_extension("audio.tmp"))?) } else { None };
     if control.stop.load(SeqCst) {
@@ -85,8 +94,7 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         region: r,
         fps: opt.fps,
         skip_same_frame: true,
-        max_ms: (!(s.rec_no_time_limit || s.rec_direct_save_no_time_limit))
-            .then(|| s.max_rec_sec.clamp(1, 3600) as u64 * 1000),
+        max_ms: s.recording_limit_ms(true),
         max_bytes: s.max_edit_bytes(),
         direct_only: true,
         direct: Some(stream),
@@ -107,7 +115,7 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         if !status.recording {
             break;
         }
-        *control.status.lock().unwrap() = Some((status.elapsed_ms, encoder.name()));
+        *control.status.lock().unwrap() = Some((status.elapsed_ms, encoder.name(), status.space_warning));
         rec.set_paused(control.pause.load(SeqCst));
         thread::sleep(Duration::from_millis(30));
     }
@@ -148,6 +156,9 @@ struct Panel {
     pause: HWND,
     stop: HWND,
     message: HWND,
+    space_label: HWND,
+    idle_space: Option<storage::Watch>,
+    last_warning: Option<storage::Warning>,
     monitors: Vec<Rect>,
     settings: Settings,
     job: Option<Job>,
@@ -197,7 +208,7 @@ impl Panel {
             ReleaseDC(None, dc);
             let scale = |n: i32| (n * dpi + 48) / 96;
             let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            let mut area = RECT { right: scale(540), bottom: scale(338), ..Default::default() };
+            let mut area = RECT { right: scale(540), bottom: scale(384), ..Default::default() };
             AdjustWindowRect(&mut area, style, false)?;
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -267,10 +278,9 @@ impl Panel {
             let cursor = check("커서 표시", 20, 135, settings.capture_cursor)?;
             let sound = check("PC 소리 녹음", 164, 156, false)?;
             let gpu = check("GPU 우선 사용", 336, 175, settings.mp4_gpu)?;
-            let limit = if settings.rec_no_time_limit || settings.rec_direct_save_no_time_limit {
-                "시간 제한 없음".to_string()
-            } else {
-                format!("최대 {}초", settings.max_rec_sec.clamp(1, 3600))
+            let limit = match settings.recording_limit_ms(true) {
+                Some(ms) => format!("최대 {}초", ms / 1000),
+                None => "시간 제한 없음".to_string(),
             };
             label(
                 &format!("MP4만 저장  ·  {limit}  ·  품질 {}  ·  편집용 프레임 없음", settings.rec_direct_save_quality),
@@ -282,6 +292,7 @@ impl Panel {
             let pause = button("일시정지", PAUSE, 190, 160)?;
             let stop = button("정지 및 저장", STOP, 358, 162)?;
             let message = label("", 265, 68)?;
+            let space_label = label("", 333, 46)?;
             if SetTimer(Some(hwnd), 1, 125, None) == 0 {
                 bail!("녹화 창의 타이머를 시작할 수 없습니다.");
             }
@@ -298,6 +309,9 @@ impl Panel {
                 pause,
                 stop,
                 message,
+                space_label,
+                idle_space: None,
+                last_warning: None,
                 monitors: vec![],
                 settings,
                 job: None,
@@ -317,6 +331,7 @@ impl Panel {
     }
 
     fn reload(&mut self) {
+        self.idle_space = storage::Watch::start(self.settings.output_dir.clone().into(), None);
         self.load_displays(capture::monitors().unwrap_or_default());
         set_text(
             self.message,
@@ -373,6 +388,7 @@ impl Panel {
         let worker =
             thread::Builder::new().name("opencam-native".into()).spawn(move || record(settings, options, &copy))?;
         self.job = Some(Job { control, worker });
+        self.idle_space = None;
         set_text(self.message, "녹화 준비 중…");
         self.buttons();
         Ok(())
@@ -408,8 +424,18 @@ impl Panel {
         true
     }
 
+    fn show_space(&mut self, warning: Option<storage::Warning>) {
+        if warning != self.last_warning {
+            set_text(self.space_label, warning.as_ref().map_or("", |w| &w.message));
+            self.last_warning = warning;
+        }
+    }
+
     fn tick(&mut self) -> bool {
-        let Some(job) = &self.job else { return true };
+        let Some(job) = &self.job else {
+            self.show_space(self.idle_space.as_ref().and_then(storage::Watch::current));
+            return true;
+        };
         if job.worker.is_finished() {
             let result =
                 self.job.take().unwrap().worker.join().unwrap_or_else(|_| Err(anyhow!("녹화가 중단되었습니다.")));
@@ -421,10 +447,15 @@ impl Panel {
                     set_text(self.message, &format!("저장 실패  {e:#}"));
                 }
             }
+            self.show_space(None);
+            if !self.closing {
+                self.idle_space = storage::Watch::start(self.settings.output_dir.clone().into(), None);
+            }
             return !self.closing;
         }
+        let status = job.control.status.lock().unwrap().clone();
         if !job.control.stop.load(SeqCst)
-            && let Some((ms, enc)) = *job.control.status.lock().unwrap()
+            && let Some((ms, enc, warning)) = status
         {
             let label = if job.control.pause.load(SeqCst) { "일시정지" } else { "녹화 중" };
             enabled(self.pause, true);
@@ -432,6 +463,7 @@ impl Panel {
                 self.message,
                 &format!("{label}   {:02}:{:02}:{:02}   ·   {enc}", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60),
             );
+            self.show_space(warning);
         }
         true
     }
@@ -525,11 +557,17 @@ mod native_tests {
         panel.job = Some(Job { control: control.clone(), worker });
         panel.buttons();
         assert!(!enabled(panel.start) && enabled(panel.stop) && !enabled(panel.pause));
-        *control.status.lock().unwrap() = Some((3456, "libx264"));
+        let warning = storage::Warning { urgent: true, message: "저장 공간 매우 부족".to_owned() };
+        *control.status.lock().unwrap() = Some((3456, "libx264", Some(warning)));
         assert!(panel.tick() && enabled(panel.pause));
         let mut text = [0u16; 100];
         let n = unsafe { GetWindowTextW(panel.message, &mut text) };
         assert!(String::from_utf16_lossy(&text[..n as usize]).contains("00:00:03"));
+        let n = unsafe { GetWindowTextW(panel.space_label, &mut text) };
+        assert!(String::from_utf16_lossy(&text[..n as usize]).contains("저장 공간 매우 부족"));
+        *control.status.lock().unwrap() = Some((4567, "libx264", None));
+        assert!(panel.tick());
+        assert_eq!(unsafe { GetWindowTextW(panel.space_label, &mut text) }, 0);
         for paused in [true, false] {
             send(panel.pause, BM_CLICK, 0, 0);
             let mut msg = MSG::default();

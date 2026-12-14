@@ -8,7 +8,7 @@ unsafe extern "win64" {
     pub(super) fn oc_equal(a: *const u8, b: *const u8, bytes: usize) -> u32;
     pub(super) fn oc_changed(a: *const u8, b: *const u8, bytes: usize, channel: u32, sum: i32, limit: usize) -> usize;
     pub(super) fn oc_visible(row: *const u8, bytes: usize, next: *const u8) -> u64;
-    pub(super) fn oc_gif_update(px: *mut u8, sent: *mut u8, bytes: usize, tol: u32);
+    pub(super) fn oc_gif_update(px: *mut u8, sent: *mut u8, next: *const u8, bytes: usize, tol: u32) -> u64;
 }
 
 global_asm!(include_str!("alpha.s"), options(raw));
@@ -73,6 +73,13 @@ unsafe extern "win64" {
     pub(super) fn oc_trail(px: *mut u8, bytes: usize, other: *const u8, t: f32);
     pub(super) fn oc_bloom(px: *mut u8, bytes: usize, other: *const u8, t: f32);
     pub(super) fn oc_shine(px: *mut u8, bytes: usize, other: *const u8, t: f32);
+}
+
+global_asm!(include_str!("screen.s"), options(raw));
+
+unsafe extern "win64" {
+    pub(super) fn oc_pack_rgb(src: *const u8, dst: *mut u8, bytes: usize, bgra: u32);
+    pub(super) fn oc_same_bgra(src: *const u8, previous: *const u8, bytes: usize) -> u32;
 }
 
 global_asm!(include_str!("reverse.s"), options(raw));
@@ -191,4 +198,5 @@ global_asm!(include_str!("palette.s"), options(raw));
 
 unsafe extern "win64" {
     pub(super) fn oc_nearest(blocks: *const u32, count: usize, grb: u64, start4: u32) -> u32;
+    pub(super) fn oc_nearest_table(rb: *const u32, row: *const i32, count: usize, query: u32) -> u32;
 }

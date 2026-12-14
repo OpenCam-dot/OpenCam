@@ -67,23 +67,46 @@ fn span(row: &[u8], next: Option<&[u8]>) -> Option<(usize, usize)> {
     Some((pixels.clone().position(hit)?, pixels.into_iter().rposition(hit)?))
 }
 
-/// GIF에 새로 쓸 색은 알파 255, 나머지는 0으로 표시하고 보낸 원본 색을 갱신한다.
-/// sent는 알파 0인 빈 그림에서 시작하며 한번 보낸 픽셀의 알파는 255다.
-pub fn gif_update(px: &mut [u8], sent: &mut [u8], tol: u8) {
+/// GIF에 새로 쓸 색을 표시하고 보낸 원본을 갱신한다. sent의 알파는 0 또는 255다.
+/// 이번 줄에 쓸 범위(양 끝 포함)와 다음 장을 그리기 전에 지울지 여부를 함께 돌려준다.
+pub fn gif_update(px: &mut [u8], sent: &mut [u8], tol: u8, next: Option<&[u8]>) -> Option<(usize, usize, bool)> {
     assert_eq!(px.len(), sent.len());
-    let n = super::prefix::<32>(px.len());
+    assert!(next.is_none_or(|row| row.len() == px.len()));
+    // 마지막 위치의 맨 윗비트 한 칸은 지우기 표시로 쓴다.
+    let n = super::prefix::<32>(px.len().min(i32::MAX as usize));
+    #[allow(unused_mut)]
+    let (mut left, mut right, mut clear) = (usize::MAX, 0, false);
     avx2!({
         if n != 0 {
-            // 두 그림에 모두 n바이트가 있으며 32바이트씩 제자리에서 갱신한다.
-            unsafe { super::x64::oc_gif_update(px.as_mut_ptr(), sent.as_mut_ptr(), n, u32::from(tol)) };
+            let mask = next.map_or(std::ptr::null(), |row| row.as_ptr());
+            // 모든 줄에 n바이트가 있으며 32바이트씩 제자리에서 갱신한다.
+            let pair =
+                unsafe { super::x64::oc_gif_update(px.as_mut_ptr(), sent.as_mut_ptr(), mask, n, u32::from(tol)) };
+            if pair as u32 != u32::MAX {
+                left = pair as u32 as usize / 4;
+                right = ((pair >> 32) as usize & 0x7fff_ffff) / 4;
+                clear = pair >> 63 != 0;
+            }
         }
     });
-    for (p, s) in px[n..].chunks_exact_mut(4).zip(sent[n..].chunks_exact_mut(4)) {
+    for (p, s) in px[n..].as_chunks_mut::<4>().0.iter_mut().zip(sent[n..].as_chunks_mut::<4>().0) {
         if p[3] >= 128 && (s[3] < 128 || (0..3).any(|c| p[c].abs_diff(s[c]) > tol)) {
             p[3] = 255;
-            s.copy_from_slice(p);
+            *s = *p;
         } else {
             p[3] = 0;
         }
     }
+    if n < px.len() {
+        if let Some((a, b)) = visible_span(&px[n..]) {
+            left = left.min(n / 4 + a);
+            right = right.max(n / 4 + b);
+        }
+        if let Some((a, b)) = next.and_then(|q| disposal_span(&sent[n..], &q[n..])) {
+            left = left.min(n / 4 + a);
+            right = right.max(n / 4 + b);
+            clear = true;
+        }
+    }
+    (left <= right).then_some((left, right, clear))
 }

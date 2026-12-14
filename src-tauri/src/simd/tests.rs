@@ -1,3 +1,4 @@
+use super::compare::disposal_span;
 use super::*;
 
 // 같은 입력으로 CPU와 빌드 옵션을 바꿔 가며 비교한다.
@@ -11,6 +12,43 @@ fn bytes(len: usize, seed: u32) -> Vec<u8> {
             s as u8
         })
         .collect()
+}
+
+#[test]
+fn rgb24_keeps_color_order_and_row_edges() {
+    let src = bytes(4096 + 32, 146);
+    for pixels in (0..=151).chain([255, 256, 257, 1023, 1024]) {
+        for bgra in [true, false] {
+            let offset = pixels % 32;
+            let row = &src[offset..][..pixels * 4];
+            let mut buf = vec![127; pixels * 3 + 2];
+            pack_rgb(row, &mut buf[1..][..pixels * 3], bgra);
+            assert_eq!((buf[0], buf[buf.len() - 1]), (127, 127));
+            for (p, d) in row.chunks_exact(4).zip(buf[1..].chunks_exact(3)) {
+                assert_eq!(d, if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] });
+            }
+        }
+    }
+}
+
+#[test]
+fn same_bgra_matches_opaque_rgba_for_each_byte() {
+    let mut bgra = bytes(1029, 334);
+    assert!(!same_bgra(&bgra[..4], &bgra[..3]));
+    assert!(!same_bgra(&bgra[..3], &bgra[..3]));
+    for pixels in (0..=67).chain([127, 128, 129, 255, 256]) {
+        let row = &mut bgra[3..][..pixels * 4];
+        let mut rgba: Vec<_> = row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        assert!(same_bgra(row, &rgba));
+        for i in 0..row.len() {
+            row[i] ^= 1;
+            assert_eq!(same_bgra(row, &rgba), i % 4 == 3);
+            row[i] ^= 1;
+            rgba[i] ^= 1;
+            assert!(!same_bgra(row, &rgba));
+            rgba[i] ^= 1;
+        }
+    }
 }
 
 #[test]
@@ -696,16 +734,25 @@ fn gif_updates_only_new_opaque_colors_and_expands_to_clear_the_next_frame() {
                     }
                     p[3] = if changed { 255 } else { 0 };
                 }
-                gif_update(&mut px, &mut sent, tol);
+                let q = &next[round..round + len];
+                let mut last = px.clone();
+                let mut prev = sent.clone();
+                let last_span = gif_update(&mut last, &mut prev, tol, None);
+                let got_span = gif_update(&mut px, &mut sent, tol, Some(q));
                 assert_eq!(px, expected);
+                assert_eq!(last, expected);
+                assert_eq!(sent, prev);
+                assert_eq!(last_span, visible_span(&expected).map(|(a, b)| (a, b, false)));
                 for (s, orig) in sent.chunks_exact(4).zip(&reference) {
                     let color = (s[3] != 0).then_some([s[0], s[1], s[2]]);
                     assert_eq!(color, *orig);
                 }
-                let q = &next[round..round + len];
                 let to_clear: Vec<_> = (0..len / 4).filter(|&i| reference[i].is_some() && q[i * 4 + 3] < 128).collect();
                 let bounds = to_clear.first().copied().zip(to_clear.last().copied());
                 assert_eq!(disposal_span(&sent, q), bounds);
+                let touched = (0..len / 4).filter(|&i| expected[i * 4 + 3] == 255 || to_clear.contains(&i));
+                let want = touched.clone().next().zip(touched.last()).map(|(a, b)| (a, b, bounds.is_some()));
+                assert_eq!(got_span, want);
                 if let Some((x0, x1)) = bounds {
                     sent[x0 * 4..(x1 + 1) * 4].fill(0);
                     reference[x0..=x1].fill(None);
@@ -719,6 +766,8 @@ fn gif_updates_only_new_opaque_colors_and_expands_to_clear_the_next_frame() {
     for pos in 0..41 {
         next[pos * 4 + 3] = 127;
         assert_eq!(disposal_span(&sent, &next), Some((pos, pos)));
+        let mut same = sent.clone();
+        assert_eq!(gif_update(&mut same, &mut sent.clone(), 0, Some(&next)), Some((pos, pos, true)));
         next[pos * 4 + 3] = 128;
     }
 }
@@ -736,6 +785,8 @@ fn palette_matches_original_walk_order_for_ties_and_partial_blocks() {
             colors[3] = [9, 140, 80, 3];
         }
         let palette = Palette::new(colors.iter().copied());
+        let mut prepared = Palette::new(colors.iter().copied());
+        prepared.prepare(4096);
         colors.sort_unstable_by_key(|&[r, g, b, j]| (g, r, b, j));
         for [r, g, b] in [[10, 140, 80], [9, 140, 80], [0, 0, 0], [255, 255, 255]]
             .into_iter()
@@ -753,10 +804,12 @@ fn palette_matches_original_walk_order_for_ties_and_partial_blocks() {
                 })
                 .map_or(0, |p| p[3]);
             assert_eq!(palette.nearest(r, g, b), want, "{n}색 {r}/{g}/{b}");
+            assert_eq!(prepared.nearest(r, g, b), want, "계산표 {n}색 {r}/{g}/{b}");
         }
     }
     // 정렬 순서의 양 끝에서도 마지막 9비트 순번을 정확히 읽어야 한다.
-    let full = Palette::new((0..=255).map(|v| [v, 127, v, v]));
+    let mut full = Palette::new((0..=255).map(|v| [v, 127, v, v]));
+    full.prepare(65536);
     assert_eq!(full.nearest(255, 0, 255), 255);
     assert_eq!(full.nearest(0, 255, 0), 0);
 }

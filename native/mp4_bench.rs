@@ -25,6 +25,7 @@ mod simd;
 mod superres;
 
 use anyhow::{Result, ensure};
+use frame::CaptureFormat;
 use h264::Encoder;
 use std::path::Path;
 use std::sync::Arc;
@@ -57,9 +58,15 @@ fn pictures() -> Vec<Arc<Vec<u8>>> {
 }
 
 // 화면 캡처 시간과 GPU 검사 시간은 뺀다. FFmpeg 시작·입력·파일 마무리는 포함한다.
-fn measure(path: &Path, input: &[Arc<Vec<u8>>], encoder: Encoder, keep: bool) -> Result<u128> {
+fn measure(
+    path: &Path,
+    input: &[Arc<Vec<u8>>],
+    encoder: Encoder,
+    keep: bool,
+    format: CaptureFormat,
+) -> Result<u128> {
     let start = Instant::now();
-    let out = export::Mp4Stream::start_with(path, W, H, FPS, 90, true, encoder)?;
+    let out = export::Mp4Stream::start_with(path, (W, H), FPS, 90, true, encoder, format)?;
     let mut edit = Vec::new();
     for i in 0..FRAMES {
         let px = &input[i as usize % input.len()];
@@ -77,7 +84,7 @@ fn measure(path: &Path, input: &[Arc<Vec<u8>>], encoder: Encoder, keep: bool) ->
         "저장된 영상의 크기·FPS·길이가 다릅니다"
     );
     println!(
-        "{}  편집={}  {} µs  압축 픽셀={} B  파일={} B",
+        "{}  {format:?}  편집={}  {} µs  압축 픽셀={} B  파일={} B",
         encoder.name(),
         keep,
         elapsed,
@@ -91,11 +98,25 @@ fn measure(path: &Path, input: &[Arc<Vec<u8>>], encoder: Encoder, keep: bool) ->
 fn main() -> Result<()> {
     ensure!(export::find_ffmpeg().is_some(), "실행 파일 옆이나 PATH에 ffmpeg.exe가 필요합니다");
     let input = pictures();
+    let rgb: Vec<_> = input
+        .iter()
+        .map(|p| {
+            let mut bytes = vec![0; p.len() / 4 * 3];
+            simd::pack_rgb(p, &mut bytes, false);
+            Arc::new(bytes)
+        })
+        .collect();
     let chosen = h264::choose(true, W, H, (FPS as u64, 1), 90, true);
     println!("{W}×{H}  {FPS} FPS  {FRAMES}장  GPU 우선 선택 결과 {}", chosen.name());
-    let mut modes = vec![(Encoder::Cpu, true), (Encoder::Cpu, false)];
+    use CaptureFormat::{Rgb24, Rgba};
+    let mut modes = vec![
+        (Encoder::Cpu, true, Rgba),
+        (Encoder::Cpu, false, Rgba),
+        (Encoder::Cpu, false, Rgb24),
+    ];
     if chosen != Encoder::Cpu {
-        modes.push((chosen, false));
+        modes.push((chosen, false, Rgba));
+        modes.push((chosen, false, Rgb24));
     }
     let mut times = vec![Vec::new(); modes.len()];
     let dir = std::env::temp_dir().join(format!("opencam-mp4-{}-{}", std::process::id(), frame::new_id()));
@@ -106,16 +127,22 @@ fn main() -> Result<()> {
             println!("회차 {k}");
             for n in 0..modes.len() {
                 let i = (k + n) % modes.len();
-                let (enc, keep) = modes[i];
-                let us = measure(&path, &input, enc, keep)?;
+                let (enc, keep, format) = modes[i];
+                let frames = if format == Rgb24 { &rgb } else { &input };
+                let us = measure(&path, frames, enc, keep, format)?;
                 if k > 0 {
                     times[i].push(us);
                 }
             }
         }
-        for ((enc, keep), mut samples) in modes.into_iter().zip(times) {
+        for ((enc, keep, format), mut samples) in modes.into_iter().zip(times) {
             samples.sort();
-            println!("{}  편집={}  5회 중앙값 {} µs", enc.name(), keep, samples[2]);
+            println!(
+                "{}  {format:?}  편집={}  5회 중앙값 {} µs",
+                enc.name(),
+                keep,
+                samples[2]
+            );
         }
         Ok(())
     };

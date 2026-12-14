@@ -8,6 +8,7 @@ import { Check, Modal } from "./dialogs";
 import { alertAsk } from "./ask";
 import { checkForUpdate, REPO_URL } from "./updater";
 import { ColorInput, Field, NumInput, Section } from "./Panel";
+import { recordingLimit } from "./recorderTime";
 
 /** [탭, 한 줄 설명] */
 const TABS = [
@@ -237,7 +238,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     <p className="hint">긴 녹화의 메모리 사용이 줄어듭니다. 저장에 실패해도 편집 창에서 복구할 수 없습니다.</p>
                   )}
                   <Check
-                    label="메모리 허용량을 모두 쓰면 편집용 프레임은 버리고 계속 녹화 (성능 향상)"
+                    label="편집 메모리 한도에 닿으면 그때부터 MP4만 계속 저장하기"
                     checked={s.recDirectSaveDropFrames}
                     disabled={!s.recDirectSave || s.recDirectOnly}
                     onChange={(v) => set("recDirectSaveDropFrames", v)}
@@ -248,6 +249,14 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     disabled={!s.recDirectSave}
                     onChange={(v) => set("recDirectSaveNoTimeLimit", v)}
                   />
+                  {s.recDirectSave && (
+                    <p className="hint">
+                      MP4 녹화 · {recordingLimit(s)}. {s.recNoTimeLimit && "일반 녹화의 시간 제한도 꺼져 있습니다. "}
+                      {!s.recDirectOnly && !s.recDirectSaveDropFrames && "편집 메모리 한도에 닿으면 녹화가 멈춥니다. "}
+                      남은 저장 공간이 1GB 미만이면 경고하고, 256MB 미만이면 다시 알려 드립니다.
+                      {s.recDirectSaveAudio && " 소리를 합칠 때는 완성 파일을 하나 더 만들 공간이 필요합니다."}
+                    </p>
+                  )}
                 </Section>
                 <Section title="마우스 커서">
                   <Check label="커서 녹화" checked={s.captureCursor} onChange={(v) => set("captureCursor", v)} />

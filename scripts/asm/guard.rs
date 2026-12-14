@@ -104,19 +104,28 @@ fn main() {
             std::hint::black_box(simd::equal(x, y));
             std::hint::black_box(simd::changed_pixels(x, y, 5, 7, usize::MAX));
             std::hint::black_box(simd::visible_span(x));
-            std::hint::black_box(simd::disposal_span(x, y));
+            std::hint::black_box(simd::compare::disposal_span(x, y));
             std::hint::black_box(simd::sum(x, simd::Weight::Alpha));
             std::hint::black_box(simd::sum(x, simd::Weight::Visible));
             std::hint::black_box(simd::sum(x, simd::Weight::All));
             std::hint::black_box(simd::has_alpha(x));
             std::hint::black_box(simd::luminance(x));
             std::hint::black_box(simd::rgb_on_white(x));
-            simd::gif_update(x, y, 0);
+            // HDR용으로 두 배 길게 잡은 버퍼에서도 다음 줄을 검사할 경계에 붙인다.
+            let next = if left { &z[..i] } else { &z[i..] };
+            std::hint::black_box(simd::gif_update(x, y, 0, Some(next)));
+            std::hint::black_box(simd::gif_update(x, y, 0, None));
             simd::chroma(x, [124, 174, 99], 33., Some([255, 127, 0]));
             simd::fill(y, [0, 255, 1, 255]);
             simd::flatten(x, [140, 150, 255]);
             simd::hdr(z, y, tbl);
+            if i % 4 == 0 {
+                let out = c.buffer(i / 4 * 3, left);
+                simd::pack_rgb(x, out, true);
+                simd::pack_rgb(x, out, false);
+            }
             bgra::bgra_row_to_rgba(x, y);
+            assert_eq!(simd::same_bgra(x, y), i % 4 == 0);
             bgra::rgba_row_to_bgra(y, x);
             simd::over(x, y);
             simd::overlay(x, y, 1.0);
@@ -153,10 +162,13 @@ fn main() {
                 y.fill(127);
                 assert_eq!(simd::visible_span(x), None);
                 x[3] = 255;
-                assert_eq!(simd::disposal_span(x, y), Some((0, 0)));
+                assert_eq!(simd::compare::disposal_span(x, y), Some((0, 0)));
                 x[3] = 0;
                 x[i - 1] = 255;
-                assert_eq!(simd::disposal_span(x, y), Some((i / 4 - 1, i / 4 - 1)));
+                assert_eq!(
+                    simd::compare::disposal_span(x, y),
+                    Some((i / 4 - 1, i / 4 - 1))
+                );
             }
             cases += 1;
         }

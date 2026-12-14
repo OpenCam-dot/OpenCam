@@ -161,15 +161,23 @@ oc_visible:
 .Lgif_alpha:
     .fill 8, 4, 0xff000000
 
-# 현재 그림(RCX)의 RGB와 마지막으로 보낸 색(RDX)을 비교한다.
+# 현재 줄(RCX), 보낸 줄(RDX), 다음 줄 또는 0(R8), 바이트 수(R9), 허용 차이
+# 바뀐 곳과 다음에 지울 곳을 한 번에 찾는다. 알파의 맨 윗비트가 불투명 표시다.
 .p2align 4
 .globl oc_gif_update
 oc_gif_update:
-    vmovd xmm5, r9d
-    vpbroadcastb ymm5, xmm5
+    vpbroadcastb ymm5, byte ptr [rsp + 40]
+    xor r10d, r10d
+    xor r11d, r11d
+    # 호출자가 마련한 빈칸에 시작 위치와 지우기 표시를 둔다.
+    mov dword ptr [rsp + 8], -1
+    mov dword ptr [rsp + 12], 0
 .Lgif_compare:
-    vmovdqu ymm0, [rcx]
-    vmovdqu ymm1, [rdx]
+    vmovdqu ymm0, [rcx + r10]
+    vmovdqu ymm1, [rdx + r10]
+    vpxor ymm2, ymm0, ymm1
+    vptest ymm2, ymm2
+    jz .Lgif_same
     vpsubusb ymm2, ymm0, ymm1
     vpsubusb ymm3, ymm1, ymm0
     vpor ymm2, ymm2, ymm3
@@ -186,11 +194,42 @@ oc_gif_update:
     vpand ymm2, ymm4, [rip + .Lgif_alpha]
     vpor ymm0, ymm0, ymm2
     vpblendvb ymm1, ymm1, ymm0, ymm4
-    vmovdqu [rcx], ymm0
-    vmovdqu [rdx], ymm1
-    add rcx, 32
-    add rdx, 32
-    sub r8, 32
-    jnz .Lgif_compare
+    vmovdqu [rdx + r10], ymm1
+    jmp .Lgif_span
+.Lgif_same:
+    vpand ymm0, ymm0, [rip + .Lgif_rgb]
+.Lgif_span:
+    vmovdqu [rcx + r10], ymm0
+    test r8, r8
+    jz .Lgif_bounds
+    # 현재 남은 색 중 다음 그림에서 투명해지는 곳을 포함한다.
+    vmovdqu ymm2, [r8 + r10]
+    vpandn ymm2, ymm2, ymm1
+    vmovmskps eax, ymm2
+    test eax, eax
+    jz .Lgif_bounds
+    mov dword ptr [rsp + 12], 0x80000000
+    vpor ymm0, ymm0, ymm2
+.Lgif_bounds:
+    vmovmskps eax, ymm0
+    test eax, eax
+    jz .Lgif_step
+    cmp dword ptr [rsp + 8], -1
+    jne .Lgif_end
+    bsf r11d, eax
+    lea r11d, [r10 + r11*4]
+    mov dword ptr [rsp + 8], r11d
+.Lgif_end:
+    bsr r11d, eax
+    lea r11d, [r10 + r11*4]
+.Lgif_step:
+    add r10, 32
+    cmp r10, r9
+    jb .Lgif_compare
+    # 아래 32비트에 첫 픽셀, 위에 마지막 픽셀의 바이트 위치와 지우기 표시
+    mov eax, dword ptr [rsp + 8]
+    or r11d, [rsp + 12]
+    shl r11, 32
+    or rax, r11
     vzeroupper
     ret
