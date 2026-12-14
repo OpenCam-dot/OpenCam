@@ -59,7 +59,8 @@ for (const name of ["original", "trial"]) {
   const modules = [...parts, "cases", "buffers"];
   buffers(name, dir);
   if (name === "trial") {
-    modules.push("simd", "bgra");
+    modules.push("simd", "bgra", "h264");
+    copyFileSync(join(source, "src/h264.rs"), join(dir, "src/h264.rs"));
     cpSync(join(source, "src/simd"), join(dir, "src/simd"), { recursive: true });
   }
   copyFileSync(join(cases, "cases.rs"), join(dir, "src/cases.rs"));

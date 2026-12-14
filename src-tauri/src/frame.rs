@@ -72,6 +72,14 @@ impl Frame {
         lz4_flex::decompress_size_prepended(&self.packed).expect("frame data is corrupted")
     }
 
+    /// 동영상 저장 중 같은 크기의 다음 그림은 이미 확보한 메모리에 푼다.
+    pub fn decode_into(&self, out: &mut Vec<u8>) {
+        let size = rgba_len(self.width, self.height).expect("프레임 크기가 잘못됐습니다");
+        out.resize(size, 0);
+        let n = lz4_flex::block::decompress_into(&self.packed[4..], out).expect("프레임이 손상됐습니다");
+        assert_eq!(n, size);
+    }
+
     /// 픽셀은 그대로 두고 시간만 바꾼 복사본
     pub fn with_delay(&self, delay_ms: u32) -> Self {
         Frame { delay_ms, ..self.clone() }

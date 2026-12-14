@@ -40,12 +40,12 @@ for (let start = 0; start < source.length; line++) {
 if (!definitions.length || names.size !== symbols.length) throw new Error("함수와 기호 색인을 확인해 주세요.");
 
 const modules = new Set([
-  "audio", "capture", "collage", "effects", "export", "filters", "frame", "import", "magnifier",
+  "audio", "capture", "collage", "effects", "export", "filters", "frame", "h264", "import", "magnifier",
   "project", "recorder", "recovery", "settings", "simd", "superres", "window_picker", "e2e_tests",
 ]);
 function group(name) {
   if (name === "main" || name.startsWith("opencam::")) return "main";
-  const part = name.match(/\bopencam_lib::(\w+)/)?.[1];
+  const part = name.match(/\bopencam_(?:lib|native)::(\w+)/)?.[1];
   if (part) return modules.has(part) ? part : "lib";
   return "dependencies";
 }

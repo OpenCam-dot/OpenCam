@@ -24,6 +24,7 @@ pub struct RecordOptions {
     pub cursor: CursorOptions,
     /// 녹화하면서 MP4로 바로 저장
     pub direct: Option<Mp4Stream>,
+    pub direct_only: bool,
     /// 바로 저장하는 MP4에 넣을 PC 소리 (direct와 함께 준다)
     pub audio: Option<AudioCapture>,
     /// 바로 저장 중 메모리 한도에 닿으면 편집용 프레임만 그만 모으고 녹화는 계속
@@ -147,7 +148,7 @@ impl Recorder {
 trait Screen {
     fn region(&self) -> Rect;
     fn set_region(&mut self, region: Rect) -> anyhow::Result<()>;
-    fn grab(&mut self, cursor: &CursorOptions) -> anyhow::Result<Vec<u8>>;
+    fn grab(&mut self, cursor: &CursorOptions, spare: &mut Vec<u8>) -> anyhow::Result<Arc<Vec<u8>>>;
 }
 
 impl Screen for Capturer {
@@ -157,8 +158,8 @@ impl Screen for Capturer {
     fn set_region(&mut self, region: Rect) -> anyhow::Result<()> {
         Capturer::set_region(self, region)
     }
-    fn grab(&mut self, cursor: &CursorOptions) -> anyhow::Result<Vec<u8>> {
-        Capturer::grab(self, cursor)
+    fn grab(&mut self, cursor: &CursorOptions, spare: &mut Vec<u8>) -> anyhow::Result<Arc<Vec<u8>>> {
+        Capturer::grab(self, cursor, spare)
     }
 }
 
@@ -190,6 +191,7 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     let fps = opts.fps.clamp(1, 100);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = Instant::now();
+    let mut spare = Vec::new();
     let mut last_px: Option<Arc<Vec<u8>>> = None;
     let direct = opts.direct.take();
     // MP4에 넣을 소리. 녹화 시간이 흐르기 시작한 때와 멈춘 때를 알려 줘 영상과 맞춘다.
@@ -197,7 +199,7 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     // MP4에 넣은 프레임 수. 녹화 시간 × FPS만큼 되도록 맞춰 넣는다.
     let mut written = 0u64;
     // 메모리 한도 뒤로는 편집용 프레임을 모으지 않는다 (바로 저장일 때)
-    let mut keep = true;
+    let mut keep = !opts.direct_only || direct.is_none();
     // 마지막 캡처 시각. 그 뒤로 흐른 시간은 마지막 프레임이 보인 시간이다.
     let mut last_tick: Option<Instant> = None;
     let mut recorded = Duration::ZERO; // 일시정지 시간을 뺀 녹화 시간
@@ -206,7 +208,7 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     let mut last_report = Instant::now() - Duration::from_secs(1);
     let mut stop_reason = None;
     // 편집용 마지막 프레임이 아직 지금 화면인가. 편집용 프레임을 그만 모은 뒤로는 그 프레임 시간을 늘리지 않는다.
-    let mut extend = true;
+    let mut extend = keep;
 
     while !s.stop.load(Ordering::SeqCst) {
         // 녹화 도중에는 크기를 바꾸지 않고 자리만 옮긴다. 배율이 다른 모니터로 틀을 옮기면 같은 틀이라도
@@ -254,8 +256,8 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             next = now + interval; // 밀렸으면 따라잡지 말고 다음 칸부터
         }
 
-        let px = match cap.grab(&opts.cursor) {
-            Ok(px) => Arc::new(px),
+        let px = match cap.grab(&opts.cursor, &mut spare) {
+            Ok(px) => px,
             Err(e) => {
                 stop_reason = Some(format!("화면 캡처 실패: {e}"));
                 break;
@@ -288,15 +290,32 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             }
             written = written.max(target);
         }
-        let same = keep && opts.skip_same_frame && last_px.as_ref().is_some_and(|l| crate::simd::equal(l, &px));
-        if !same && keep {
-            // 새 프레임은 시간 0에서 시작해서, 다음 캡처까지 흐른 시간만큼 늘어난다
-            let f = Frame::from_rgba(r.w as u32, r.h as u32, &px, 0);
-            bytes += f.packed_bytes();
+        let unchanged = last_px.as_ref().is_some_and(|last| Arc::ptr_eq(last, &px));
+        let merge = keep
+            && opts.skip_same_frame
+            && (unchanged || last_px.as_ref().is_some_and(|last| crate::simd::equal(last, &px)));
+        if keep && !merge {
+            // 합치기가 꺼져 있으면 번호와 시간은 따로 두되 같은 화면을 또 압축하지 않는다.
+            let duplicate = if unchanged { s.frames.lock().last().map(Frame::duplicate) } else { None };
+            let f = match duplicate {
+                Some(mut f) => {
+                    f.delay_ms = 0;
+                    f
+                }
+                None => {
+                    let f = Frame::from_rgba(r.w as u32, r.h as u32, &px, 0);
+                    bytes += f.packed_bytes();
+                    f
+                }
+            };
+            bytes += std::mem::size_of::<Frame>();
             s.frames.lock().push(f);
         }
-        if !same {
-            last_px = Some(px);
+        // 다른 스레드가 다 읽은 버퍼 딱 한 장만 다음 캡처에 돌려준다.
+        if let Some(prev) = last_px.replace(px)
+            && let Ok(buf) = Arc::try_unwrap(prev)
+        {
+            spare = buf;
         }
         // 이번 화면까지는 편집용 프레임에 담겼다 (아래에서 한도에 닿아도 다음 캡처까지는 보인 시간이다)
         extend = keep;
@@ -426,10 +445,80 @@ mod tests {
         fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
             Ok(())
         }
-        fn grab(&mut self, _: &CursorOptions) -> anyhow::Result<Vec<u8>> {
+        fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>) -> anyhow::Result<Arc<Vec<u8>>> {
             self.0 = self.0.wrapping_add(1);
-            Ok(vec![self.0; 64])
+            Ok(Arc::new(vec![self.0; 64]))
         }
+    }
+
+    struct StaticScreen(Arc<Vec<u8>>);
+
+    impl Screen for StaticScreen {
+        fn region(&self) -> Rect {
+            Rect { x: 0, y: 0, w: 4, h: 4 }
+        }
+        fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>) -> anyhow::Result<Arc<Vec<u8>>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn static_record(skip: bool, direct: Option<Mp4Stream>) -> RecordResult {
+        let screen = StaticScreen(Arc::new(vec![23; 64]));
+        let opts = RecordOptions {
+            region: screen.region(),
+            fps: 50,
+            skip_same_frame: skip,
+            max_ms: Some(180),
+            direct_only: true,
+            direct,
+            max_bytes: 1 << 20,
+            audio: None,
+            drop_frames_after_limit: true,
+            cursor: CursorOptions {
+                draw: false,
+                highlight: false,
+                highlight_color: 0,
+                click_fx: false,
+                left_color: 0,
+                right_color: 0,
+            },
+        };
+        let rec = Recorder::spawn(screen, opts, |_| {}).unwrap();
+        let start = Instant::now();
+        while rec.status().recording && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rec.latest_image().unwrap().2[0], 23);
+        rec.stop()
+    }
+
+    #[test]
+    fn static_screen_shares_pixels_and_only_merges_when_enabled() {
+        let all = static_record(false, None).frames;
+        assert!(all.len() > 1);
+        assert!(all.windows(2).all(|p| p[0].id != p[1].id && p[0].pixels_id() == p[1].pixels_id()));
+        let merged = static_record(true, None).frames;
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].delay_ms >= 180);
+    }
+
+    #[test]
+    fn direct_only_writes_mp4_without_edit_buffers() {
+        if crate::export::find_ffmpeg().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("opencam_direct_only_{}", std::process::id()));
+        let stream = Mp4Stream::start(&dir.join("only.mp4"), 4, 4, 50, 80, true).unwrap();
+        let result = static_record(false, Some(stream));
+        assert!(result.frames.is_empty());
+        assert!(!result.dropped);
+        let path = result.direct.unwrap().unwrap();
+        let info = crate::import::probe_video(&path.to_string_lossy()).unwrap();
+        assert!(info.duration_ms >= 180);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 60FPS로 10초: 한 칸(16.667ms)씩 600번 더하면 10초가 돼야 한다.
@@ -466,6 +555,7 @@ mod tests {
             fps: 50,
             skip_same_frame: false,
             max_ms: Some(600),
+            direct_only: false,
             max_bytes: 1, // 첫 프레임에서 바로 한도
             cursor: CursorOptions {
                 draw: false,
@@ -514,6 +604,7 @@ mod tests {
             fps: 50,
             skip_same_frame: false,
             max_ms: None,
+            direct_only: false,
             max_bytes: usize::MAX,
             cursor: CursorOptions {
                 draw: false,

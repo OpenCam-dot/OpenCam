@@ -45,6 +45,10 @@ pub struct Settings {
     pub max_edit_memory_mb: u32,
     /// 녹화 중 MP4로 바로 저장
     pub rec_direct_save: bool,
+    /// MP4 인코더는 사용자가 선택하면 GPU부터 시험한다.
+    pub mp4_gpu: bool,
+    /// 편집용 압축 프레임을 쌓지 않고 파일만 만든다.
+    pub rec_direct_only: bool,
     /// 바로 저장하는 MP4에 PC에서 나는 소리도 넣는다 (편집 창으로 가는 프레임에는 소리가 없다)
     pub rec_direct_save_audio: bool,
     pub rec_direct_save_quality: u8,
@@ -190,6 +194,8 @@ impl Default for Settings {
             hotkey_ctrl_prtsc: false,
             max_edit_memory_mb: 4096,
             rec_direct_save: false,
+            mp4_gpu: false,
+            rec_direct_only: false,
             rec_direct_save_audio: false,
             rec_direct_save_quality: 90,
             rec_direct_save_open_folder: true,

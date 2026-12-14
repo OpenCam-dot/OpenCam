@@ -194,6 +194,10 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     onChange={(v) => set("gotoEditAfterRecording", v)}
                   />
                 </Section>
+                <Section title="MP4 인코딩">
+                  <Check label="녹화와 편집 저장에 GPU 우선 사용" checked={s.mp4Gpu} onChange={(v) => set("mp4Gpu", v)} />
+                  <p className="hint">시작할 때 GPU를 확인합니다. 사용할 수 없으면 CPU로 저장합니다. 화질과 파일 크기는 달라질 수 있습니다.</p>
+                </Section>
                 <Section title="MP4 바로 저장">
                   <Check
                     label="녹화 중 MP4로 바로 저장하기"
@@ -224,9 +228,18 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     onChange={(v) => set("recDirectSaveOpenFolder", v)}
                   />
                   <Check
+                    label="MP4만 저장하고 편집용 프레임은 모으지 않기"
+                    checked={s.recDirectOnly}
+                    disabled={!s.recDirectSave}
+                    onChange={(v) => set("recDirectOnly", v)}
+                  />
+                  {s.recDirectSave && s.recDirectOnly && (
+                    <p className="hint">긴 녹화의 메모리 사용이 줄어듭니다. 저장에 실패해도 편집 창에서 복구할 수 없습니다.</p>
+                  )}
+                  <Check
                     label="메모리 허용량을 모두 쓰면 편집용 프레임은 버리고 계속 녹화 (성능 향상)"
                     checked={s.recDirectSaveDropFrames}
-                    disabled={!s.recDirectSave}
+                    disabled={!s.recDirectSave || s.recDirectOnly}
                     onChange={(v) => set("recDirectSaveDropFrames", v)}
                   />
                   <Check

@@ -4,7 +4,7 @@
 
 *Screen recorder and GIF/video editor for Windows. The UI is in Korean.*
 
-> 이 브랜치는 0.2.8에서 분리한 Windows x64 어셈블리 실험입니다. [실험 범위와 검사 방법](docs/assembly.md), [어셈블리 재조립 방법](scripts/asm/REBUILD.md)을 참고하세요. 아래 다운로드는 정식판입니다.
+> Windows x64 녹화 성능을 확인하기 위한 별도 실험판입니다. [GPU·메모리·MP4·네이티브 녹화기 안내](docs/performance.md)에서 켜는 법과 확인 범위를 볼 수 있습니다. [어셈블리 실험](docs/assembly.md)과 [다시 조립하는 법](scripts/asm/REBUILD.md)도 참고하세요. 아래 다운로드는 정식판입니다.
 
 ## 다운로드
 

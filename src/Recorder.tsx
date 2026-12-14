@@ -96,6 +96,7 @@ export default function Recorder() {
   const [barOpen, setBarOpen] = useState(true);
   const barRef = useRef<HTMLDivElement>(null);
   const hover = useRef(false);
+  const [preparing, setPreparing] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
   const countdownTimer = useRef<number | null>(null);
   const toggleRecordRef = useRef<() => Promise<void>>(async () => {});
@@ -313,9 +314,12 @@ export default function Recorder() {
 
   const beginRecord = useCallback(async () => {
     try {
+      setPreparing(true);
       await api.recStart();
     } catch (e) {
       showNotice(errText(e));
+    } finally {
+      setPreparing(false);
     }
   }, [showNotice]);
 
@@ -825,11 +829,12 @@ export default function Recorder() {
         )}
         <button
           className={`rec-btn record ${recording ? "on" : ""}`}
+          disabled={preparing && !recording}
           onClick={toggleRecord}
           title={`${recording ? "정지" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord})`}
         >
           {recording || countdown !== null ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
-          {recording ? "정지" : countdown !== null ? `${countdown}초…` : "녹화"}
+          {recording ? "정지" : preparing ? "준비 중" : countdown !== null ? `${countdown}초…` : "녹화"}
           {withHotkey && countdown === null && <small>{settings.hotkeyRecord}</small>}
         </button>
         <button
@@ -864,7 +869,7 @@ export default function Recorder() {
 
           {recording ? (
             <span className="rec-info" data-tauri-drag-region={drag}>
-              {status?.frames ?? 0}장 · {status?.memoryMb ?? 0}MB
+              {settings.recDirectSave && settings.recDirectOnly ? "MP4만 저장" : `${status?.frames ?? 0}장 · ${status?.memoryMb ?? 0}MB`}
             </span>
           ) : (
             <>

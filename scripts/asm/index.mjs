@@ -35,7 +35,7 @@ export function indexSymbols(dir, source, cc) {
   const names = result.status === 0 ? readFileSync(output, "utf8").trimEnd().split(/\r?\n/) : [];
   if (names.length !== symbols.length) console.warn("c++filt가 없어 조립 전 기호를 그대로 적었습니다.");
   const rows = symbols.map(({ line, name }, i) => [line, names.length === symbols.length ? names[i] : name]);
-  const app = rows.filter(([, n]) => n.includes("opencam_lib") || n.startsWith("opencam::") || n.startsWith("oc_") || n === "main");
+  const app = rows.filter(([, n]) => n.includes("opencam_lib") || n.includes("opencam_native") || n.startsWith("opencam::") || n.startsWith("oc_") || n === "main");
   for (const [file, data] of [["symbols.tsv", rows], ["opencam-symbols.tsv", app]]) {
     writeFileSync(join(dir, file), "opencam.s 줄 번호\t기호\n" + data.map((r) => r.join("\t")).join("\n") + "\n");
   }

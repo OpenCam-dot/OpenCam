@@ -1,6 +1,6 @@
 // 이 폴더에 있는 어셈블리와 라이브러리만으로 실행 파일을 다시 만든다.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,6 +26,6 @@ if (process.argv.includes("--llvm")) {
     "-C", "codegen-units=1", "-C", "panic=abort", "build/assemble.rs",
   ]);
 }
-const output = args.includes("-Wl,--subsystem,windows") ? "OpenCam.exe" : "OpenCam-tests.exe";
+const output = existsSync(join(dir, "native.txt")) ? "OpenCam-native.exe" : args.includes("-Wl,--subsystem,windows") ? "OpenCam.exe" : "OpenCam-tests.exe";
 run(cc, [...args.map((x) => x === "opencam.o" ? "build/opencam.o" : x), "-Wl,--no-insert-timestamp", "-o", output]);
 console.log("조립과 링크 완료", join(dir, output));

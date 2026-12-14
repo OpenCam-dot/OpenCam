@@ -9,11 +9,13 @@ import { indexSymbols } from "./index.mjs";
 const scripts = dirname(fileURLToPath(import.meta.url));
 const root = resolve(scripts, "../..");
 const tests = process.argv.includes("--tests");
+const native = process.argv.includes("--native");
+if (native && tests) throw new Error("네이티브 녹화기와 본체 검사는 따로 빌드해 주세요.");
 const target = "x86_64-pc-windows-gnu";
 const base = resolve(root, process.env.CARGO_TARGET_DIR || "src-tauri/target");
 const stage = join(base, "asm");
 mkdirSync(stage, { recursive: true });
-const dir = mkdtempSync(join(stage, tests ? "tests-" : "app-"));
+const dir = mkdtempSync(join(stage, native ? "native-" : tests ? "tests-" : "app-"));
 const helper = join(dir, process.platform === "win32" ? "collect.exe" : "collect");
 const cc = process.env.OPENCAM_ASM_CC || "x86_64-w64-mingw32-gcc";
 const env = {
@@ -28,9 +30,11 @@ const run = (name, args) => execFileSync(name, args, { cwd: root, env, stdio: "i
 console.log("어셈블리 출력 폴더", dir);
 run(cc, ["--version"]);
 run("rustc", ["--edition=2024", join(scripts, "collect.rs"), "-o", helper]);
-const mode = tests ? ["--profile", "bench", "--lib"] : ["--release", "--bin", "opencam", "--features", "tauri/custom-protocol"];
+if (native) writeFileSync(join(dir, "native.txt"), "OpenCam 네이티브 녹화기\n");
+const manifest = native ? "native/Cargo.toml" : "src-tauri/Cargo.toml";
+const mode = native ? ["--release", "--bin", "opencam-native"] : tests ? ["--profile", "bench", "--lib"] : ["--release", "--bin", "opencam", "--features", "tauri/custom-protocol"];
 if (process.argv.includes("--force-rust")) mode.push("--features", "force-rust");
-run("cargo", ["rustc", "--manifest-path", "src-tauri/Cargo.toml", "--target", target, "--locked", ...mode,
+run("cargo", ["rustc", "--manifest-path", manifest, "--target", target, "--locked", ...mode,
   "--", "--emit=asm=" + join(dir, "opencam.s") + ",link", "-C", "linker-flavor=gcc", "-C", "linker=" + helper]);
 
 // rustc가 새 오브젝트를 만들 때 자동으로 붙이는 COFF 머리말을 중복해서 정의하지 않는다.

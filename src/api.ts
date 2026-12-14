@@ -50,6 +50,8 @@ export interface Settings {
   hotkeyCtrlPrtsc: boolean;
   maxEditMemoryMb: number;
   recDirectSave: boolean;
+  mp4Gpu: boolean;
+  recDirectOnly: boolean;
   recDirectSaveAudio: boolean;
   recDirectSaveQuality: number;
   recDirectSaveOpenFolder: boolean;

@@ -2,6 +2,7 @@
 //! 저장 전 "파일 크기 줄이기"(FPS 제한, 비슷한 이미지 건너뛰기, 크기 %)와 진행 막대 넣기도 여기서 한다.
 
 use crate::frame::Frame;
+use crate::h264::{self, Encoder as H264};
 use crate::project::{find_similar, resize_rgba};
 use crate::settings::Settings;
 use anyhow::{Context, Result, anyhow, bail};
@@ -1218,11 +1219,45 @@ fn output_frames_until(t: u64, fps_num: u64, fps_den: u64, written: u64) -> u64 
 }
 
 fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Settings, progress: Progress) -> Result<()> {
+    check_cancel()?;
+    let fps = video_rate(frames.iter().map(|f| f.delay_ms));
+    let gpu = format == Format::Mp4 && s.mp4_gpu;
+    if gpu {
+        progress(0.0, "GPU 인코더 확인 중");
+    }
+    let enc = h264::choose(gpu, frames[0].width, frames[0].height, fps, quality, false);
+    check_cancel()?;
+    let run = |enc| encode_video(frames, path, format, quality, s, progress, enc, fps);
+    match run(enc) {
+        Err(err) if enc != H264::Cpu && !cancelled() => {
+            // 이미 원본이 있는 편집 저장만 처음부터 다시 할 수 있다.
+            progress(0.0, "GPU 저장 실패, CPU로 다시 저장 중");
+            run(H264::Cpu).with_context(|| format!("GPU 저장 실패 ({err:#}) 후 CPU 저장도 실패했습니다"))
+        }
+        result => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_video(
+    frames: &[Frame],
+    path: &Path,
+    format: Format,
+    quality: u8,
+    s: &Settings,
+    progress: Progress,
+    enc: H264,
+    (fps_num, fps_den): (u64, u64),
+) -> Result<()> {
+    check_cancel()?;
     let mut cmd = ffmpeg()
         .ok_or_else(|| anyhow!("ffmpeg.exe를 찾을 수 없습니다. ffmpeg를 설치하거나 프로그램 폴더에 넣어 주세요."))?;
     let (w, h) = (frames[0].width, frames[0].height);
-    // 프레임마다 시간이 달라서, 고정 FPS로 맞춰 같은 화면을 반복해서 넣는다
-    let (fps_num, fps_den) = video_rate(frames.iter().map(|f| f.delay_ms));
+    let message = if format == Format::Mp4 {
+        format!("MP4 저장 중 ({})", enc.name())
+    } else {
+        "동영상 인코딩 중".to_owned()
+    };
     let q = quality.min(100) as f32;
     // MP4는 투명을 못 쓴다: "다른 색으로 바꾸기"가 켜져 있으면 그 색, 아니면 검정 위에 합성
     let matte = matches!(format, Format::Mp4 | Format::Avif)
@@ -1238,13 +1273,8 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
         .args(["-vf", &pad]);
     match format {
         Format::Mp4 => {
-            let crf = (51.0 - q * 0.4).round() as u32; // 화질 80 → crf 19
-            cmd.args(["-c:v", "libx264", "-preset", "medium", "-crf", &crf.to_string()]).args([
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-            ]);
+            enc.configure(&mut cmd, quality, false);
+            cmd.args(["-movflags", "+faststart"]);
         }
         Format::Avif => {
             // AV1 정지/움직이는 그림. 화질 80 → crf 19 (0이 가장 좋음, 63이 가장 나쁨)
@@ -1271,6 +1301,9 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
     };
     // 저장을 취소해서 도중에 멈췄나
     let mut stopped = false;
+    let mut write_failed = false;
+    let mut px = Vec::new();
+    let mut decoded = None;
     {
         let mut stdin = BufWriter::new(child.stdin.take().unwrap());
         let mut written = 0u64; // 지금까지 넣은 출력 프레임 수
@@ -1287,22 +1320,30 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
             }
             if until == written {
                 // 출력 한 칸보다 짧은 프레임: 건너뛰어도 전체 시간은 그대로다
-                progress((i + 1) as f32 / frames.len() as f32 * 0.95, "동영상 인코딩 중");
+                progress((i + 1) as f32 / frames.len() as f32 * 0.95, &message);
                 continue;
             }
-            let mut px = f.rgba();
-            if let Some(c) = matte {
-                composite_over(&mut px, c);
+            if decoded != Some(f.pixels_id()) {
+                f.decode_into(&mut px);
+                if let Some(c) = matte {
+                    composite_over(&mut px, c);
+                }
+                decoded = Some(f.pixels_id());
             }
             for _ in written..until {
+                if cancelled() {
+                    stopped = true;
+                    break 'outer;
+                }
                 if stdin.write_all(&px).is_err() {
+                    write_failed = true;
                     break 'outer; // ffmpeg가 먼저 끝났다 → 아래에서 오류 메시지를 읽는다
                 }
             }
             written = until;
-            progress((i + 1) as f32 / frames.len() as f32 * 0.95, "동영상 인코딩 중");
+            progress((i + 1) as f32 / frames.len() as f32 * 0.95, &message);
         }
-        let _ = stdin.flush();
+        write_failed |= stdin.flush().is_err();
         // 여기서 stdin이 닫혀야 ffmpeg가 끝난다
     }
     if stopped {
@@ -1318,16 +1359,22 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
     if stopped {
         bail!(CANCEL_MESSAGE);
     }
-    if !status?.success() {
+    if !status?.success() || write_failed {
         bail!("ffmpeg 오류: {err}");
     }
     Ok(())
+}
+
+/// 대기열에는 최대 64 MiB 또는 한 장까지 둔다. 대기열이 차면 건너뛰지 않고 기다린다.
+fn queue_frames(frame_bytes: usize) -> usize {
+    (64 * 1024 * 1024 / frame_bytes.max(1)).clamp(1, 8)
 }
 
 /// 녹화하면서 MP4로 바로 저장. 프레임은 다른 스레드에서 ffmpeg로 보낸다.
 pub struct Mp4Stream {
     pub path: PathBuf,
     child: std::process::Child,
+    frame_bytes: usize,
     tx: Option<std::sync::mpsc::SyncSender<(std::sync::Arc<Vec<u8>>, u32)>>,
     writer: Option<std::thread::JoinHandle<()>>,
     /// ffmpeg가 더 받지 못하게 됐다 (디스크가 가득 참, ffmpeg가 꺼짐 등)
@@ -1337,26 +1384,37 @@ pub struct Mp4Stream {
 impl Mp4Stream {
     /// faststart: 다 만든 뒤 파일 정보를 앞쪽으로 옮긴다(웹에서 바로 재생되게). 파일을 한 번 더 쓰는 일이라,
     /// 뒤에 소리를 넣으면서 어차피 다시 쓸 때는 끈다.
+    #[cfg(test)]
     pub fn start(path: &Path, w: u32, h: u32, fps: u32, quality: u8, faststart: bool) -> Result<Self> {
+        Self::start_with(path, w, h, fps, quality, faststart, H264::Cpu)
+    }
+
+    pub fn start_with(path: &Path, w: u32, h: u32, fps: u32, quality: u8, faststart: bool, enc: H264) -> Result<Self> {
         let mut cmd = ffmpeg().ok_or_else(|| anyhow!("MP4로 바로 저장하려면 ffmpeg가 필요합니다"))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let crf = (51.0 - quality.min(100) as f32 * 0.4).round() as u32; // 화질 90 → crf 15
+        let frame_bytes =
+            crate::frame::rgba_len(w, h).filter(|&n| n != 0).ok_or_else(|| anyhow!("녹화 크기가 잘못됐습니다"))?;
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{w}x{h}"), "-r", &fps.clamp(1, 100).to_string(), "-i", "-"])
-            .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
-            // 녹화와 동시에 해야 하므로 빠른 설정
-            .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", &crf.to_string()])
-            .args(["-pix_fmt", "yuv420p"]);
+            .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
+        enc.configure(&mut cmd, quality, true);
         if faststart {
             cmd.args(["-movflags", "+faststart"]);
         }
         cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
+        // 두 창에서 같은 시각에 녹화해도 다른 창의 영상을 덮어쓰지 않는다.
+        std::fs::File::create_new(path).context("새 MP4 파일을 만들 수 없습니다")?;
+        let mut child = cmd
+            .spawn()
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(path);
+            })
+            .context("ffmpeg 실행 실패")?;
         let mut stdin = BufWriter::new(child.stdin.take().unwrap());
         // 녹화가 잠깐 밀려도 버틸 만큼만 쌓아 둔다 (너무 밀리면 녹화가 기다린다)
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(std::sync::Arc<Vec<u8>>, u32)>(8);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(std::sync::Arc<Vec<u8>>, u32)>(queue_frames(frame_bytes));
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = failed.clone();
         let writer = std::thread::spawn(move || {
@@ -1368,9 +1426,11 @@ impl Mp4Stream {
                     }
                 }
             }
-            let _ = stdin.flush();
+            if stdin.flush().is_err() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         });
-        Ok(Mp4Stream { path: path.to_path_buf(), child, tx: Some(tx), writer: Some(writer), failed })
+        Ok(Mp4Stream { path: path.to_path_buf(), child, frame_bytes, tx: Some(tx), writer: Some(writer), failed })
     }
 
     /// 더 저장할 수 없게 됐나 (디스크가 가득 참 등). 녹화하는 쪽이 보고 녹화를 멈춘다.
@@ -1382,19 +1442,22 @@ impl Mp4Stream {
     pub fn push(&self, px: std::sync::Arc<Vec<u8>>, copies: u32) {
         if copies > 0
             && let Some(tx) = &self.tx
+            && (px.len() != self.frame_bytes || tx.send((px, copies)).is_err())
         {
-            let _ = tx.send((px, copies));
+            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
     /// 다 넣고 파일을 마무리한다
     pub fn finish(mut self) -> Result<PathBuf> {
         drop(self.tx.take());
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
+        if let Some(w) = self.writer.take()
+            && w.join().is_err()
+        {
+            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let status = self.child.wait()?;
-        if !status.success() {
+        if !status.success() || self.failed() {
             bail!("MP4 바로 저장 실패 (ffmpeg 종료 코드 {:?})", status.code());
         }
         Ok(self.path.clone())
@@ -1671,6 +1734,45 @@ mod tests {
         assert!((video_length_ms(&[3000, 5000]) - 8000.0).abs() < 1.0);
         // 아주 짧은 한 장도 한 칸은 들어간다
         assert!(video_length_ms(&[10]) > 0.0);
+    }
+
+    #[test]
+    fn stream_queue_fits_resolution() {
+        assert_eq!(queue_frames(1920 * 1080 * 4), 8);
+        assert_eq!(queue_frames(3840 * 2160 * 4), 2);
+        assert_eq!(queue_frames(7680 * 4320 * 4), 1);
+    }
+
+    #[test]
+    fn decoder_reuses_memory_across_distinct_frames() {
+        let mut px = Vec::new();
+        let mut addresses = Vec::new();
+        for i in 0..12 {
+            let f = Frame::from_rgba(137, 79, &[i, 8, i, 255].repeat(137 * 79), 80);
+            f.decode_into(&mut px);
+            assert_eq!(px, f.rgba());
+            addresses.push(px.as_ptr());
+        }
+        assert!(addresses.iter().all(|p| *p == addresses[0]));
+    }
+
+    #[test]
+    fn gpu_preference_round_trips_odd_mp4_and_preserves_existing_file() {
+        if find_ffmpeg().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("opencam_gpu_{}", std::process::id()));
+        let path = dir.join("odd.mp4");
+        let s = Settings { mp4_gpu: true, ..Settings::default() };
+        let f = Frame::from_rgba(321, 181, &[123, 12, 99, 128].repeat(321 * 181), 100);
+        let frames = [f.clone(), f.duplicate(), f.duplicate(), f.duplicate()];
+        export(&frames, &path, &opts(Format::Mp4), &s, &|_, m| eprintln!("{m}")).unwrap();
+        let info = crate::import::probe_video(&path.to_string_lossy()).unwrap();
+        assert_eq!((info.width, info.height, info.duration_ms), (322, 182, 400));
+        let original = std::fs::read(&path).unwrap();
+        assert!(Mp4Stream::start(&path, 321, 181, 10, 90, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

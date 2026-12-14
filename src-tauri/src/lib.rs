@@ -9,6 +9,7 @@ mod e2e_tests;
 mod export;
 mod filters;
 mod frame;
+mod h264;
 mod import;
 mod magnifier;
 mod project;
@@ -42,6 +43,7 @@ struct AppState {
     recorder: Mutex<Option<Recorder>>,
     /// 끝난 녹화를 마무리하는 중 (파일 정리부터 편집 창으로 넘어갈 때까지). 그동안은 새 녹화를 시작하지 않는다.
     finishing: AtomicBool,
+    preparing: AtomicBool,
     /// 녹화 틀 창 안에서 뚫린 구멍의 위치 (물리 픽셀, 창 왼쪽 위 기준)
     hole: Mutex<Rect>,
     full_capture: Mutex<Option<Rect>>,
@@ -361,7 +363,7 @@ fn finish_area_selection(app: AppHandle, window: WebviewWindow, rect: Option<Rec
     Ok(())
 }
 
-fn start_recording(app: &AppHandle) -> CmdResult<()> {
+fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encoder)>) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     if slot.is_some() {
@@ -387,6 +389,20 @@ fn start_recording(app: &AppHandle) -> CmdResult<()> {
         }
     }
     let s = state.settings.lock().clone();
+    let encoder = if let Some((rect, fps, quality, encoder)) = prepared {
+        if rect != region
+            || fps != s.fps
+            || quality != s.rec_direct_save_quality
+            || !s.rec_direct_save
+            || !s.mp4_gpu
+            || !recorder_window(app)?.is_visible().map_err(err)?
+        {
+            return Err("준비 중에 녹화 영역이나 설정이 바뀌었습니다. 다시 시작해 주세요".into());
+        }
+        encoder
+    } else {
+        h264::Encoder::Cpu
+    };
     // MP4 바로 저장: 저장 폴더에 파일 이름 규칙대로
     let (direct, audio) = if s.rec_direct_save {
         let name = export::file_name_from_rule(&s.file_name_rule);
@@ -402,13 +418,14 @@ fn start_recording(app: &AppHandle) -> CmdResult<()> {
             None
         };
         // 소리를 넣을 때는 녹화 끝에 파일을 다시 쓰므로, 영상만 만들 때의 마무리(faststart)는 그때 한 번만 한다
-        let stream = export::Mp4Stream::start(
+        let stream = export::Mp4Stream::start_with(
             &path,
             region.w as u32,
             region.h as u32,
             s.fps.clamp(1, 100),
             s.rec_direct_save_quality,
             audio.is_none(),
+            encoder,
         )
         .map_err(|e| format!("{e:#}"))?;
         (Some(stream), audio)
@@ -422,6 +439,7 @@ fn start_recording(app: &AppHandle) -> CmdResult<()> {
         skip_same_frame: s.skip_same_frame,
         max_ms: (!no_limit).then(|| s.max_rec_sec.clamp(1, 3600) as u64 * 1000),
         direct,
+        direct_only: s.rec_direct_only,
         audio,
         drop_frames_after_limit: s.rec_direct_save_drop_frames,
         max_bytes: s.max_edit_bytes(),
@@ -445,6 +463,9 @@ fn start_recording(app: &AppHandle) -> CmdResult<()> {
     })
     .map_err(err)?;
     *slot = Some(rec);
+    if s.rec_direct_save && s.mp4_gpu {
+        let _ = app.emit("notice", format!("MP4 인코더로 {} 사용 중", encoder.name()));
+    }
     if s.rec_global_snapshot_hotkey {
         if let Err(e) = set_snapshot_hotkey(app, true) {
             let _ = app.emit("notice", format!("Ctrl+S 등록 실패: {e}. 화면 저장 버튼을 사용하세요."));
@@ -568,8 +589,35 @@ fn show_editor(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn rec_start(app: AppHandle) -> CmdResult<()> {
-    start_recording(&app)
+async fn rec_start(app: AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    if state.preparing.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _preparing = Finishing(&state.preparing);
+    let s = state.settings.lock().clone();
+    let prepared = if s.rec_direct_save && s.mp4_gpu {
+        // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
+        let r = capture_rect(&app)?;
+        let fps = s.fps;
+        let quality = s.rec_direct_save_quality;
+        let enc = tauri::async_runtime::spawn_blocking(move || {
+            h264::choose(true, r.w as u32, r.h as u32, (fps.clamp(1, 100) as u64, 1), quality, true)
+        })
+        .await
+        .map_err(err)?;
+        Some((r, fps, quality, enc))
+    } else {
+        None
+    };
+    // 창 위치 조회·단축키 등록은 녹화 잠금을 쥔 채 UI 스레드를 기다리지 않도록 한곳에서 처리한다.
+    let handle = app.clone();
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.try_send(start_recording(&handle, prepared));
+    })
+    .map_err(err)?;
+    rx.recv().await.ok_or_else(|| "녹화 시작 결과를 받지 못했습니다".to_string())?
 }
 
 #[tauri::command]
@@ -800,9 +848,14 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         if recording {
             let h = app.clone();
             std::thread::spawn(move || finish_recording(&h));
-        } else if visible && state.settings.lock().rec_countdown_sec > 0 {
+        } else if state.preparing.load(Ordering::SeqCst) {
+            return;
+        } else if visible && {
+            let s = state.settings.lock();
+            s.rec_countdown_sec > 0 || (s.rec_direct_save && s.mp4_gpu)
+        } {
             let _ = app.emit("rec-start-request", ());
-        } else if let Err(e) = start_recording(app) {
+        } else if let Err(e) = start_recording(app, None) {
             let _ = app.emit("notice", e);
         }
     } else if Some(*sc) == pause
@@ -2305,6 +2358,7 @@ pub fn run() {
             settings: Mutex::new(settings),
             recorder: Mutex::new(None),
             finishing: AtomicBool::new(false),
+            preparing: AtomicBool::new(false),
             hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
             full_capture: Mutex::new(None),
             hotkeys: Mutex::new((None, None)),
