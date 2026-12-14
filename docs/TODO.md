@@ -4,6 +4,10 @@
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
 (마지막 정리 2026-12-15, Codex)
 
+## 실험판 검토용 초안 PR #22 (2026-12-15, Codex)
+
+사용자 요청으로 기존 실험 브랜치에 검증한 커밋 7개를 올리고 [초안 PR #22](https://github.com/OpenCam-dot/OpenCam/pull/22)를 열었다. [검증한 코드](https://github.com/OpenCam-dot/OpenCam/commit/817bf1cd4dc019d47cf6291a5b228512c2846675)의 성능 비교와 [기능별 검증 결과](verification-2026-12-15.md), 남은 확인 항목을 본문에 정리했다. 생성 당시 GitHub에서 대상이 `main`이고 충돌이 없는 초안임을 확인했다. 장시간 녹화를 다시 실행하지 않았고 병합과 릴리스는 하지 않았다.
+
 ## 실험판 전체 검증과 재현 문제 수정 (2026-12-15, Codex)
 
 [기능별 검증 결과](verification-2026-12-15.md)에 검사 방법, 수치, 남은 수동 확인을 정리했다.
