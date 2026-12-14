@@ -201,8 +201,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     );
     try {
       const o = { ...opts(), gifFit50fps: fit50 };
-      // 같은 이름의 파일이 있으면 묻는다 ("찾아보기" 창에서 이미 덮어쓰기로 고른 경로는 다시 묻지 않는다)
-      if (target !== confirmedPath.current) {
+      // 연속 PNG는 "찾아보기"에서 고른 이름에 번호가 붙으므로 실제 파일을 따로 확인한다.
+      if (format === "png" || target !== confirmedPath.current) {
         const conflicts = await api.exportConflicts(o, target, fmt);
         if (conflicts.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) {
           setProgress(null);

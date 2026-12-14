@@ -3,16 +3,19 @@
 import { useEffect, useState } from "react";
 import { api, errText, Fit, VideoInfo } from "./api";
 import { Modal, NumField } from "./dialogs";
+import { readEndFrame } from "./videoPreview";
 
 /** 동영상 한 장면을 미리 보여준다 (구간 시작·끝 확인용) */
-function Scene({ path, atMs, label }: { path: string; atMs: number; label: string }) {
+function Scene({ path, atMs, label, endFps }: { path: string; atMs: number; label: string; endFps?: number }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
     let made: string | null = null;
     const t = window.setTimeout(async () => {
       try {
-        const buf = await api.videoFrame(path, atMs);
+        const buf = endFps
+          ? await readEndFrame(atMs, endFps, (ms) => api.videoFrame(path, ms))
+          : await api.videoFrame(path, atMs);
         if (!alive) return;
         made = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
         setUrl(made);
@@ -25,7 +28,7 @@ function Scene({ path, atMs, label }: { path: string; atMs: number; label: strin
       window.clearTimeout(t);
       if (made) window.setTimeout(() => URL.revokeObjectURL(made!), 2000);
     };
-  }, [path, atMs]);
+  }, [path, atMs, endFps]);
   return (
     <figure className="scene">
       {url ? <img src={url} /> : <div className="scene-empty">…</div>}
@@ -77,7 +80,7 @@ export function VideoImportDialog({
       </p>
       <div className="scenes">
         <Scene path={path} atMs={start} label={`시작 ${sec(start)}초`} />
-        <Scene path={path} atMs={Math.max(start, end - 50)} label={`끝 ${sec(end)}초`} />
+        <Scene path={path} atMs={end} endFps={info.fps} label={`끝 ${sec(end)}초`} />
       </div>
       <label className="field">
         <span>시작</span>

@@ -26,7 +26,6 @@ use effects::{Anim, Filter, Overlay, TransitionKind, ZoomFx};
 use export::ExportOptions;
 use parking_lot::Mutex;
 use project::{FrameInfo, Project, ReduceMode, Rotate, SummaryOptions, SummaryPreview};
-use rayon::prelude::*;
 use recorder::{RecStatus, RecordOptions, Recorder};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
@@ -402,6 +401,8 @@ fn start_recording(
     } else {
         h264::Encoder::Cpu
     };
+    // 영상 준비까지 실패하면 시작 오류가 소리 안내에 가려지지 않도록 안내를 미룬다.
+    let mut audio_warning = None;
     // MP4 바로 저장: 저장 폴더에 파일 이름 규칙대로
     let (direct, audio) = if s.rec_direct_save {
         let name = export::file_name_from_rule(&s.file_name_rule);
@@ -409,9 +410,7 @@ fn start_recording(
         // PC 소리도 넣기로 했으면 소리부터 받기 시작한다. 소리 장치를 못 열면 알리고 소리 없이 녹화한다.
         let audio = if s.rec_direct_save_audio {
             audio::AudioCapture::start(&path.with_extension("audio.tmp"))
-                .inspect_err(|e| {
-                    let _ = app.emit("notice", format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})"));
-                })
+                .inspect_err(|e| audio_warning = Some(format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})")))
                 .ok()
         } else {
             None
@@ -461,7 +460,9 @@ fn start_recording(
     })
     .map_err(err)?;
     *slot = Some(rec);
-    if s.rec_direct_save && s.mp4_gpu {
+    if let Some(message) = audio_warning {
+        let _ = app.emit("notice", message);
+    } else if s.rec_direct_save && s.mp4_gpu {
         let _ = app.emit("notice", format!("MP4 인코더로 {} 사용 중", encoder.name()));
     }
     if s.rec_global_snapshot_hotkey {
@@ -1745,23 +1746,24 @@ fn clipboard_image_png() -> CmdResult<tauri::ipc::Response> {
 
 /// 프레임 한 장을 이미지 파일로. 확장자로 형식을 고른다 (png·jpg·bmp·webp).
 fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality: u8) -> anyhow::Result<()> {
+    use image::ExtendedColorType::{Rgb8, Rgba8};
+    use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, webp::WebPEncoder};
+    use std::io::Write;
     let ext = import::ext_of(path);
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "bmp" | "webp") {
+        return export::write_png(path, w, h, rgba);
+    }
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     // JPG·BMP는 투명을 못 쓰므로 흰 바탕에 합성
     let opaque = || crate::simd::rgb_on_white(rgba);
     match ext.as_str() {
         "jpg" | "jpeg" => {
-            let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-            image::codecs::jpeg::JpegEncoder::new_with_quality(file, jpg_quality.clamp(1, 100)).encode(
-                &opaque(),
-                w,
-                h,
-                image::ExtendedColorType::Rgb8,
-            )?;
+            JpegEncoder::new_with_quality(&mut file, jpg_quality.clamp(1, 100)).encode(&opaque(), w, h, Rgb8)?;
         }
-        "bmp" => image::save_buffer(path, &opaque(), w, h, image::ExtendedColorType::Rgb8)?,
-        "webp" => image::save_buffer(path, rgba, w, h, image::ExtendedColorType::Rgba8)?,
-        _ => export::write_png(path, w, h, rgba)?,
+        "bmp" => BmpEncoder::new(&mut file).encode(&opaque(), w, h, Rgb8)?,
+        _ => WebPEncoder::new_lossless(&mut file).encode(rgba, w, h, Rgba8)?,
     }
+    file.flush()?;
     Ok(())
 }
 
@@ -1769,10 +1771,18 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
 fn save_frame_image(state: State<AppState>, index: usize, path: String) -> CmdResult<()> {
     let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
     let q = state.settings.lock().jpg_export_quality;
-    write_image(std::path::Path::new(&path), f.width, f.height, &f.rgba(), q).map_err(|e| format!("{e:#}"))
+    export::write_images(&[PathBuf::from(path)], || Ok(()), |_, p| write_image(p, f.width, f.height, &f.rgba(), q))
+        .map_err(|e| format!("{e:#}"))
 }
 
-/// 고른 프레임들을 폴더에 이미지로 (이름_0001.png ...). 만든 파일 수를 돌려준다.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum FrameExport {
+    Saved(usize),
+    Confirm { prefix: String, conflicts: usize },
+}
+
+/// 고른 프레임들을 이미지로 저장한다. 같은 이름이 있으면 실제 이름과 겹치는 파일 수를 먼저 알린다.
 #[tauri::command]
 async fn export_frames(
     app: AppHandle,
@@ -1780,23 +1790,42 @@ async fn export_frames(
     dir: String,
     prefix: String,
     format: String,
-) -> CmdResult<usize> {
+    overwrite: Option<bool>,
+) -> CmdResult<FrameExport> {
     let (frames, q) = {
         let state = app.state::<AppState>();
         let p = state.project.lock();
-        let frames: Vec<frame::Frame> = indices.iter().filter_map(|&i| p.frames.get(i).cloned()).collect();
+        let frames =
+            indices.iter().map(|&i| p.frames.get(i).cloned()).collect::<Option<Vec<_>>>().ok_or("프레임이 없습니다")?;
         let q = state.settings.lock().jpg_export_quality;
         (frames, q)
     };
     let ext = if matches!(format.as_str(), "jpg" | "bmp" | "webp") { format } else { "png".into() };
-    let prefix = export::file_name_from_rule(if prefix.trim().is_empty() { "frame" } else { prefix.trim() });
-    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<usize> {
+    let overwrite = overwrite.unwrap_or(false);
+    let prefix = if overwrite {
+        // 확인하는 사이에 시간이 바뀌어도 이미 보여 준 이름을 그대로 쓴다.
+        export::file_name_from_rule(&prefix.replace('%', "%%"))
+    } else {
+        export::file_name_from_rule(if prefix.trim().is_empty() { "frame" } else { prefix.trim() })
+    };
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<FrameExport> {
         let dir = PathBuf::from(dir);
-        std::fs::create_dir_all(&dir)?;
-        frames.par_iter().enumerate().try_for_each(|(k, f)| {
-            write_image(&dir.join(format!("{prefix}_{:04}.{ext}", k + 1)), f.width, f.height, &f.rgba(), q)
-        })?;
-        Ok(frames.len())
+        let paths: Vec<_> = (1..=frames.len()).map(|n| dir.join(format!("{prefix}_{n:04}.{ext}"))).collect();
+        if !overwrite {
+            let conflicts = paths.iter().filter(|p| p.exists()).count();
+            if conflicts > 0 {
+                return Ok(FrameExport::Confirm { prefix, conflicts });
+            }
+        }
+        export::write_images(
+            &paths,
+            || Ok(()),
+            |i, path| {
+                let f = &frames[i];
+                write_image(path, f.width, f.height, &f.rgba(), q)
+            },
+        )?;
+        Ok(FrameExport::Saved(frames.len()))
     })
     .await
     .map_err(err)?
@@ -2513,6 +2542,27 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_export_keeps_alpha_or_uses_white_background() {
+        let dir = std::env::temp_dir().join(format!("opencam_frame_export_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pixels = [5, 20, 90, 0].repeat(16 * 16);
+        for ext in ["png", "jpg", "bmp", "webp"] {
+            let path = dir.join(format!("시험 그림_0001.{ext}"));
+            export::write_images(std::slice::from_ref(&path), || Ok(()), |_, p| write_image(p, 16, 16, &pixels, 95))
+                .unwrap();
+            let image = image::open(path).unwrap().into_rgba8();
+            assert_eq!(image.dimensions(), (16, 16));
+            if matches!(ext, "jpg" | "bmp") {
+                assert!(image.pixels().all(|p| p.0 == [255; 4]));
+            } else {
+                assert!(image.pixels().all(|p| p.0[3] == 0));
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn overlay_body_splits_layers_and_checks_the_exact_size() {

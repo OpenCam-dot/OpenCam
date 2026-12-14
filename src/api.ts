@@ -480,8 +480,8 @@ export const api = {
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
   saveFrameImage: (index: number, path: string) => invoke<void>("save_frame_image", { index, path }),
-  exportFrames: (indices: number[], dir: string, prefix: string, format: string) =>
-    invoke<number>("export_frames", { indices, dir, prefix, format }),
+  exportFrames: (indices: number[], dir: string, prefix: string, format: string, overwrite = false) =>
+    invoke<number | { prefix: string; conflicts: number }>("export_frames", { indices, dir, prefix, format, overwrite }),
   pickSaveFile: (current: string, filters: FileFilter[]) => invoke<string | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
   /** 설정 창에서 고치고 있는 값을 파일로 내보낸다 (지금 쓰는 설정은 바꾸지 않음) */

@@ -1292,11 +1292,17 @@ export default function Editor() {
           settings={settings}
           onClose={() => setDialog(null)}
           onExport={async (dir, prefix, format, openAfter) => {
-            setDialog(null);
+            if (busy) return;
             setBusy(true);
             setBusyText("이미지 내보내는 중…");
             try {
-              const n = await api.exportFrames(target, dir, prefix, format);
+              let n = await api.exportFrames(target, dir, prefix, format);
+              if (typeof n !== "number") {
+                if (!(await confirmAsk(`같은 이름의 파일이 ${n.conflicts}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
+                n = await api.exportFrames(target, dir, n.prefix, format, true);
+              }
+              if (typeof n !== "number") return;
+              setDialog(null);
               showToast(`${n}장을 내보냈습니다`);
               if (openAfter) await api.revealFile(dir);
             } catch (e) {

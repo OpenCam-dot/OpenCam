@@ -175,6 +175,11 @@ fn rect_of(r: &RECT) -> Rect {
 impl Capturer {
     pub fn new(region: Rect, format: CaptureFormat) -> Result<Self> {
         let pixels = region.checked_pixels()?;
+        let outputs = Self::open_outputs(region, vec![])?;
+        Ok(Capturer { region, outputs, canvas: Canvas::black(pixels, format), lost_since: None })
+    }
+
+    fn open_outputs(region: Rect, mut previous: Vec<Output>) -> Result<Vec<Output>> {
         let mut outputs = vec![];
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -190,6 +195,17 @@ impl Capturer {
                     }
                     let bounds = rect_of(&desc.DesktopCoordinates);
                     if bounds.intersect(&region).is_none() {
+                        continue;
+                    }
+                    // 한 모니터를 두 번 열면 DXGI가 거부한다. 경계로 옮길 때 기존 연결과 원본을 이어 쓴다.
+                    if let Some(i) = previous.iter().position(|o| {
+                        o.bounds == bounds
+                            && o.dup.is_some()
+                            && o.output.GetDesc().is_ok_and(|d| d.Monitor == desc.Monitor)
+                    }) {
+                        let mut o = previous.swap_remove(i);
+                        o.stale = true;
+                        outputs.push(o);
                         continue;
                     }
                     let mut device = None;
@@ -225,43 +241,31 @@ impl Capturer {
         if outputs.is_empty() {
             return Err(anyhow!("녹화 영역이 어떤 모니터와도 겹치지 않습니다"));
         }
-        let mut px = vec![0; pixels * format.bytes()];
-        if format == CaptureFormat::Rgba {
-            clear_canvas_black(&mut px);
-        }
-        Ok(Capturer { region, outputs, canvas: Canvas::new(px, format), lost_since: None })
+        Ok(outputs)
     }
 
     pub fn region(&self) -> Rect {
         self.region
     }
 
-    /// 영역만 옮길 때(크기 그대로) 쓰는 빠른 경로. 모니터 구성이 바뀌면 새로 만든다.
+    /// 이미 연결된 모니터는 받아 둔 화면에서 새 위치를 바로 읽고, 새로 걸친 모니터만 연다.
     pub fn set_region(&mut self, region: Rect) -> Result<()> {
+        let pixels = region.checked_pixels()?;
         if region.w != self.region.w || region.h != self.region.h {
-            *self = Capturer::new(region, self.canvas.format)?;
-            return Ok(());
-        }
-        region.checked_pixels()?;
-        let covered = self.outputs.iter().filter(|o| o.bounds.intersect(&region).is_some()).count();
-        let needed = monitors()?.iter().filter(|m| m.intersect(&region).is_some()).count();
-        if covered != needed {
-            if let Ok(fresh) = Capturer::new(region, self.canvas.format) {
-                *self = fresh;
-                return Ok(());
-            }
-            // 모니터 구성 변경 직후 등 일시적으로 못 열면 grab()의 10초 재연결에 맡긴다.
-            self.region = region;
-            self.canvas.clear();
-            self.outputs.clear();
-            self.lost_since = Some(std::time::Instant::now());
+            self.canvas = Canvas::black(pixels, self.canvas.format);
         } else {
-            self.region = region;
-            // 새 자리의 그림은 이미 받아 둔 화면에서 다시 떠 온다. 예전에는 새 화면이 올 때까지 기다리게 해서,
-            // 화면이 멈춰 있으면 틀을 옮길 때마다 1초씩 끊겼다. 모니터가 없는 자리에 옛 그림이 남지 않게 캔버스도 비운다.
+            // 모니터가 없는 부분에 예전 그림이 남지 않게 한다.
             self.canvas.clear();
-            for o in &mut self.outputs {
-                o.stale = true;
+        }
+        self.region = region;
+        match Self::open_outputs(region, std::mem::take(&mut self.outputs)) {
+            Ok(outputs) => {
+                self.outputs = outputs;
+                self.lost_since = None;
+            }
+            Err(_) => {
+                // 모니터 구성이 바뀌는 중이면 grab()에서 다시 연결한다.
+                self.lost_since.get_or_insert_with(std::time::Instant::now);
             }
         }
         Ok(())
@@ -278,12 +282,9 @@ impl Capturer {
         if let Some(t) = self.lost_since
             && t.elapsed() >= std::time::Duration::from_secs(1)
         {
-            match Capturer::new(self.region, self.canvas.format) {
-                Ok(mut fresh) => {
-                    // 새 화면이 오기 전까지는 마지막 그림을 그대로 보여 준다
-                    std::mem::swap(&mut fresh.canvas, &mut self.canvas);
-                    *self = fresh;
-                }
+            // 일부 모니터만 끊겼을 때도 나머지 연결을 중복해서 열지 않는다.
+            match Self::open_outputs(self.region, std::mem::take(&mut self.outputs)) {
+                Ok(outputs) => self.outputs = outputs,
                 Err(e) if t.elapsed() >= RECONNECT_LIMIT => return Err(e.context("화면을 다시 잡지 못했습니다")),
                 Err(_) => {}
             }
@@ -365,6 +366,14 @@ struct Canvas {
 }
 
 impl Canvas {
+    fn black(pixels: usize, format: CaptureFormat) -> Self {
+        let mut px = vec![0; pixels * format.bytes()];
+        if format == CaptureFormat::Rgba {
+            clear_canvas_black(&mut px);
+        }
+        Self::new(px, format)
+    }
+
     fn new(px: Vec<u8>, format: CaptureFormat) -> Self {
         Self {
             clean: Arc::new(px),
@@ -907,6 +916,40 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: Capture
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "윈도우의 실제 모니터 연결만 확인한다. 화면 픽셀을 읽지 않는다"]
+    fn moving_to_monitor_boundary_reuses_open_output() -> Result<()> {
+        // 앱처럼 첫 모니터 조회부터 실제 픽셀을 쓴다. 화면 배율에 따라 연결 전후의 좌표가 달라질 수 있다.
+        unsafe {
+            let _ = SetProcessDPIAware();
+        }
+        let screens = monitors()?;
+        let mut regions = None;
+        for a in &screens {
+            for b in &screens {
+                let y = a.y.max(b.y);
+                if a.x + a.w == b.x && y < (a.y + a.h).min(b.y + b.h) {
+                    regions = Some((Rect { x: b.x, y, w: 2, h: 1 }, *b));
+                }
+            }
+        }
+        let Some((start, right)) = regions else {
+            eprintln!("좌우로 맞닿은 모니터가 없어 경계 검사를 건너뜁니다");
+            return Ok(());
+        };
+        let mut cap = Capturer::new(start, CaptureFormat::Rgb24)?;
+        let handle = cap.outputs[0].dup.as_ref().unwrap().as_raw();
+        for x in [start.x - 1, start.x, start.x - 1] {
+            cap.set_region(Rect { x, ..start })?;
+            assert!(cap.lost_since.is_none());
+            assert_eq!(cap.outputs.len(), if x < start.x { 2 } else { 1 });
+            let reused = cap.outputs.iter().find(|o| o.bounds == right).unwrap();
+            assert_eq!(reused.dup.as_ref().unwrap().as_raw(), handle);
+            assert!(reused.stale);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "D3D11을 쓸 수 있는 환경에서 합성 텍스처로 검사"]

@@ -1696,35 +1696,109 @@ fn png_sequence_with(
     progress: Progress,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<Vec<PathBuf>> {
-    static NEXT_PNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let paths = png_sequence_paths(path, frames.len());
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let n = NEXT_PNG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_dir = dir.join(format!(".opencam_png_saving_{}_{n}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir)?;
-    let temps: Vec<PathBuf> = paths.iter().map(|p| tmp_dir.join(p.file_name().unwrap())).collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let write_res = frames.par_iter().zip(temps.par_iter()).try_for_each(|(f, p)| -> Result<()> {
-        check()?;
-        write_png(p, f.width, f.height, &f.rgba())?;
+    write_images(&paths, &check, |i, temp| {
+        let f = &frames[i];
+        write_png(temp, f.width, f.height, &f.rgba())?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         progress(n as f32 / frames.len() as f32, "PNG 저장 중");
         Ok(())
-    });
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-    for (src, dst) in temps.iter().zip(paths.iter()) {
-        if let Err(e) = std::fs::rename(src, dst) {
-            if let Err(ce) = std::fs::copy(src, dst) {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return Err(anyhow::Error::new(ce).context(format!("{}에 저장할 수 없습니다 ({e})", dst.display())));
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    })?;
     Ok(paths)
+}
+
+/// 같은 폴더에 내보낼 그림을 먼저 전부 만든다. 중간에 잠긴 파일을 만나면 앞의 파일도 되돌린다.
+pub(crate) fn write_images(
+    paths: &[PathBuf],
+    check: impl Fn() -> Result<()> + Sync,
+    write: impl Fn(usize, &Path) -> Result<()> + Sync,
+) -> Result<()> {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(first) = paths.first() else { return Ok(()) };
+    let dir = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    // 이전 실행에서 남긴 원본이나 다른 저장 작업의 파일을 건드리지 않는다.
+    let stage = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".opencam_saving_{}_{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut keep = false;
+    let result = (|| {
+        let pending = stage.join("new");
+        fs::create_dir(&pending)?;
+        let temps = paths
+            .iter()
+            .map(|p| p.file_name().map(|name| pending.join(name)).context("파일 이름이 없습니다"))
+            .collect::<Result<Vec<_>>>()?;
+        temps.par_iter().enumerate().try_for_each(|(i, p)| {
+            check()?;
+            write(i, p).with_context(|| format!("{}에 저장할 수 없습니다", paths[i].display()))
+        })?;
+        // 동시에 같은 이름으로 내보내도 복원할 때 서로의 파일이 섞이지 않게 한다.
+        static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut originals = Vec::with_capacity(paths.len());
+        let result: Result<()> = temps.iter().zip(paths).try_for_each(|(src, dst)| {
+            check()?;
+            let backup = replace_image(src, dst, &stage, originals.len() + 1 < paths.len())
+                .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
+            originals.push(backup);
+            Ok(())
+        });
+        if let Err(error) = result {
+            // 실제로 교체한 파일까지만 역순으로 되돌린다. 한 곳이 잠겨도 나머지는 계속 복원한다.
+            let mut failed = None;
+            for (path, old) in paths.iter().zip(originals).rev() {
+                let restore = match old {
+                    Some(old) => fs::rename(old, path),
+                    None => fs::remove_file(path),
+                };
+                if let Err(e) = restore {
+                    failed = Some(format!("{}을 되돌릴 수 없습니다 ({e})", path.display()));
+                }
+            }
+            if let Some(problem) = failed {
+                keep = true;
+                return Err(error.context(format!("{problem}. 복구용 파일을 보관한 폴더 {}", stage.display())));
+            }
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if !keep {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// 마지막 파일은 교체에 성공하면 작업이 끝나므로 원본을 따로 보관할 필요가 없다.
+fn replace_image(src: &Path, dst: &Path, stage: &Path, needs_backup: bool) -> Result<Option<PathBuf>> {
+    use std::fs;
+    let backup = match fs::symlink_metadata(dst) {
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
+        Ok(_) if needs_backup => {
+            // 하드 링크를 쓸 수 없는 드라이브에서만 원본을 복사한다.
+            let old = stage.join(dst.file_name().context("파일 이름이 없습니다")?);
+            if fs::hard_link(dst, &old).is_err() {
+                fs::copy(dst, &old)?;
+            }
+            Some(old)
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    // 원본 위에 직접 복사하면 용량 부족이나 쓰기 오류로 원본과 새 파일을 모두 잃을 수 있다.
+    fs::rename(src, dst)?;
+    Ok(backup)
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
@@ -2979,6 +3053,115 @@ mod tests {
     fn file_name_rule() {
         assert!(file_name_from_rule("a_%Y").starts_with("a_20"));
         assert_eq!(file_name_from_rule("x:y"), "x_y");
+    }
+
+    fn image_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("opencam_{name}_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn image_write_error_keeps_originals_and_cleans_up() {
+        let dir = image_test_dir("image_no_space");
+        let paths = png_sequence_paths(&dir.join("그림.png"), 3);
+        std::fs::write(&paths[0], b"original").unwrap();
+        let result = write_images(
+            &paths,
+            || Ok(()),
+            |i, p| {
+                std::fs::write(p, b"new")?;
+                if i == 1 {
+                    return Err(std::io::Error::from_raw_os_error(112).into());
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_sequence_restores_originals_and_removes_new_files_on_error() {
+        let dir = image_test_dir("png_restore");
+        let target = dir.join("한글 그림.png");
+        let paths = png_sequence_paths(&target, 4);
+        std::fs::write(&paths[0], b"first").unwrap();
+        std::fs::create_dir(&paths[2]).unwrap();
+        std::fs::write(&paths[3], b"last").unwrap();
+        let res = png_sequence(&frames(4, 100), &target, &|_, _| {});
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first");
+        assert!(!paths[1].exists());
+        assert!(paths[2].is_dir());
+        assert_eq!(std::fs::read(&paths[3]).unwrap(), b"last");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn png_sequence_locked_second_file_preserves_all_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = image_test_dir("png_locked");
+        let target = dir.join("그림.png");
+        let paths = png_sequence_paths(&target, 4);
+        for (i, p) in paths.iter().enumerate() {
+            std::fs::write(p, [i as u8]).unwrap();
+        }
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&paths[1]).unwrap();
+        let images = frames(4, 100);
+        let error = png_sequence(&images, &target, &|_, _| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("그림_0002.png"));
+        for (i, p) in paths.iter().enumerate() {
+            assert_eq!(std::fs::read(p).unwrap(), [i as u8]);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        drop(lock);
+        assert_eq!(png_sequence(&images, &target, &|_, _| {}).unwrap(), paths);
+        for (f, p) in images.iter().zip(paths) {
+            assert_eq!(image::open(p).unwrap().into_rgba8().as_raw(), &f.rgba());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_keeps_backup_if_restore_is_blocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = image_test_dir("image_backup");
+        let paths = png_sequence_paths(&dir.join("보관.png"), 3);
+        for p in &paths {
+            std::fs::write(p, b"original").unwrap();
+        }
+        let calls = AtomicUsize::new(0);
+        let lock = std::sync::Mutex::new(None);
+        let err = write_images(
+            &paths,
+            || {
+                // 임시 파일 세 장을 다 만들고 두 장을 교체한 시점에 첫 장이 잠기고 취소된다.
+                if calls.fetch_add(1, Ordering::SeqCst) == paths.len() + 2 {
+                    let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(&paths[0])?;
+                    *lock.lock().unwrap() = Some(file);
+                    bail!(CANCEL_MESSAGE);
+                }
+                Ok(())
+            },
+            |_, p| Ok(std::fs::write(p, b"new")?),
+        )
+        .unwrap_err();
+        drop(lock);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"new");
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"original");
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), b"original");
+        let backup = std::fs::read_dir(&dir).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path();
+        assert!(err.to_string().contains(backup.to_str().unwrap()));
+        assert_eq!(std::fs::read(backup.join("보관_0001.png")).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
