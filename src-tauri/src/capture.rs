@@ -7,7 +7,10 @@
 //! - 녹화 영역과 겹치는 부분만 잘라 붙인다
 //! - HDR(R16G16B16A16_FLOAT)이면 일반 색으로 바꾼다
 
+mod bgra;
+
 use anyhow::{Context, Result, anyhow};
+use bgra::{bgra_pixel_to_rgba, bgra_row_to_rgba};
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -63,7 +66,7 @@ pub struct CursorOptions {
 pub struct Capturer {
     region: Rect,
     outputs: Vec<Output>,
-    /// 녹화 영역 크기의 BGRA 캔버스. 바뀐 모니터 부분만 덮어쓴다.
+    /// 녹화 영역 크기의 RGBA 캔버스. 바뀐 모니터 부분만 덮어쓴다.
     canvas: Vec<u8>,
     /// 화면 연결을 잃고(해상도 변경, 관리자 권한 창 등) 아직 다시 잡지 못한 때부터의 시각
     lost_since: Option<std::time::Instant>,
@@ -451,19 +454,6 @@ fn clear_canvas_black(buf: &mut [u8]) {
     }
 }
 
-fn bgra_pixel_to_rgba(s: &[u8], d: &mut [u8]) {
-    d[0] = s[2];
-    d[1] = s[1];
-    d[2] = s[0];
-    d[3] = 255;
-}
-
-fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        bgra_pixel_to_rgba(s, d);
-    }
-}
-
 /// 모든 FP16 비트 값(65536개) → sRGB 8비트 변환표
 fn hdr_srgb_lut() -> &'static [u8; 65536] {
     static LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
@@ -638,6 +628,27 @@ mod tests {
         [r, g, b, 255]
     }
 
+    #[test]
+    fn copies_odd_width_from_padded_rows_into_part_of_canvas() {
+        // 화면은 12픽셀 폭이지만 각 줄은 64바이트 간격으로 시작한다.
+        let mut px = [0u8; 64 * 3];
+        for y in 0..3 {
+            for x in 0..12 {
+                px[y * 64 + x * 4..][..4].copy_from_slice(&screen_px(x, y));
+            }
+        }
+        let tex = Texture { px: &px, pitch: 64, w: 12, h: 3, bpp: 4, hdr: false };
+        let mut canvas = [0x5a; 13 * 4 * 4];
+        copy_part(&tex, 0, (12, 3), (1, 1), (9, 2), &mut canvas, 13, (2, 1)).unwrap();
+        let mut expected = [0x5a; 13 * 4 * 4];
+        for y in 1..3 {
+            for x in 2..11 {
+                expected[(y * 13 + x) * 4..][..4].copy_from_slice(&expected_rgba(x - 1, y));
+            }
+        }
+        assert_eq!(canvas, expected);
+    }
+
     /// 모니터를 quarter만큼 돌렸을 때 Duplication이 주는 이미지(회전 전 방향)를 만든다.
     /// Microsoft의 Desktop Duplication 예제가 이미지 → 화면으로 옮길 때 쓰는 식을 그대로 따른다.
     fn rotated_texture(mw: usize, mh: usize, quarter: u8) -> (usize, usize, Vec<u8>) {
@@ -668,11 +679,7 @@ mod tests {
             copy_part(&tex, quarter, (mw, mh), (1, 1), (2, 3), &mut canvas, 2, (0, 0)).unwrap();
             for y in 0..3 {
                 for x in 0..2 {
-                    assert_eq!(
-                        &canvas[(y * 2 + x) * 4..][..4],
-                        &expected_rgba(1 + x, 1 + y),
-                        "회전 {quarter}"
-                    );
+                    assert_eq!(&canvas[(y * 2 + x) * 4..][..4], &expected_rgba(1 + x, 1 + y), "회전 {quarter}");
                 }
             }
         }
