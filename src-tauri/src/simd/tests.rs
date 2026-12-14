@@ -89,6 +89,172 @@ fn visible_span_handles_transparent_pixels_and_overlapping_reads() {
 }
 
 #[test]
+fn overlays_match_float_rounding_with_fades_clipping_and_incomplete_pixels() {
+    let src = bytes(8192, 761);
+    let base = bytes(8192, 304);
+    for i in 0..32 {
+        for size in [0, 3, 4, 7, 8, 15, 16, 17, 31, 32, 36, 97, 4099] {
+            let s = &src[i..i + size + i % 3];
+            let start = 31 - i;
+            let end = start + size + (i + 1) % 3;
+            for opacity in [0.0, 0.001, 0.1, 0.25, 0.5, 0.75, 0.997, 1.0] {
+                let mut got = base[..end + 5].to_vec();
+                let mut expected = got.clone();
+                for (p, d) in s.as_chunks::<4>().0.iter().zip(expected[start..end].as_chunks_mut::<4>().0) {
+                    let a = p[3] as f32 / 255.0;
+                    let t = a * opacity;
+                    for k in 0..3 {
+                        d[k] = (p[k] as f32 * a * opacity + d[k] as f32 * (1. - t)).round() as u8;
+                    }
+                    d[3] = (t * 255. + d[3] as f32 * (1. - t)).round() as u8;
+                }
+                overlay(s, &mut got[start..end], opacity);
+                assert_eq!(got, expected, "시작={i} 길이={size} 불투명도={opacity}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_weights_keep_alpha_and_use_the_right_pixel() {
+    for n in 0..69 {
+        let src = bytes(4 * n, 41);
+        let base = bytes(4 * n, 317);
+        let weights: Vec<_> = (0..n).map(|i| [0., 1., 0.5, 0.125, 0.77, 0.003, 0.998][i % 7]).collect();
+        for other in [Some(src.as_slice()), None] {
+            let mut expected = base.clone();
+            for (i, &t) in weights.iter().enumerate() {
+                for k in i * 4..i * 4 + 3 {
+                    let v = base[k] as f32;
+                    expected[k] = if other.is_some() { v + (src[k] as f32 - v) * t } else { v * t }.round() as u8;
+                }
+            }
+            let mut got = base.clone();
+            mask_rgb(&mut got, other, &weights);
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[test]
+fn outline_repeats_edge_pixels_and_preserves_alpha_at_the_threshold() {
+    for w in 1..=39 {
+        for h in [1, 2, 7, 13] {
+            let base = bytes(w * h * 4, 927);
+            let lum = luminance(&base);
+            let at = |x: usize, y: usize| lum[y.min(h - 1) * w + x.min(w - 1)];
+            let strength = |x: usize, y: usize| {
+                let (l, u) = (x.saturating_sub(1), y.saturating_sub(1));
+                let gx = at(x + 1, u) + 2. * at(x + 1, y) + at(x + 1, y + 1) - at(l, u) - 2. * at(l, y) - at(l, y + 1);
+                let gy = at(l, y + 1) + 2. * at(x, y + 1) + at(x + 1, y + 1) - at(l, u) - 2. * at(x, u) - at(x + 1, u);
+                (gx * gx + gy * gy).sqrt()
+            };
+            for limit in [0., 100., 255., strength(w / 2, h / 2)] {
+                let mut expected = base.clone();
+                for (i, p) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    if strength(i % w, i / w) > limit {
+                        p[..3].fill(0);
+                    }
+                }
+                let mut got = base.clone();
+                outline(&lum, &mut got, w, h, limit);
+                assert_eq!(got, expected, "{w}×{h} 기준값={limit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn transformed_overlays_match_four_neighbors_even_across_blocks() {
+    // 픽셀마다 네 이웃을 직접 찾아 계산한다. 가로 줄을 재사용하는 코드와 독립된 기준이다.
+    for (sw, sh, fw, fh) in [(1, 1, 7, 8), (3, 5, 5, 7), (17, 13, 21, 27), (211, 75, 285, 101), (619, 5, 2051, 12)] {
+        let src = bytes((sw * sh * 4) as usize, 12987);
+        let base = bytes((fw * fh * 4) as usize, 4320);
+        let read = |x: i32, y: i32| {
+            let x = x.clamp(0, sw as i32 - 1) as u32;
+            let y = y.clamp(0, sh as i32 - 1) as u32;
+            let p = &src[((y * sw + x) * 4) as usize..];
+            let a = p[3] as f32 / 255.;
+            [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
+        };
+        for scale in [0.21f32, 0.5, 0.9, 0.99999, 1., 1.00005, 1.01, 1.7, 2.0, 3.45] {
+            for (cx, cy, opacity, angle) in [
+                (fw as f32 / 2., fh as f32 / 2., 1., 0f32),
+                (3.125, 5.713, 0.5, 0.),
+                (-1., -0.1, 0.017, 0.),
+                (fw as f32 + 1., fh as f32, 0.875, 0.),
+                (fw as f32 / 2., fh as f32 / 2., 0.728, 0.17),
+                (3.125, 5.713, 0.5, -0.85),
+                (3.125, 5.713, 1., std::f32::consts::FRAC_PI_2),
+                (fw as f32, fh as f32 / 3., 0.23, -2.81),
+            ] {
+                let mut expected = base.clone();
+                let (sin, cos) = angle.sin_cos();
+                for y in 0..fh {
+                    for x in 0..fw {
+                        let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                        let sx = (cos * dx + sin * dy) / scale + sw as f32 / 2.;
+                        let sy = (-sin * dx + cos * dy) / scale + sh as f32 / 2.;
+                        if sx < 0. || sy < 0. || sx >= sw as f32 || sy >= sh as f32 {
+                            continue;
+                        }
+                        let (ix, iy) = ((sx - 0.5).floor() as i32, (sy - 0.5).floor() as i32);
+                        let (tx, ty) = (sx - 0.5 - ix as f32, sy - 0.5 - iy as f32);
+                        let (a, b, c, d) = (read(ix, iy), read(ix + 1, iy), read(ix, iy + 1), read(ix + 1, iy + 1));
+                        let p: [f32; 4] = std::array::from_fn(|k| {
+                            if angle == 0. && (scale - 1.).abs() < 1e-4 {
+                                return read(sx as i32, sy as i32)[k];
+                            }
+                            let top = a[k] + (b[k] - a[k]) * tx;
+                            let bottom = c[k] + (d[k] - c[k]) * tx;
+                            top + (bottom - top) * ty
+                        });
+                        let dst = &mut expected[((y * fw + x) * 4) as usize..];
+                        let alpha = p[3] * opacity;
+                        for k in 0..4 {
+                            let v = if k == 3 { alpha * 255. } else { p[k] * opacity };
+                            dst[k] = (v + dst[k] as f32 * (1. - alpha)).round() as u8;
+                        }
+                    }
+                }
+                let mut got = base.clone();
+                if angle == 0. {
+                    scale_overlay(&src, (sw, sh), &mut got, (fw, fh), (cx, cy), scale, opacity);
+                } else {
+                    rotate_overlay(&src, (sw, sh), &mut got, (fw, fh), (cx, cy), scale, angle, opacity);
+                }
+                let diff = got.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(diff, None, "{sw}×{sh} 위치=({cx},{cy}) 배율={scale} 각도={angle} 불투명도={opacity}");
+            }
+        }
+    }
+}
+
+#[test]
+fn overlay_rounds_every_foreground_background_alpha_combination() {
+    // 한 색 채널의 모든 조합. 끝 한 픽셀은 어셈블리 빌드에서도 Rust가 처리한다.
+    let mut src = vec![0; 257 * 4];
+    let mut base = vec![0; src.len()];
+    let mut expected = base.clone();
+    for a in 0..=255u8 {
+        let t = a as f32 / 255.0;
+        for fg in 0..=255u8 {
+            for i in 0..257 {
+                let bg = i as u8;
+                let p = 4 * i;
+                src[p..p + 4].copy_from_slice(&[fg, fg, fg, a]);
+                base[p..p + 4].fill(bg);
+                let value = (fg as f32 * t + bg as f32 * (1.0 - t)).round() as u8;
+                let alpha = (t * 255.0 + bg as f32 * (1.0 - t)).round() as u8;
+                expected[p..p + 4].copy_from_slice(&[value, value, value, alpha]);
+            }
+            overlay(&src, &mut base, 1.0);
+            assert_eq!(base, expected, "앞색={fg} 알파={a}");
+        }
+    }
+}
+
+#[test]
 fn blend_matches_integer_division_and_preserves_padding() {
     let bg = [0u8, 128, 255];
     for offset in 0..32 {

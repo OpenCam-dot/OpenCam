@@ -93,4 +93,5 @@ const env = {
 };
 const args = ["run", "--release"];
 if (process.argv.includes("--force-rust")) args.push("--features", "trial/force-rust");
+if (process.argv.includes("--overlays")) args.push("--", "--overlays");
 execFileSync("cargo", args, { cwd: work, stdio: "inherit", env });

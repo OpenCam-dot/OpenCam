@@ -1,5 +1,36 @@
 use super::prefix;
 
+/// 픽셀마다 다른 0~1의 세기를 쓴다. 두 번째 그림이 있으면 그쪽으로 섞고 없으면 밝기에 곱한다.
+pub fn mask_rgb(px: &mut [u8], other: Option<&[u8]>, weights: &[f32]) {
+    assert_eq!(weights.len().checked_mul(4), Some(px.len()));
+    if let Some(q) = other {
+        assert_eq!(px.len(), q.len());
+    }
+    let n = prefix::<8>(px.len());
+    avx2!({
+        if n > 0 {
+            // 두 픽셀마다 그림 8바이트와 세기 두 개를 읽고, 첫 그림의 그 위치만 바꾼다.
+            unsafe {
+                match other {
+                    Some(q) => super::x64::oc_mask_rgb(px.as_mut_ptr(), n, q.as_ptr(), weights.as_ptr()),
+                    None => super::x64::oc_mask_gain(px.as_mut_ptr(), n, weights.as_ptr()),
+                }
+            }
+        }
+    });
+    for (i, p) in px[n..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let t = weights[n / 4 + i];
+        for c in 0..3 {
+            let v = p[c] as f32;
+            let value = match other {
+                Some(q) => v + (q[n + i * 4 + c] as f32 - v) * t,
+                None => v * t,
+            };
+            p[c] = value.round() as u8;
+        }
+    }
+}
+
 /// 화면 전환·필터마다 알파를 섞는지와 반올림 순서가 다르다.
 #[derive(Clone, Copy)]
 pub enum Mix<'a> {

@@ -1,4 +1,6 @@
-//! 콜라주, 흐리기, 이미지·동영상 저장에서 쓰는 알파 계산.
+//! 그리기·삽입, 콜라주, 흐리기, 이미지·동영상 저장에서 쓰는 알파 계산.
+use super::prefix;
+
 pub fn has_alpha(px: &[u8]) -> bool {
     avx2!({
         let n = px.len() / 32 * 32;
@@ -29,24 +31,61 @@ pub fn premultiply(px: &mut [u8]) {
     }
 }
 
-fn blend(fg: u8, bg: u8, a: u32) -> u8 {
-    ((fg as u32 * a + bg as u32 * (255 - a)) / 255) as u8
+fn blend(fg: u8, bg: u8, a: u32, bias: u32) -> u8 {
+    ((fg as u32 * a + bg as u32 * (255 - a) + bias) / 255) as u8
 }
 
+/// 콜라주는 나머지를 버린다.
 pub fn over(src: &[u8], dst: &mut [u8]) {
+    over_row(src, dst, 0);
+}
+
+/// 그리기·삽입은 반올림한다. 255로 나눌 때 나머지가 128 이상이면 올린다.
+pub fn overlay(src: &[u8], dst: &mut [u8], opacity: f32) {
+    if opacity == 1.0 {
+        return over_row(src, dst, 127);
+    }
+    if opacity <= 0.0 {
+        return;
+    }
+    let n = prefix::<8>(src.len().min(dst.len()));
+    avx2!({
+        if n > 0 {
+            // 서로 겹치지 않는 두 줄의 앞쪽 n바이트만 두 픽셀씩 처리한다.
+            unsafe { super::x64::oc_overlay_fade(src.as_ptr(), dst.as_mut_ptr(), n, opacity) };
+        }
+    });
+    for (s, d) in src[n..].as_chunks::<4>().0.iter().zip(dst[n..].as_chunks_mut::<4>().0) {
+        // 투명도를 먼저 8비트로 줄이면 페이드 중간에 색이 달라진다.
+        let a = s[3] as f32 / 255.0;
+        composite_pixel([s[0] as f32 * a, s[1] as f32 * a, s[2] as f32 * a, a], d, opacity);
+    }
+}
+
+/// 앞 그림의 색에 픽셀 알파를 미리 곱한 상태에서 바탕과 섞는다.
+#[inline]
+pub(super) fn composite_pixel(p: [f32; 4], d: &mut [u8], opacity: f32) {
+    let t = p[3] * opacity;
+    for c in 0..3 {
+        d[c] = (p[c] * opacity + d[c] as f32 * (1.0 - t)).round() as u8;
+    }
+    d[3] = (t * 255.0 + d[3] as f32 * (1.0 - t)).round() as u8;
+}
+
+fn over_row(src: &[u8], dst: &mut [u8], bias: u32) {
     let n = prefix::<16>(src.len().min(dst.len()));
     avx2!({
         if n > 0 {
             // 두 줄 모두 n바이트 이상이고 슬라이스가 겹치지 않는다.
-            unsafe { super::x64::oc_over(src.as_ptr(), dst.as_mut_ptr(), n) };
+            unsafe { super::x64::oc_over(src.as_ptr(), dst.as_mut_ptr(), n, bias) };
         }
     });
-    for (s, d) in src[n..].chunks_exact(4).zip(dst[n..].chunks_exact_mut(4)) {
+    for (s, d) in src[n..].as_chunks::<4>().0.iter().zip(dst[n..].as_chunks_mut::<4>().0) {
         let a = u32::from(s[3]);
         for c in 0..3 {
-            d[c] = blend(s[c], d[c], a);
+            d[c] = blend(s[c], d[c], a, bias);
         }
-        d[3] = blend(255, d[3], a);
+        d[3] = blend(255, d[3], a, bias);
     }
 }
 
@@ -64,7 +103,7 @@ pub fn flatten(px: &mut [u8], rgb: [u8; 3]) {
         let a = u32::from(p[3]);
         if a != 255 {
             for c in 0..3 {
-                p[c] = blend(p[c], rgb[c], a);
+                p[c] = blend(p[c], rgb[c], a, 0);
             }
             p[3] = 255;
         }
@@ -82,13 +121,11 @@ pub fn rgb_on_white(px: &[u8]) -> Vec<u8> {
     });
     for (p, d) in px[n..].chunks_exact(4).zip(out[n / 4 * 3..].chunks_exact_mut(3)) {
         for c in 0..3 {
-            d[c] = blend(p[c], 255, p[3] as u32);
+            d[c] = blend(p[c], 255, p[3] as u32, 0);
         }
     }
     out
 }
-
-use super::prefix;
 
 pub fn unpremultiply(px: &mut [u8]) {
     let n = prefix::<8>(px.len());

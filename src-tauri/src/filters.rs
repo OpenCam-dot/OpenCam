@@ -17,19 +17,7 @@ pub fn iris_blur(px: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, rx: f32, ry: f
     let (cx, cy) = (w as f32 * cx / 100.0, h as f32 * cy / 100.0);
     let (rx, ry) = ((w as f32 * rx / 100.0).max(1.0), (h as f32 * ry / 100.0).max(1.0));
     let f = (feather / 100.0).max(0.01);
-    for y in 0..h {
-        for x in 0..w {
-            let d = (((x as f32 + 0.5 - cx) / rx).powi(2) + ((y as f32 + 0.5 - cy) / ry).powi(2)).sqrt();
-            let t = smoothstep(1.0, 1.0 + f, d);
-            if t <= 0.0 {
-                continue;
-            }
-            let i = ((y * w + x) * 4) as usize;
-            for k in 0..3 {
-                px[i + k] = clamp8(px[i + k] as f32 + (soft[i + k] as f32 - px[i + k] as f32) * t);
-            }
-        }
-    }
+    crate::effects::radial_mask(px, Some(&soft), w, h, (cx, cy), (rx, ry), |d| smoothstep(1., 1. + f, d));
 }
 
 /// 색상 곡선: (0,0) (64,어두운 곳) (128,중간) (192,밝은 곳) (255,255)을 지나는 부드러운 곡선.
@@ -112,32 +100,15 @@ pub fn bloom(px: &mut [u8], w: u32, h: u32, radius: u32, amount: f32, shiny: boo
 
 /// 카툰: 색을 몇 단계로 줄이고 윤곽선을 검게
 pub fn cartoon(px: &mut [u8], w: u32, h: u32, edges: f32, levels: u32) {
-    let (wi, hi) = (w as usize, h as usize);
-    let mut flat = px.to_vec();
-    denoise(&mut flat, w, h, 1);
+    let lum = crate::simd::luminance(px);
+    denoise(px, w, h, 1);
     let lv = levels.clamp(2, 16) as f32;
     let step = 255.0 / (lv - 1.0);
-    let lum = crate::simd::luminance(px);
-    let at = |x: usize, y: usize| lum[y.min(hi - 1) * wi + x.min(wi - 1)];
+    let lut = std::array::from_fn(|v| clamp8((v as f32 / step).round() * step));
+    apply_curve(px, &lut);
     // 윤곽 세기가 이 값을 넘으면 선 (edges가 클수록 선이 많다)
     let thr = 255.0 * (1.0 - edges.clamp(0.0, 100.0) / 100.0).max(0.05);
-    for y in 0..hi {
-        for x in 0..wi {
-            let (xm, ym) = (x.saturating_sub(1), y.saturating_sub(1));
-            let gx =
-                at(x + 1, ym) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(xm, ym) - 2.0 * at(xm, y) - at(xm, y + 1);
-            let gy =
-                at(xm, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(xm, ym) - 2.0 * at(x, ym) - at(x + 1, ym);
-            let i = (y * wi + x) * 4;
-            if (gx * gx + gy * gy).sqrt() > thr {
-                px[i..i + 3].fill(0);
-            } else {
-                for c in 0..3 {
-                    px[i + c] = clamp8((flat[i + c] as f32 / step).round() * step);
-                }
-            }
-        }
-    }
+    crate::simd::outline(&lum, px, w as usize, h as usize, thr);
 }
 
 /// 판화: 밝기가 threshold(0 ~ 100%)를 넘으면 흰색, 아니면 검정

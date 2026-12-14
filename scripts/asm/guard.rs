@@ -119,6 +119,8 @@ fn main() {
             bgra::bgra_row_to_rgba(x, y);
             bgra::rgba_row_to_bgra(y, x);
             simd::over(x, y);
+            simd::overlay(x, y, 1.0);
+            simd::overlay(x, y, 0.5);
             simd::premultiply(x);
             simd::unpremultiply(x);
             simd::invert(x);
@@ -167,7 +169,32 @@ fn main() {
                 simd::transpose(src, output, w, h, false, true);
                 simd::median(src, output, w, h);
                 simd::blur(output, w, h, 3, 1);
-                cases += 1;
+                let size = (w as u32, h as u32);
+                simd::scale_overlay(
+                    src,
+                    size,
+                    output,
+                    size,
+                    (w as f32 / 2., h as f32 / 2.),
+                    1.7,
+                    0.375,
+                );
+                simd::rotate_overlay(
+                    src,
+                    size,
+                    output,
+                    size,
+                    (w as f32 / 2., h as f32 / 2.),
+                    1.9,
+                    -0.17,
+                    0.625,
+                );
+                let mask = c.floats(w * h, left);
+                mask.fill(0.5);
+                simd::mask_rgb(output, Some(src), mask);
+                simd::mask_rgb(output, None, mask);
+                simd::outline(mask, output, w, h, 32.);
+                cases += 6;
                 for turn in 1..=3 {
                     let pitch = if turn == 2 { w } else { h };
                     let hdr = c.buffer(i * 2, left);

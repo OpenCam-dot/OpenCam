@@ -12,12 +12,18 @@
     .fill 4, 4, 0xff000000
 
 # 두 픽셀씩 실수로 바꿔 원래 필터와 같은 순서로 섞는다.
-# RCX는 그림, RDX는 길이, R8은 두 번째 그림 또는 회색값, XMM3은 세기다.
-.macro oc_blend name, alpha=0
+# RCX는 그림, RDX는 길이, R8은 두 번째 그림 또는 회색값이다.
+# 세기는 XMM3 하나 또는 픽셀마다 실수 하나를 담은 R9의 배열이다.
+.macro oc_blend name, alpha=0, mask=0
 .p2align 4
 .globl oc_\name
 oc_\name:
+.ifc \name,mask_gain
+    mov r9, r8
+.endif
+.if \mask == 0
     vbroadcastss ymm3, xmm3
+.endif
 .ifc \name,fade
     vmovd xmm4, r8d
     vpbroadcastd ymm4, xmm4
@@ -30,6 +36,15 @@ oc_\name:
 .Lmix_\name:
     vpmovzxbd ymm0, qword ptr [rcx]
     vcvtdq2ps ymm0, ymm0
+.if \mask
+    vbroadcastss ymm3, dword ptr [r9]
+    vbroadcastss ymm4, dword ptr [r9 + 4]
+    vblendps ymm3, ymm3, ymm4, 0xf0
+    add r9, 8
+.endif
+.ifc \name,mask_gain
+    vmulps ymm0, ymm0, ymm3
+.else
 .ifc \name,fade
     vmovaps ymm1, ymm4
 .else
@@ -68,6 +83,7 @@ oc_\name:
 .endif
 .endif
 .endif
+.endif
     # 0 미만은 마지막에 0으로 잘라내므로 양수만 반올림하면 된다.
     vcvttps2dq ymm1, ymm0
     vcvtdq2ps ymm2, ymm1
@@ -93,6 +109,8 @@ oc_\name:
 oc_blend fade
 oc_blend mix_rgb
 oc_blend mix_rgba, 1
+oc_blend mask_rgb, 0, 1
+oc_blend mask_gain, 0, 1
 oc_blend trail, 1
 oc_blend bloom
 oc_blend shine

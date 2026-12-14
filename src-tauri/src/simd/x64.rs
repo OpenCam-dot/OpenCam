@@ -17,7 +17,17 @@ unsafe extern "win64" {
     pub(super) fn oc_has_alpha(px: *const u8, bytes: usize) -> u32;
     pub(super) fn oc_unpremultiply(px: *mut u8, bytes: usize);
     pub(super) fn oc_premultiply(px: *mut u8, bytes: usize);
-    pub(super) fn oc_over(src: *const u8, dst: *mut u8, bytes: usize);
+    pub(super) fn oc_over(src: *const u8, dst: *mut u8, bytes: usize, bias: u32);
+    pub(super) fn oc_overlay_fade(src: *const u8, dst: *mut u8, bytes: usize, opacity: f32);
+    pub(super) fn oc_overlay_quads(src: *const super::scale::Quad, dst: *mut u8, bytes: usize, opacity: f32);
+    pub(super) fn oc_overlay_rows(
+        top: *const [f32; 4],
+        dst: *mut u8,
+        bytes: usize,
+        bottom: *const [f32; 4],
+        ty: f32,
+        opacity: f32,
+    );
     pub(super) fn oc_flatten(src: *const u8, dst: *mut u8, bytes: usize, bg: u32);
     pub(super) fn oc_rgb(src: *const u8, dst: *mut u8, bytes: usize, bg: u32);
 }
@@ -31,6 +41,14 @@ unsafe extern "win64" {
     pub(super) fn oc_gray(px: *mut u8, bytes: usize);
     pub(super) fn oc_print(px: *mut u8, bytes: usize, threshold: f32);
     pub(super) fn oc_luma(px: *const u8, bytes: usize, out: *mut f32);
+    pub(super) fn oc_outline(
+        above: *const f32,
+        row: *const f32,
+        below: *const f32,
+        dst: *mut u8,
+        bytes: usize,
+        threshold: f32,
+    );
 }
 
 global_asm!(include_str!("compute.s"), options(raw));
@@ -50,6 +68,8 @@ unsafe extern "win64" {
     pub(super) fn oc_fade(px: *mut u8, bytes: usize, gray: u32, t: f32);
     pub(super) fn oc_mix_rgb(px: *mut u8, bytes: usize, other: *const u8, t: f32);
     pub(super) fn oc_mix_rgba(px: *mut u8, bytes: usize, other: *const u8, t: f32);
+    pub(super) fn oc_mask_rgb(px: *mut u8, bytes: usize, other: *const u8, weights: *const f32);
+    pub(super) fn oc_mask_gain(px: *mut u8, bytes: usize, weights: *const f32);
     pub(super) fn oc_trail(px: *mut u8, bytes: usize, other: *const u8, t: f32);
     pub(super) fn oc_bloom(px: *mut u8, bytes: usize, other: *const u8, t: f32);
     pub(super) fn oc_shine(px: *mut u8, bytes: usize, other: *const u8, t: f32);

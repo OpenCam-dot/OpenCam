@@ -201,7 +201,61 @@ fn main() {
     let lut: [[u8; 256]; 3] =
         std::array::from_fn(|k| std::array::from_fn(|v| ((17 + k) * v + k) as u8));
     measure!("색상 표", simd::table(&mut work, black_box(&lut)), &work);
+    let lum = simd::luminance(&other);
+    measure!(
+        "만화 윤곽선",
+        simd::outline(&lum, &mut work, w, h, black_box(108.)),
+        &work
+    );
+    let mask: Vec<_> = lum.into_iter().map(|x| x / 255.).collect();
+    measure!(
+        "배경 흐림 합성",
+        simd::mask_rgb(&mut work, Some(&other), &mask),
+        &work
+    );
+    measure!(
+        "비네팅·그림자",
+        simd::mask_rgb(&mut work, None, &mask),
+        &work
+    );
     measure!("콜라주 합성", simd::over(&other, &mut work), &work);
+    measure!(
+        "그리기·삽입",
+        simd::overlay(&other, &mut work, black_box(1.0)),
+        &work
+    );
+    measure!(
+        "삽입 페이드",
+        simd::overlay(&other, &mut work, black_box(0.37)),
+        &work
+    );
+    measure!(
+        "두 배 확대 합성",
+        simd::scale_overlay(
+            &other[..w * h],
+            ((w / 2) as u32, (h / 2) as u32),
+            &mut work,
+            (w as u32, h as u32),
+            (w as f32 / 2., h as f32 / 2.),
+            black_box(2.),
+            black_box(1.),
+        ),
+        &work
+    );
+    measure!(
+        "회전 합성",
+        simd::rotate_overlay(
+            &other,
+            (w as u32, h as u32),
+            &mut work,
+            (w as u32, h as u32),
+            (w as f32 / 2., h as f32 / 2.),
+            black_box(0.79),
+            black_box(0.23),
+            black_box(0.76),
+        ),
+        &work
+    );
     measure!("배경 합성", simd::flatten(&mut work, [17, 130, 54]), &work);
     measure!("알파 곱", simd::premultiply(&mut work), &work);
     measure!("알파 복원", simd::unpremultiply(&mut work), &work);

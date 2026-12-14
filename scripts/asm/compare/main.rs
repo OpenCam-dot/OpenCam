@@ -182,6 +182,43 @@ fn compare_gif(a_path: &Path, b_path: &Path) {
     println!("동일한 GIF {count}개 / {total}바이트");
 }
 
+fn compare_overlays() {
+    println!("1920×1080 12장 편집, 한 번 예열 후 순서를 바꿔 10회씩 측정");
+    for case in ["부분", "전체", "불투명", "투명", "복제", "페이드", "확대"] {
+        let mut old = original::cases::overlay_case(1920, 1080, 12, case);
+        let mut new = trial::cases::overlay_case(1920, 1080, 12, case);
+        let mut times = [vec![], vec![]];
+        for i in 0..=10 {
+            let ((ta, a), (tb, b)) = if i % 2 == 0 {
+                (old(), new())
+            } else {
+                let b = new();
+                (old(), b)
+            };
+            assert_eq!(a.len(), b.len());
+            for (j, (left, right)) in a.iter().zip(&b).enumerate() {
+                assert_eq!((left.delay_ms, left.tags), (right.delay_ms, right.tags));
+                assert!(
+                    left.rgba() == right.rgba(),
+                    "{case} {j}번 프레임이 다릅니다"
+                );
+            }
+            if i > 0 {
+                times[0].push(ta);
+                times[1].push(tb);
+            }
+        }
+        let [a, b] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[4] + v[5]) / 2.
+        });
+        println!(
+            "편집 {case} 중앙값 원본 {a:.3}ms 실험 {b:.3}ms {:.2}배",
+            a / b
+        );
+    }
+}
+
 fn main() {
     let source = make_frames();
     let dir = std::env::current_dir().unwrap();
@@ -189,6 +226,9 @@ fn main() {
     let (a, b) = (dir.join("original.gif"), dir.join("experiment.gif"));
     compare_buffers();
     compare_edits();
+    if std::env::args().any(|s| s == "--overlays") {
+        compare_overlays();
+    }
     compare_gif(&a, &b);
     println!(
         "합성 화면 {W}×{H} {N}장, 흑백·오른쪽 90도 회전 적용 여부에 따라 각각 한 번 예열 후 10회 측정"

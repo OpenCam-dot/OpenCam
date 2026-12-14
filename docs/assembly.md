@@ -1,13 +1,13 @@
 # Windows x64 어셈블리 실험
 
-기준은 OpenCam 0.2.8의 `bc44b6f`다. `experiment/x86-64-asm`에서만 작업한다. 사용자 요청에 따라 원격 저장소에는 올리지 않는다.
+기준은 OpenCam 0.2.8의 `bc44b6f`다. `experiment/x86-64-asm`에서 시작해 현재 `experiment/gpu-native-performance`에서 이어가는 실험이다. 정식판과 분리하고 원격 저장소에는 사용자가 직접 올린다.
 
 ## 어디까지 바꿨나
 
 | 구분 | 현재 상태 | 고칠 곳 |
 |---|---|---|
 | Windows 본체 | 릴리스 실행 파일에 쓰이는 Rust 코드와 함께 최적화된 Rust 의존성을 하나의 x86-64 어셈블리 파일로 출력한다. 이 파일을 다시 조립하고 라이브러리를 연결해 실행 파일을 만든다. | 빌드 결과의 `opencam.s` 또는 원본 `src-tauri/src/` |
-| 픽셀과 소리 계산 | 직접 쓴 x64 함수 40개와 인라인 어셈블리를 실제 편집·녹화·저장 경로에 연결했다. | [simd](../src-tauri/src/simd/)와 [bgra.rs](../src-tauri/src/capture/bgra.rs) |
+| 픽셀과 소리 계산 | 직접 쓴 x64 함수 46개와 인라인 어셈블리를 실제 편집·녹화·저장 경로에 연결했다. | [simd](../src-tauri/src/simd/)와 [bgra.rs](../src-tauri/src/capture/bgra.rs) |
 | 편집 화면 | 재생 시간 누적, 선택 범위 양 끝, 정렬된 선택 구간 묶기, 효과 변화 지점을 WebAssembly로 계산한다. | [timeline.wat](../src/asm/timeline.wat) |
 | 창, 메뉴와 입력 | React와 TypeScript가 WebView2에서 계속 실행된다. 화면 번들은 본체에 리소스로 들어간다. | [src](../src/) |
 
@@ -53,9 +53,9 @@ x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 |---|---|
 | `capture/bgra.rs`, `screen.rs`, `scan.s`, `transpose.s`, `reverse.s` | 화면의 BGRA 변환, 커서 타일의 알파 보존, HDR 색상 표 읽기, 90도·180도·270도 돌린 모니터 일부 복사 |
 | `compare.s`, `palette.s` | 녹화 화면 비교, 바뀐 픽셀 수, 투명 테두리 자르기, GIF 변경·삭제 영역과 가장 가까운 팔레트 색 |
-| `alpha.s` | 알파 검사, 흐리기 전후 알파 계산, 콜라주 합성, 동영상·JPEG·BMP 배경 처리 |
-| `color.s`, `tone.s`, `scan.s` | 반전, 흑백, 판화, 채도, 세피아, 단색·두 색, 밝기와 색상 표, 화이트밸런스, 크로마키, 모자이크와 아스키 아트의 색 합산 |
-| `mix.s`, `median.s`, `blur.s` | 페이드와 화면 전환, 잔상, 선명하게, 틸트 시프트, 뽀샤시, 노이즈 감소, 상자 흐리기 |
+| `alpha.s`, `scale.rs` | 그리기·텍스트·이미지 합성, 등장·퇴장 때 투명도·배율·회전 변화, 줌, 알파 검사, 흐리기 전후 알파 계산, 콜라주, 동영상·JPEG·BMP 배경 처리 |
+| `color.s`, `tone.s`, `scan.s` | 카툰 윤곽선, 반전, 흑백, 판화, 채도, 세피아, 단색·두 색, 밝기와 색상 표, 화이트밸런스, 크로마키, 모자이크와 아스키 아트의 색 합산 |
+| `mix.s`, `median.s`, `blur.s` | 비네팅·배경 흐림·줌 그림자, 페이드와 화면 전환, 잔상, 선명하게, 틸트 시프트, 뽀샤시, 노이즈 감소, 상자 흐리기 |
 | `transpose.s`, `reverse.s` | 90도·180도 회전, 좌우 반전, 흐리기용 행·열 교환 |
 | `compute.s` | 32비트 실수 스테레오를 16비트 PCM으로 변환, ESPCN 확대 모델의 채널별 곱셈과 누적 |
 
@@ -65,11 +65,20 @@ x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 - WebAssembly는 한 번에 최대 16 MiB의 작업 공간을 사용한다. 작은 목록, 지원하지 않는 웹뷰, 할당 실패에는 TypeScript 계산을 쓴다. 콘텐츠 보안 정책에는 WebAssembly 컴파일을 허용하는 `'wasm-unsafe-eval'`을 추가했다. JavaScript 문자열 실행은 계속 차단한다.
 - `timeline.wat`를 고치면 WABT의 `wat2wasm`이 있는 환경에서 `npm run asm:wasm`으로 `timeline.generated.ts`를 갱신한다. 평소 빌드에는 WABT가 필요 없다.
 
+## 편집 효과를 추가할 때
+
+- [프로젝트](../src-tauri/src/project.rs)에서 시간에 따라 결과가 바뀌지 않는 효과는 `map_unique`를 쓴다. 같은 압축 데이터를 공유하는 복제 프레임은 한 번만 처리하고, 시간과 효과 기록은 각각 유지한다. 애니메이션에는 각 프레임의 가운데 시각을 쓰는 `map_timed_now`가 있다. 두 함수 모두 호출하는 쪽에서 먼저 되돌리기 지점을 한 번 만든다.
+- [그림 합성](../src-tauri/src/effects.rs)은 `Overlay::prepare`로 투명 여백을 한 번 찾는다. 배율과 각도가 그대로면 보이는 구간만 합치고, 완전히 불투명하면 그대로 복사한다. 그리기·삽입은 반올림하고 콜라주는 소수점 아래를 버린다.
+- [확대·회전](../src-tauri/src/simd/scale.rs)은 Rust에서 원본 좌표와 범위를 확인한다. 확대는 가로로 섞은 두 줄을 재사용하고, 회전은 이웃 네 칸을 모아 넘긴다. 투명 픽셀에 남은 색이 번지지 않게 알파를 곱한 뒤 섞고 마지막에 한 번 반올림한다.
+- 픽셀마다 효과 세기가 다르면 [`mask_rgb`](../src-tauri/src/simd/mix.rs)에 한 줄의 세기를 넘긴다. 원본의 밝기를 바꾸거나 두 그림을 섞을 수 있다. 알파는 유지한다.
+
 ## 검사와 시간 비교
 
 ```sh
 npm run asm:check
 npm run asm:compare
+npm run asm:compare -- --overlays
+npm run asm:compare -- --overlays --force-rust
 npm run asm:bench -- --native --repeat
 npm run asm:bench -- --native --repeat --4k
 npm run asm:bench:web
@@ -77,6 +86,7 @@ npm run asm:bench:web
 
 - `asm:check`는 캡처·픽셀·소리 계산을 기본 경로와 Rust 전용 경로로 각각 실행하고 화면 테스트를 돌린다. Linux와 Windows x64에서는 버퍼 양쪽에 접근을 막은 메모리를 두고 범위를 넘어 읽거나 쓰는지도 검사한다. Linux에 QEMU가 있으면 `-- --qemu`를 붙여 AVX2 지원 전후 CPU에서 비교한다. `--msvc`는 Rust의 x64·ARM64 Windows MSVC 대상을 설치한 경우 해당 계산 모듈을 오브젝트로도 컴파일한다.
 - `asm:compare`에는 `bc44b6f` 기록이 있는 로컬 Git 저장소가 필요하다. 따로 받은 Git 번들을 복원해도 된다. 두 버전의 실제 화면 복사·소리 변환·편집·저장 코드를 임시 폴더에서 빌드하고 결과를 바이트별로 비교한다. GIF 저장은 실행 순서를 번갈아 바꾸며 10회 중앙값을 낸다. `-- --force-rust`로 실험판의 Rust 경로도 원본과 비교한다.
+- `--overlays`를 붙이면 1920×1080 화면 12장에 그림을 얹거나 일부를 확대한다. 예열 한 번을 빼고 각 작업을 10회씩 번갈아 재며 매번 픽셀·표시 시간·효과 기록을 비교한다. 시간에는 프레임 압축 풀기와 다시 압축하기가 포함된다. 화면에서 그림을 보내는 시간, 미리보기와 되돌리기는 제외한다.
 - `asm:bench`는 실험판 안에서 직접 쓴 어셈블리를 켰을 때와 껐을 때의 개별 계산을 비교한다. 두 실행 파일 모두 같은 최적화 수준을 쓰며 `--native`는 양쪽 모두에 현재 CPU의 명령어를 허용한다. 입력 복원과 출력 해시 검사는 측정에서 뺀다. 계산 결과의 해시가 다르면 멈춘다. 일반 화면은 1920×1080, `--4k`는 3840×2160이다. 일부 항목은 표시된 크기나 반복 횟수를 고정한다. 매번 순서를 바꿔 두 방식으로 7회씩 두 번 잰다. `--repeat`를 붙이면 이 과정을 3번 반복해 항목별로 42회 중앙값을 낸다.
 - `asm:bench:web`은 같은 로컬 Git 기록에서 타임라인 코드를 읽어 실험판과 비교한다. Node.js에서 4번 예열 후 21회 중앙값을 구한다. 화면 표시 시간은 포함하지 않는다.
 - 실제 앱에서 확인할 항목과 측정값은 [작업 기록](TODO.md)에 있다. 실행 파일은 서명하지 않은 실험 빌드다. 정식판과 설정 폴더를 공유하므로 실제 녹화 비교 전에는 정식판을 종료하고 필요한 설정과 작업을 보관한다.

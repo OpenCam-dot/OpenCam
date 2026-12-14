@@ -4,6 +4,8 @@
     .fill 8, 4, 0x00ffffff
 .Lcolor_byte:
     .fill 8, 4, 255
+.Lcolor_alpha:
+    .fill 8, 4, 0xff000000
 .Lcolor_half:
     .fill 8, 4, 0x3f000000
 .Lcolor_red:
@@ -48,25 +50,77 @@ oc_fill:
 .p2align 4
 .globl oc_color_table
 oc_color_table:
-    # 표 세 개가 작으므로 채널 위치에 맞춰 둔 32비트 값을 각각 바로 읽는다.
+    vmovdqa ymm5, [rip + .Lcolor_byte]
 .Ltable:
-    .irp offset, 0,4,8,12,16,20,24,28
-        movzx eax, byte ptr [rcx + \offset]
-        movzx r9d, byte ptr [rcx + \offset + 1]
-        movzx r10d, byte ptr [rcx + \offset + 2]
-        mov r11d, dword ptr [rcx + \offset]
-        mov eax, [r8 + rax*4]
-        mov r9d, [r8 + r9*4 + 1024]
-        mov r10d, [r8 + r10*4 + 2048]
-        and r11d, 0xff000000
-        or eax, r9d
-        or r10d, r11d
-        or eax, r10d
-        mov [rcx + \offset], eax
-    .endr
+    # 여덟 픽셀의 같은 채널을 한 번에 찾는다. 읽을 때마다 마스크가 지워져 다시 채운다.
+    vmovdqu ymm0, [rcx]
+    vpand ymm1, ymm0, ymm5
+    vpcmpeqd ymm2, ymm2, ymm2
+    vpgatherdd ymm3, [r8 + ymm1*4], ymm2
+    vpsrld ymm1, ymm0, 8
+    vpand ymm1, ymm1, ymm5
+    vpcmpeqd ymm2, ymm2, ymm2
+    vpgatherdd ymm4, [r8 + ymm1*4 + 1024], ymm2
+    vpor ymm3, ymm3, ymm4
+    vpsrld ymm1, ymm0, 16
+    vpand ymm1, ymm1, ymm5
+    vpcmpeqd ymm2, ymm2, ymm2
+    vpgatherdd ymm4, [r8 + ymm1*4 + 2048], ymm2
+    vpand ymm0, ymm0, [rip + .Lcolor_alpha]
+    vpor ymm0, ymm0, ymm4
+    vpor ymm0, ymm0, ymm3
+    vmovdqu [rcx], ymm0
     add rcx, 32
     sub rdx, 32
     jnz .Ltable
+    vzeroupper
+    ret
+
+# 위·가운데·아래 세 줄의 밝기로 여덟 칸씩 소벨 윤곽선을 구한다.
+# 임계값에 가까운 색도 원본과 같도록 덧셈·뺄셈 순서와 제곱근을 유지한다.
+.p2align 4
+.globl oc_outline
+oc_outline:
+    mov rax, [rsp + 40]
+    vbroadcastss ymm5, dword ptr [rsp + 48]
+.Loutline:
+    # 오른쪽 세 칸의 합에서 왼쪽 세 칸을 뺀다.
+    vmovups ymm0, [rcx + 8]
+    vmovups ymm1, [rdx + 8]
+    vaddps ymm1, ymm1, ymm1
+    vaddps ymm0, ymm0, ymm1
+    vaddps ymm0, ymm0, [r8 + 8]
+    vsubps ymm0, ymm0, [rcx]
+    vmovups ymm1, [rdx]
+    vaddps ymm1, ymm1, ymm1
+    vsubps ymm0, ymm0, ymm1
+    vsubps ymm0, ymm0, [r8]
+    # 아래 세 칸의 합에서 위 세 칸을 뺀다.
+    vmovups ymm1, [r8]
+    vmovups ymm2, [r8 + 4]
+    vaddps ymm2, ymm2, ymm2
+    vaddps ymm1, ymm1, ymm2
+    vaddps ymm1, ymm1, [r8 + 8]
+    vsubps ymm1, ymm1, [rcx]
+    vmovups ymm2, [rcx + 4]
+    vaddps ymm2, ymm2, ymm2
+    vsubps ymm1, ymm1, ymm2
+    vsubps ymm1, ymm1, [rcx + 8]
+    vmulps ymm0, ymm0, ymm0
+    vmulps ymm1, ymm1, ymm1
+    vaddps ymm0, ymm0, ymm1
+    vsqrtps ymm0, ymm0
+    vcmpps ymm0, ymm0, ymm5, 30
+    vpsrld ymm0, ymm0, 8
+    vpandn ymm0, ymm0, [r9 + 4]
+    vmovdqu [r9 + 4], ymm0
+    add rcx, 32
+    add rdx, 32
+    add r8, 32
+    add r9, 32
+    sub rax, 32
+    jnz .Loutline
+    vzeroupper
     ret
 
 # 밝기는 Rust와 같은 순서로 0.299 R + 0.587 G + 0.114 B를 계산한다.

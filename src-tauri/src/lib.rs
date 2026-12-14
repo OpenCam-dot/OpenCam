@@ -2272,47 +2272,51 @@ fn split_overlay_body(body: &[u8]) -> CmdResult<(&str, &[u8])> {
     Ok((raw, &body[end..]))
 }
 
+/// 각 레이어의 크기를 확인한 뒤 합성할 픽셀만 차례대로 나눈다.
+fn decode_overlays(body: &[u8]) -> CmdResult<(Vec<usize>, Vec<Overlay>, u8)> {
+    let (raw, mut rgba) = split_overlay_body(body)?;
+    // 하나면 객체, 여러 개(레이어)면 배열. 픽셀은 순서대로 이어 붙어 온다.
+    let metas: Vec<OverlayMeta> = match serde_json::from_str::<Vec<OverlayMeta>>(raw) {
+        Ok(v) => v,
+        Err(_) => vec![serde_json::from_str::<OverlayMeta>(raw).map_err(err)?],
+    };
+    let bad_size = || "그림 크기가 맞지 않습니다".to_string();
+    let first = metas.first().ok_or_else(bad_size)?;
+    let sel = first.sel.clone();
+    let tag = match first.kind {
+        OverlayKind::Draw => frame::tag::DRAW,
+        OverlayKind::Insert => frame::tag::INSERT,
+    };
+    let mut ovs = Vec::with_capacity(metas.len());
+    for m in metas {
+        let len = frame::rgba_len(m.w, m.h).filter(|&n| n != 0).ok_or_else(bad_size)?;
+        let (pixels, rest) = rgba.split_at_checked(len).ok_or_else(bad_size)?;
+        rgba = rest;
+        ovs.push(Overlay {
+            rgba: pixels.to_vec(),
+            w: m.w,
+            h: m.h,
+            x: m.x,
+            y: m.y,
+            anim_in: m.anim_in,
+            anim_out: m.anim_out,
+            in_ms: m.in_ms,
+            out_ms: m.out_ms,
+        });
+    }
+    if !rgba.is_empty() {
+        return Err(bad_size());
+    }
+    Ok((sel, ovs, tag))
+}
+
 /// 그리기·텍스트·이미지 덧씌우기. 큰 픽셀 데이터를 JSON 없이 그대로 받는다.
 #[tauri::command]
 async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdResult<ProjectView> {
     let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
         return Err("그림 데이터가 없습니다".into());
     };
-    let (raw, rgba) = split_overlay_body(body)?;
-    // 하나면 객체, 여러 개(레이어)면 배열. 픽셀은 순서대로 이어 붙어 온다.
-    let metas: Vec<OverlayMeta> = match serde_json::from_str::<Vec<OverlayMeta>>(raw) {
-        Ok(v) => v,
-        Err(_) => vec![serde_json::from_str::<OverlayMeta>(raw).map_err(err)?],
-    };
-    let need: usize = metas.iter().map(|m| (m.w * m.h * 4) as usize).sum();
-    if metas.is_empty() || rgba.len() != need {
-        return Err("그림 크기가 맞지 않습니다".into());
-    }
-    let sel = metas[0].sel.clone();
-    let tag = match metas[0].kind {
-        OverlayKind::Draw => frame::tag::DRAW,
-        OverlayKind::Insert => frame::tag::INSERT,
-    };
-    let mut at = 0;
-    let ovs: Vec<Overlay> = metas
-        .into_iter()
-        .map(|m| {
-            let len = (m.w * m.h * 4) as usize;
-            let ov = Overlay {
-                rgba: rgba[at..at + len].to_vec(),
-                w: m.w,
-                h: m.h,
-                x: m.x,
-                y: m.y,
-                anim_in: m.anim_in,
-                anim_out: m.anim_out,
-                in_ms: m.in_ms,
-                out_ms: m.out_ms,
-            };
-            at += len;
-            ov
-        })
-        .collect();
+    let (sel, ovs, tag) = decode_overlays(body)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut p = state.project.lock();
@@ -2507,6 +2511,28 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_body_splits_layers_and_checks_the_exact_size() {
+        let body =
+            |info: &str, pixels: &[u8]| [&(info.len() as u32).to_le_bytes()[..], info.as_bytes(), pixels].concat();
+        let first = r#"{"sel":[1,3],"w":1,"h":2,"x":0,"y":1,"kind":"draw"}"#;
+        let second = r#"{"sel":[],"w":1,"h":1,"x":-0.5,"y":0}"#;
+        let info = format!("[{first},{second}]");
+        let rgba: Vec<u8> = (0..12).collect();
+        let (sel, layers, tag) = decode_overlays(&body(&info, &rgba)).unwrap();
+        assert_eq!(sel, [1, 3]);
+        assert_eq!(tag, frame::tag::DRAW);
+        assert_eq!(layers[0].rgba, rgba[..8]);
+        assert_eq!(layers[1].rgba, rgba[8..]);
+        assert_eq!(decode_overlays(&body(second, &rgba[..4])).unwrap().2, frame::tag::INSERT);
+        assert!(decode_overlays(&body(&info, &rgba[..11])).is_err());
+        assert!(decode_overlays(&body(first, &rgba)).is_err());
+        for (w, h) in [(0, 2), (1, 0), (65536, 65536), (u32::MAX, u32::MAX)] {
+            let invalid = format!(r#"{{"sel":[],"w":{w},"h":{h},"x":0,"y":0}}"#);
+            assert!(decode_overlays(&body(&invalid, &[])).is_err());
+        }
+    }
 
     #[test]
     fn save_dialog_overrides_change_only_the_copy() {

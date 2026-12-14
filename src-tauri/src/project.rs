@@ -558,6 +558,15 @@ impl Project {
     }
 
     fn apply_plain_filters_dedup(&mut self, idx: &[usize], plain: &[Filter]) {
+        self.map_unique(idx, tag::FILTER, |px, w, h| {
+            for f in plain {
+                effects::apply_filter(px, w, h, f);
+            }
+        });
+    }
+
+    /// 시각과 무관한 효과는 같은 원본 픽셀마다 한 번만 계산한다. 되돌리기 지점은 호출자가 만든다.
+    fn map_unique(&mut self, idx: &[usize], tag: u8, apply: impl Fn(&mut [u8], u32, u32) + Sync) {
         let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
         for &i in idx {
             let fr = &self.frames[i];
@@ -569,9 +578,7 @@ impl Project {
             .map(|&(key, fr)| {
                 let before = fr.rgba();
                 let mut px = before.clone();
-                for f in plain {
-                    effects::apply_filter(&mut px, fr.width, fr.height, f);
-                }
+                apply(&mut px, fr.width, fr.height);
                 let res = (px != before).then(|| fr.with_pixels(fr.width, fr.height, &px));
                 (key, res)
             })
@@ -579,7 +586,7 @@ impl Project {
         for &i in idx {
             let fr = &self.frames[i];
             if let Some(changed) = out.get(&fr.packed_key()).and_then(|o| o.as_ref()) {
-                self.frames[i] = fr.share_pixels_from(changed).tagged(tag::FILTER);
+                self.frames[i] = fr.share_pixels_from(changed).tagged(tag);
             }
         }
     }
@@ -697,11 +704,24 @@ impl Project {
     /// tag는 효과 기록에 남길 종류 (그리기 `tag::DRAW`, 텍스트·이미지 `tag::INSERT`)
     pub fn overlays(&mut self, sel: &[usize], ovs: &[Overlay], tag: u8) {
         let idx = self.span(sel);
-        self.map_timed(&idx, tag, |px, w, h, tm, total| {
-            for ov in ovs {
+        if idx.is_empty() || ovs.is_empty() {
+            return;
+        }
+        let layers: Vec<_> = ovs.iter().map(Overlay::prepare).filter(|layer| layer.visible()).collect();
+        self.checkpoint();
+        if layers.is_empty() {
+            return;
+        }
+        let draw = |px: &mut [u8], w, h, tm, total| {
+            for ov in &layers {
                 ov.draw(px, w, h, tm, total);
             }
-        });
+        };
+        if layers.iter().all(|layer| layer.is_static()) {
+            self.map_unique(&idx, tag, |px, w, h| draw(px, w, h, 0.0, 0.0));
+        } else {
+            self.map_timed_now(&idx, tag, draw);
+        }
     }
 
     fn map_all(&mut self, f: impl Fn(u32, u32, Vec<u8>) -> (u32, u32, Vec<u8>) + Sync) {
@@ -1235,6 +1255,46 @@ mod tests {
         assert_eq!(p.append(vec![]), None);
         assert_eq!(order(&p), vec![1, 2]);
         assert!(p.can_redo());
+    }
+
+    #[test]
+    fn static_overlays_share_pixels_but_keep_each_frames_history_and_timing() {
+        let mut p = Project { undo_enabled: true, ..Default::default() };
+        let frame = solid(24, 3, 0, 10);
+        p.load(vec![frame.clone(), frame.duplicate().tagged(tag::FILTER), frame.duplicate().with_delay(30)]);
+        let layer = |rgba: [u8; 4]| Overlay {
+            rgba: rgba.repeat(20),
+            w: 20,
+            h: 1,
+            x: 0.0,
+            y: 1.0,
+            anim_in: effects::Anim::None,
+            anim_out: effects::Anim::None,
+            in_ms: 300.0,
+            out_ms: 300.0,
+        };
+        p.overlays(&[1, 2], &[layer([255, 0, 0, 255]), layer([0, 0, 255, 128])], tag::INSERT);
+        assert_eq!(p.frames[0].id, frame.id);
+        assert_eq!(p.frames[1].pixels_id(), p.frames[2].pixels_id());
+        assert_ne!(p.frames[1].id, p.frames[2].id);
+        assert_eq!(p.frames[1].tags, tag::FILTER | tag::INSERT);
+        assert_eq!(p.frames[2].tags, tag::INSERT);
+        assert_eq!((p.frames[1].delay_ms, p.frames[2].delay_ms), (10, 30));
+        assert_eq!(&p.frames[1].rgba()[96..100], &[127, 0, 128, 255]);
+        assert!(p.undo() && !p.can_undo());
+        assert!(p.frames.iter().all(|f| f.pixels_id() == frame.pixels_id()));
+        assert!(p.redo());
+        let ids: Vec<_> = p.frames.iter().map(|f| f.id).collect();
+        p.overlays(&[], &[layer([255, 212, 5, 0])], tag::DRAW);
+        assert_eq!(ids, p.frames.iter().map(|f| f.id).collect::<Vec<_>>());
+
+        // 같은 원본이라도 등장 효과가 있으면 구간 안의 시각에 따라 따로 그린다.
+        let mut fade = layer([0, 255, 0, 255]);
+        fade.anim_in = effects::Anim::Fade;
+        fade.in_ms = 40.0;
+        p.overlays(&[1, 2], &[fade], tag::INSERT);
+        assert_eq!(p.frames[1].rgba()[97], 32);
+        assert_eq!(p.frames[2].rgba()[97], 159);
     }
 
     #[test]

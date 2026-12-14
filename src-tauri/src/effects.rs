@@ -17,9 +17,23 @@ pub struct Region {
 }
 
 impl Region {
+    /// 사각형도 타원도 한 줄에서 이어지는 한 구간이다. 양 끝을 찾으면 통째로 복사할 수 있다.
+    fn row_span(&self, y: i32, width: i32) -> Option<(i32, i32)> {
+        let (mut left, mut end) = (self.x.max(0), self.x.saturating_add(self.w).min(width));
+        if self.ellipse {
+            while left < end && !self.contains(left, y) {
+                left += 1;
+            }
+            while left < end && !self.contains(end - 1, y) {
+                end -= 1;
+            }
+        }
+        (left < end).then_some((left, end))
+    }
+
     /// (x, y)가 영역 안이면 true
     fn contains(&self, x: i32, y: i32) -> bool {
-        if x < self.x || y < self.y || x >= self.x + self.w || y >= self.y + self.h {
+        if x < self.x || y < self.y || x >= self.x.saturating_add(self.w) || y >= self.y.saturating_add(self.h) {
             return false;
         }
         if !self.ellipse {
@@ -214,7 +228,7 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
                 return;
             };
             let (rx0, ry0) = (r.x.max(0), r.y.max(0));
-            let (rx1, ry1) = ((r.x + r.w).min(wi), (r.y + r.h).min(hi));
+            let (rx1, ry1) = (r.x.saturating_add(r.w).min(wi), r.y.saturating_add(r.h).min(hi));
             if rx0 >= rx1 || ry0 >= ry1 {
                 return;
             }
@@ -237,15 +251,7 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
                 soft[dst_i..dst_i + row_bytes].copy_from_slice(&px[src_i..src_i + row_bytes]);
             }
             box_blur(&mut soft, sub_w, sub_h, rad, 3);
-            for y in ry0..ry1 {
-                for x in rx0..rx1 {
-                    if r.contains(x, y) {
-                        let src_i = ((y - by0) as usize * sub_w as usize + (x - bx0) as usize) * 4;
-                        let dst_i = ((y * wi + x) * 4) as usize;
-                        px[dst_i..dst_i + 4].copy_from_slice(&soft[src_i..src_i + 4]);
-                    }
-                }
-            }
+            copy_region(px, wi, hi, &soft, r, (bx0, by0), sub_w as usize);
         }
         Filter::Mosaic { size, region } => {
             let size = size.clamp(2, 200) as i32;
@@ -253,7 +259,7 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
             let mut out = px.to_vec();
             // 영역 왼쪽 위에 맞춰 칸을 나눈다
             // 칸은 영역 안에서만 평균을 낸다 (오른쪽·아래 끝 칸에 영역 밖의 색이 섞이지 않게)
-            let (rx1, ry1) = ((r.x + r.w).min(wi), (r.y + r.h).min(hi));
+            let (rx1, ry1) = (r.x.saturating_add(r.w).min(wi), r.y.saturating_add(r.h).min(hi));
             let mut by = r.y.max(0);
             while by < ry1 {
                 let mut bx = r.x.max(0);
@@ -289,17 +295,10 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
             let a = amount.clamp(0.0, 100.0) / 100.0;
             let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
             let maxd = (cx * cx + cy * cy).sqrt();
-            for y in 0..hi {
-                for x in 0..wi {
-                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() / maxd;
-                    let t = ((d - 0.35) / 0.65).clamp(0.0, 1.0);
-                    let k = 1.0 - a * t * t * (3.0 - 2.0 * t);
-                    let i = ((y * wi + x) * 4) as usize;
-                    for c in &mut px[i..i + 3] {
-                        *c = clamp8(*c as f32 * k);
-                    }
-                }
-            }
+            radial_mask(px, None, w, h, (cx, cy), (1., 1.), |d| {
+                let t = ((d / maxd - 0.35) / 0.65).clamp(0.0, 1.0);
+                1.0 - a * t * t * (3.0 - 2.0 * t)
+            });
         }
         Filter::Scanline { gap, strength } => {
             let gap = gap.clamp(2, 20);
@@ -357,19 +356,45 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
     }
 }
 
+/// 중심에서의 거리에 따라 흐림이나 밝기를 바꾼다. 가로 거리의 제곱은 모든 줄에서 같다.
+pub(crate) fn radial_mask(
+    px: &mut [u8],
+    other: Option<&[u8]>,
+    w: u32,
+    h: u32,
+    (cx, cy): (f32, f32),
+    (rx, ry): (f32, f32),
+    weight: impl Fn(f32) -> f32,
+) {
+    let dx2: Vec<_> = (0..w).map(|x| ((x as f32 + 0.5 - cx) / rx).powi(2)).collect();
+    let mut mask = vec![0.; w as usize];
+    for y in 0..h {
+        let dy2 = ((y as f32 + 0.5 - cy) / ry).powi(2);
+        for (t, &x) in mask.iter_mut().zip(&dx2) {
+            *t = weight((x + dy2).sqrt());
+        }
+        let start = y as usize * w as usize * 4;
+        let row = start..start + w as usize * 4;
+        crate::simd::mask_rgb(&mut px[row.clone()], other.map(|q| &q[row]), &mask);
+    }
+}
+
 /// region이 있으면 그 안만 src로, 없으면 전부 src로
 fn copy_in_region(px: &mut [u8], src: &[u8], w: i32, h: i32, region: Option<Region>) {
     let Some(r) = region else {
         px.copy_from_slice(src);
         return;
     };
-    for y in r.y.max(0)..(r.y + r.h).min(h) {
-        for x in r.x.max(0)..(r.x + r.w).min(w) {
-            if r.contains(x, y) {
-                let i = ((y * w + x) * 4) as usize;
-                px[i..i + 4].copy_from_slice(&src[i..i + 4]);
-            }
-        }
+    copy_region(px, w, h, src, r, (0, 0), w as usize);
+}
+
+fn copy_region(px: &mut [u8], w: i32, h: i32, src: &[u8], r: Region, (sx, sy): (i32, i32), stride: usize) {
+    for y in r.y.max(0)..r.y.saturating_add(r.h).min(h) {
+        let Some((x, end)) = r.row_span(y, w) else { continue };
+        let from = ((y - sy) as usize * stride + (x - sx) as usize) * 4;
+        let to = (y as usize * w as usize + x as usize) * 4;
+        let bytes = (end - x) as usize * 4;
+        px[to..to + bytes].copy_from_slice(&src[from..from + bytes]);
     }
 }
 
@@ -493,9 +518,48 @@ pub struct Overlay {
     pub out_ms: f32,
 }
 
+/// 한 번 찾은 투명 여백을 선택한 모든 프레임에서 함께 쓴다.
+pub struct PreparedOverlay<'a> {
+    layer: &'a Overlay,
+    opaque: bool,
+    /// 줄마다 앞 픽셀부터 끝 다음 픽셀까지. 좁은 그림은 따로 저장하지 않는다.
+    spans: Vec<(u32, u32)>,
+}
+
 impl Overlay {
+    pub fn prepare(&self) -> PreparedOverlay<'_> {
+        let opaque = !crate::simd::has_alpha(&self.rgba);
+        let spans = if opaque || self.w < 16 {
+            Vec::new()
+        } else {
+            self.rgba
+                .chunks_exact(self.w as usize * 4)
+                .map(|row| crate::simd::visible_span(row).map_or((0, 0), |(a, b)| (a as u32, b as u32 + 1)))
+                .collect()
+        };
+        PreparedOverlay { layer: self, opaque, spans }
+    }
+}
+
+impl PreparedOverlay<'_> {
+    pub fn visible(&self) -> bool {
+        if self.opaque {
+            true
+        } else if self.spans.is_empty() {
+            crate::simd::visible_span(&self.layer.rgba).is_some()
+        } else {
+            self.spans.iter().any(|&(a, b)| a < b)
+        }
+    }
+
+    pub fn is_static(&self) -> bool {
+        let layer = self.layer;
+        (layer.anim_in == Anim::None || layer.in_ms <= 0.0) && (layer.anim_out == Anim::None || layer.out_ms <= 0.0)
+    }
+
     /// 시각 tm(구간 안, ms)에 그린다. 구간 길이는 total.
     pub fn draw(&self, px: &mut [u8], fw: u32, fh: u32, tm: f32, total: f32) {
+        let layer = self.layer;
         let mut alpha = 1.0f32;
         let mut scale = 1.0f32;
         let mut angle = 0.0f32;
@@ -511,10 +575,10 @@ impl Overlay {
                     scale *= 1.0 + q;
                     alpha *= p;
                 }
-                Anim::Left => dx -= (self.x + self.w as f32) * q,
-                Anim::Right => dx += (fw as f32 - self.x) * q,
-                Anim::Top => dy -= (self.y + self.h as f32) * q,
-                Anim::Bottom => dy += (fh as f32 - self.y) * q,
+                Anim::Left => dx -= (layer.x + layer.w as f32) * q,
+                Anim::Right => dx += (fw as f32 - layer.x) * q,
+                Anim::Top => dy -= (layer.y + layer.h as f32) * q,
+                Anim::Bottom => dy += (fh as f32 - layer.y) * q,
                 Anim::FadeSmall => {
                     scale *= p;
                     alpha *= p;
@@ -530,20 +594,74 @@ impl Overlay {
                 }
             }
         };
-        let (in_ms, out_ms) = fit_anim_times(self.anim_in, self.in_ms, self.anim_out, self.out_ms, total);
+        let (in_ms, out_ms) = fit_anim_times(layer.anim_in, layer.in_ms, layer.anim_out, layer.out_ms, total);
         if in_ms > 0.0 {
-            phase(self.anim_in, tm / in_ms);
+            phase(layer.anim_in, tm / in_ms);
         }
         if out_ms > 0.0 {
-            phase(self.anim_out, (total - tm) / out_ms);
+            phase(layer.anim_out, (total - tm) / out_ms);
         }
         if alpha <= 0.0 || scale <= 0.01 {
             return;
         }
-        let cx = self.x + self.w as f32 / 2.0 + dx;
-        let cy = self.y + self.h as f32 / 2.0 + dy;
-        composite_rotated(px, fw, fh, &self.rgba, self.w, self.h, cx, cy, scale, angle, alpha);
+        let cx = layer.x + layer.w as f32 / 2.0 + dx;
+        let cy = layer.y + layer.h as f32 / 2.0 + dy;
+        if scale == 1.0
+            && angle == 0.0
+            && let Some(x) = aligned_origin(cx, layer.w, fw)
+            && let Some(y) = aligned_origin(cy, layer.h, fh)
+        {
+            self.draw_rows(px, fw, fh, x, y, alpha);
+        } else {
+            composite_rotated(px, fw, fh, &layer.rgba, layer.w, layer.h, cx, cy, scale, angle, alpha);
+        }
     }
+
+    /// 화면 밖으로 나간 부분과 투명 여백을 모두 뺀 뒤 남은 줄만 합성한다.
+    fn draw_rows(&self, dst: &mut [u8], fw: u32, fh: u32, x: i32, y: i32, opacity: f32) {
+        let layer = self.layer;
+        let left = (-x).max(0) as u32;
+        let right = (fw as i32 - x).max(0) as u32;
+        if left >= right.min(layer.w) {
+            return;
+        }
+        for sy in (-y).max(0)..(fh as i32 - y).min(layer.h as i32) {
+            let (a, b) = self.spans.get(sy as usize).copied().unwrap_or((0, layer.w));
+            let (start, end) = (a.max(left), b.min(right));
+            if start >= end {
+                continue;
+            }
+            let s = (sy as usize * layer.w as usize + start as usize) * 4;
+            let d = ((sy + y) as usize * fw as usize + (x + start as i32) as usize) * 4;
+            let bytes = (end - start) as usize * 4;
+            let src = &layer.rgba[s..s + bytes];
+            let row = &mut dst[d..d + bytes];
+            if self.opaque && opacity == 1.0 {
+                row.copy_from_slice(src);
+            } else {
+                crate::simd::overlay(src, row, opacity);
+            }
+        }
+    }
+}
+
+/// 원래 계산은 픽셀 가운데에서 그림 좌표를 구해 내림한다. 정확히 반 칸이면 왼쪽에 놓인다.
+fn aligned_origin(center: f32, size: u32, frame: u32) -> Option<i32> {
+    // 반 픽셀을 정확하게 표현할 수 있는 범위에서만 정수 좌표를 쓴다.
+    if size > 1 << 21 || frame > 1 << 21 || center.abs() > (1 << 22) as f32 || !center.is_finite() {
+        return None;
+    }
+    let half = size as f32 / 2.0;
+    let start = (center - half - 0.5).ceil() as i32;
+    if (2.0 * center).fract() != 0.0 {
+        // 드래그나 이동 효과로 소수점 위치가 되면 반올림 오차로 중간에 한 칸이 달라질 수 있다.
+        let lo = ((center - half).floor() as i32).max(0);
+        let hi = ((center + half).ceil() as i32).min(frame as i32);
+        if (lo..hi).any(|i| (i as f32 + 0.5 - center + half).floor() as i32 != i - start) {
+            return None;
+        }
+    }
+    Some(start)
 }
 
 /// 등장·퇴장 시간을 구간 길이(total)에 맞춘다: 둘을 더한 것이 구간보다 길면 같은 비율로 줄인다.
@@ -592,61 +710,10 @@ pub fn composite_rotated(
     angle: f32,
     alpha: f32,
 ) {
-    let (sin, cos) = angle.sin_cos();
-    let rotated = angle.abs() > 1e-4;
-    // 돌아간 그림을 다 덮는 상자
-    let (hw0, hh0) = (sw as f32 * scale / 2.0, sh as f32 * scale / 2.0);
-    let (hw, hh) =
-        if rotated { (hw0 * cos.abs() + hh0 * sin.abs(), hw0 * sin.abs() + hh0 * cos.abs()) } else { (hw0, hh0) };
-    let x0 = ((cx - hw).floor() as i32).max(0);
-    let y0 = ((cy - hh).floor() as i32).max(0);
-    let x1 = ((cx + hw).ceil() as i32).min(fw as i32);
-    let y1 = ((cy + hh).ceil() as i32).min(fh as i32);
-    let exact = (scale - 1.0).abs() < 1e-4 && !rotated;
-    let sample = |sx: f32, sy: f32| -> [f32; 4] {
-        // 그림 밖은 투명. 그림 안에서는 가장자리 픽셀을 늘려 써서 테두리가 반투명해지지 않게 한다.
-        if sx < 0.0 || sy < 0.0 || sx >= sw as f32 || sy >= sh as f32 {
-            return [0.0; 4];
-        }
-        let get = |x: i32, y: i32| -> [f32; 4] {
-            let (x, y) = (x.clamp(0, sw as i32 - 1) as u32, y.clamp(0, sh as i32 - 1) as u32);
-            let i = ((y * sw + x) * 4) as usize;
-            let a = src[i + 3] as f32 / 255.0;
-            // 미리 곱한 알파로 섞어야 가장자리가 검게 번지지 않는다
-            [src[i] as f32 * a, src[i + 1] as f32 * a, src[i + 2] as f32 * a, a]
-        };
-        if exact {
-            return get(sx.floor() as i32, sy.floor() as i32);
-        }
-        let (fx, fy) = (sx - 0.5, sy - 0.5);
-        let (ix, iy) = (fx.floor() as i32, fy.floor() as i32);
-        let (tx, ty) = (fx - ix as f32, fy - iy as f32);
-        let (a, b, c, d) = (get(ix, iy), get(ix + 1, iy), get(ix, iy + 1), get(ix + 1, iy + 1));
-        std::array::from_fn(|k| {
-            let top = a[k] + (b[k] - a[k]) * tx;
-            let bot = c[k] + (d[k] - c[k]) * tx;
-            top + (bot - top) * ty
-        })
-    };
-    for y in y0..y1 {
-        for x in x0..x1 {
-            // 화면 좌표를 그림 좌표로 되돌린다 (회전도 거꾸로)
-            let (ddx, ddy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let (rx, ry) = if rotated { (cos * ddx + sin * ddy, -sin * ddx + cos * ddy) } else { (ddx, ddy) };
-            let sx = rx / scale + sw as f32 / 2.0;
-            let sy = ry / scale + sh as f32 / 2.0;
-            let s = sample(sx, sy);
-            let a = s[3] * alpha;
-            if a <= 0.0 {
-                continue;
-            }
-            let i = ((y as u32 * fw + x as u32) * 4) as usize;
-            for k in 0..3 {
-                // s[k]는 이미 알파가 곱해진 값
-                dst[i + k] = clamp8(s[k] * alpha + dst[i + k] as f32 * (1.0 - a));
-            }
-            dst[i + 3] = clamp8(a * 255.0 + dst[i + 3] as f32 * (1.0 - a));
-        }
+    if angle.abs() > 1e-4 {
+        crate::simd::rotate_overlay(src, (sw, sh), dst, (fw, fh), (cx, cy), scale, angle, alpha);
+    } else {
+        crate::simd::scale_overlay(src, (sw, sh), dst, (fw, fh), (cx, cy), scale, alpha);
     }
 }
 
@@ -759,21 +826,21 @@ fn draw_shadow(px: &mut [u8], w: u32, h: u32, x: f32, y: f32, pw: f32, ph: f32, 
     let y0 = ((t - rad).floor() as i32).max(0);
     let x1 = ((r + rad).ceil() as i32).min(w as i32);
     let y1 = ((b + rad).ceil() as i32).min(h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let mut mask = vec![0.; (x1 - x0) as usize];
     for yy in y0..y1 {
-        for xx in x0..x1 {
-            let (fx, fy) = (xx as f32 + 0.5, yy as f32 + 0.5);
+        let fy = yy as f32 + 0.5;
+        let dy = (t - fy).max(fy - b).max(0.0);
+        for (xx, gain) in (x0..x1).zip(&mut mask) {
+            let fx = xx as f32 + 0.5;
             let dx = (l - fx).max(fx - r).max(0.0);
-            let dy = (t - fy).max(fy - b).max(0.0);
             let k = (1.0 - (dx * dx + dy * dy).sqrt() / rad).clamp(0.0, 1.0);
-            let a = max_a * k * k;
-            if a <= 0.0 {
-                continue;
-            }
-            let i = ((yy as u32 * w + xx as u32) * 4) as usize;
-            for c in &mut px[i..i + 3] {
-                *c = clamp8(*c as f32 * (1.0 - a));
-            }
+            *gain = 1.0 - max_a * k * k;
         }
+        let start = (yy as usize * w as usize + x0 as usize) * 4;
+        crate::simd::mask_rgb(&mut px[start..start + mask.len() * 4], None, &mask);
     }
 }
 
@@ -890,13 +957,64 @@ mod tests {
 
     #[test]
     fn rotated_composite_quarter_turn() {
-        // 가로로 긴 2x1 (왼쪽 빨강, 오른쪽 파랑)을 90도 돌리면 세로가 되고 위가 빨강... (시계 방향이면 위=빨강)
+        // 가로로 긴 2×1을 시계 방향으로 돌리면 가운데 열 위쪽은 빨강, 중앙은 두 색의 중간이다.
         let src = [255u8, 0, 0, 255, 0, 0, 255, 255];
         let mut dst = vec![0u8; 3 * 3 * 4];
         composite_rotated(&mut dst, 3, 3, &src, 2, 1, 1.5, 1.5, 1.0, std::f32::consts::FRAC_PI_2, 1.0);
-        // 가운데 열에만 그려진다
-        assert_eq!(dst[(0 * 3 + 0) * 4 + 3], 0);
-        assert!(dst[(1 * 3 + 1) * 4 + 3] > 0);
+        let pixels = dst.as_chunks::<4>().0;
+        assert_eq!(pixels[1], [255, 0, 0, 255]);
+        assert_eq!(pixels[4], [128, 0, 128, 255]);
+        assert!(pixels.iter().enumerate().all(|(i, p)| i % 3 == 1 || p[3] == 0));
+    }
+
+    #[test]
+    fn overlay_rows_match_pixel_sampling_at_edges_and_half_pixels() {
+        let (fw, fh) = (37, 15);
+        for w in [1, 4, 7, 15, 16, 17, 32, 47] {
+            let h = 11;
+            let mut rgba = img(w, h, [42, 37, 189, 0]);
+            for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                if y % 3 != 0 && x >= y % 4 && x + y % 5 < w {
+                    p[3] = [0, 1, 127, 128, 254, 255][i % 6];
+                }
+            }
+            for x in [-90.0, -8.5, -1.75, -0.5, 0.0, 0.499999, 0.5, 0.500001, 3.25, 27.7, 36.5, 37.0] {
+                for y in [-11.0, -4.3, 0.0, 0.5, 2.500001, 13.0, 40.0] {
+                    let layer = Overlay {
+                        rgba: rgba.clone(),
+                        w,
+                        h,
+                        x,
+                        y,
+                        anim_in: Anim::Fade,
+                        anim_out: Anim::None,
+                        in_ms: 100.,
+                        out_ms: 0.,
+                    };
+                    let prepared = layer.prepare();
+                    for tm in [0., 12.3, 50., 99., 180.] {
+                        let mut got = img(fw, fh, [231, 5, 34, 73]);
+                        let mut expected = got.clone();
+                        prepared.draw(&mut got, fw, fh, tm, 200.);
+                        composite_rotated(
+                            &mut expected,
+                            fw,
+                            fh,
+                            &rgba,
+                            w,
+                            h,
+                            x + w as f32 / 2.,
+                            y + h as f32 / 2.,
+                            1.,
+                            0.,
+                            (tm / 100.).min(1.),
+                        );
+                        assert_eq!(got, expected, "{w}×{h} 위치=({x}, {y}) 시간={tm}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -913,14 +1031,14 @@ mod tests {
             out_ms: 0.0,
         };
         let mut p = img(4, 4, [0, 0, 255, 255]);
+        let ov = ov.prepare();
         ov.draw(&mut p, 4, 4, 500.0, 1000.0);
-        let i = (1 * 4 + 1) * 4;
-        assert_eq!(&p[i..i + 4], &[255, 0, 0, 255]);
+        assert_eq!(p.as_chunks::<4>().0[5], [255, 0, 0, 255]);
         assert_eq!(&p[..4], &[0, 0, 255, 255]);
         // 등장 중간(50%)이면 반쯤 섞인다
         let mut p = img(4, 4, [0, 0, 255, 255]);
         ov.draw(&mut p, 4, 4, 50.0, 1000.0);
-        assert!((120..=135).contains(&p[i]));
+        assert_eq!(p.as_chunks::<4>().0[5], [128, 0, 128, 255]);
     }
 
     #[test]

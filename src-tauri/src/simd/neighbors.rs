@@ -1,5 +1,35 @@
 use super::prefix;
 
+/// 밝기 변화가 기준값을 넘는 곳에 검은 윤곽선을 긋는다. 알파는 유지한다.
+pub fn outline(lum: &[f32], px: &mut [u8], w: usize, h: usize, threshold: f32) {
+    assert_eq!(w.checked_mul(h), Some(lum.len()));
+    assert_eq!(lum.len().checked_mul(4), Some(px.len()));
+    if px.is_empty() {
+        return;
+    }
+    let n = prefix::<8>(w.saturating_sub(2));
+    let row = |y: usize| &lum[y * w..(y + 1) * w];
+    for (y, dst) in px.chunks_exact_mut(w * 4).enumerate() {
+        let (a, b, c) = (row(y.saturating_sub(1)), row(y), row((y + 1).min(h - 1)));
+        avx2!({
+            if n > 0 {
+                // 각 줄에 n개와 양옆 한 칸씩 있다. 둘째 칸부터 n개만 바꾼다.
+                unsafe {
+                    super::x64::oc_outline(a.as_ptr(), b.as_ptr(), c.as_ptr(), dst.as_mut_ptr(), n * 4, threshold)
+                };
+            }
+        });
+        for x in std::iter::once(0).chain(1 + n..w) {
+            let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
+            let gx = a[r] + 2. * b[r] + c[r] - a[l] - 2. * b[l] - c[l];
+            let gy = c[l] + 2. * c[x] + c[r] - a[l] - 2. * a[x] - a[r];
+            if (gx * gx + gy * gy).sqrt() > threshold {
+                dst[x * 4..x * 4 + 3].fill(0);
+            }
+        }
+    }
+}
+
 /// 3×3 가운데값 한 번. 가장자리는 가장 가까운 칸을 다시 쓴다.
 pub fn median(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
     assert_eq!(w.checked_mul(h).and_then(|n| n.checked_mul(4)), Some(src.len()));

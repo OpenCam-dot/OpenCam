@@ -22,7 +22,10 @@ fn prefix<const BLOCK: usize>(_len: usize) -> usize {
 }
 
 mod alpha;
-pub use alpha::{flatten, has_alpha, over, premultiply, rgb_on_white, unpremultiply};
+pub use alpha::{flatten, has_alpha, over, overlay, premultiply, rgb_on_white, unpremultiply};
+
+mod scale;
+pub use scale::{rotate_overlay, scale_overlay};
 
 mod color;
 pub use color::{Tone, fill, grayscale, invert, luma, luminance, table, tone};
@@ -34,7 +37,7 @@ mod compute;
 pub use compute::{accumulate, pcm16, stereo16};
 
 mod mix;
-pub use mix::{Mix, mix};
+pub use mix::{Mix, mask_rgb, mix};
 
 mod geometry;
 pub use geometry::{reverse, transpose};
@@ -43,7 +46,7 @@ mod screen;
 pub use screen::rotated_screen;
 
 mod neighbors;
-pub use neighbors::{blur, median};
+pub use neighbors::{blur, median, outline};
 
 mod scan;
 pub use scan::{Weight, chroma, hdr, key_distance, sum};
