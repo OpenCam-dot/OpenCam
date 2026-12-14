@@ -212,9 +212,17 @@ body,
   letter-spacing: 0.3px;
 }
 
-.rec-timer.limit {
-  font-size: 13px;
-  letter-spacing: 0;
+.rec-toolbar.compact {
+  gap: 2px;
+}
+
+.compact .rec-timer {
+  font-size: 14px;
+  padding: 0 2px;
+}
+
+.rec-toolbar.compact.edit-time .ghost:not(.close) {
+  display: none;
 }
 
 .rec-sep {
@@ -274,6 +282,35 @@ body,
   color: var(--bar-dim);
 }
 
+/* 목록 폭은 선택한 시간에 맞추고, 시계와 화살표를 눌러도 열리게 한다. */
+.rec-duration select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.rec-duration.timed {
+  color: #1d4ed8;
+  border-color: #93b4fe;
+  background: #eff6ff;
+}
+
+.rec-duration:focus-within {
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}
+
+.rec-duration:has(:disabled) {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
 /* 줄어들지 않게 한다: 좁은 툴바에서 줄어들면 맨 끝의 적용 단추가 잘려 보이지 않았다 */
 .rec-size {
   flex: none;
@@ -292,6 +329,17 @@ body,
   color: var(--bar-fg);
   text-align: center;
   font: inherit;
+}
+
+.rec-time-edit input {
+  width: 29px;
+  box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
+}
+
+.rec-time-edit input[aria-invalid="true"] {
+  border-color: #dc2626;
+  outline-color: #dc2626;
 }
 
 .rec-select {

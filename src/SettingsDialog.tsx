@@ -8,7 +8,6 @@ import { Check, Modal } from "./dialogs";
 import { alertAsk } from "./ask";
 import { checkForUpdate, REPO_URL } from "./updater";
 import { ColorInput, Field, NumInput, Section } from "./Panel";
-import { recordingLimit } from "./recorderTime";
 
 /** [탭, 한 줄 설명] */
 const TABS = [
@@ -159,18 +158,6 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                       <option value={5}>5초</option>
                     </select>
                   </Field>
-                  <Field label="최대 녹화 시간">
-                    <NumInput
-                      value={s.maxRecSec}
-                      min={1}
-                      max={3600}
-                      unit="초"
-                      label="최대 녹화 시간"
-                      disabled={s.recNoTimeLimit}
-                      onChange={num("maxRecSec", 1, 3600)}
-                    />
-                    <Check label="제한 없음" checked={s.recNoTimeLimit} onChange={(v) => set("recNoTimeLimit", v)} />
-                  </Field>
                   <Field label="편집 메모리 한도">
                     <NumInput
                       value={s.maxEditMemoryMb}
@@ -243,15 +230,8 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     disabled={!s.recDirectSave || s.recDirectOnly}
                     onChange={(v) => set("recDirectSaveDropFrames", v)}
                   />
-                  <Check
-                    label="바로 저장할 때는 녹화 시간 제한 없음"
-                    checked={s.recDirectSaveNoTimeLimit}
-                    disabled={!s.recDirectSave}
-                    onChange={(v) => set("recDirectSaveNoTimeLimit", v)}
-                  />
                   {s.recDirectSave && (
                     <p className="hint">
-                      MP4 녹화 · {recordingLimit(s)}. {s.recNoTimeLimit && "일반 녹화의 시간 제한도 꺼져 있습니다. "}
                       {!s.recDirectOnly && !s.recDirectSaveDropFrames && "편집 메모리 한도에 닿으면 녹화가 멈춥니다. "}
                       남은 저장 공간이 1GB 미만이면 경고하고, 256MB 미만이면 다시 알려 드립니다.
                       {s.recDirectSaveAudio && " 소리를 합칠 때는 완성 파일을 하나 더 만들 공간이 필요합니다."}

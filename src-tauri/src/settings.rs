@@ -28,8 +28,6 @@ pub struct Settings {
     pub left_click_color: u32,
     pub right_click_color: u32,
     pub skip_same_frame: bool,
-    pub max_rec_sec: u32,
-    pub rec_no_time_limit: bool,
     pub rec_global_snapshot_hotkey: bool,
     pub use_magnifier: bool,
     pub use_semi_transparency: bool,
@@ -55,7 +53,6 @@ pub struct Settings {
     pub rec_direct_save_open_folder: bool,
     /// 메모리 한도에 닿으면 편집용 프레임은 버리고 MP4 저장은 계속
     pub rec_direct_save_drop_frames: bool,
-    pub rec_direct_save_no_time_limit: bool,
     pub rec_countdown_sec: u32,
 
     // 편집
@@ -129,12 +126,6 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// MP4로 바로 저장할 때만 일반 녹화의 시간 제한을 따로 풀 수 있다.
-    pub fn recording_limit_ms(&self, direct: bool) -> Option<u64> {
-        let unlimited = self.rec_no_time_limit || (direct && self.rec_direct_save_no_time_limit);
-        (!unlimited).then(|| u64::from(self.max_rec_sec.clamp(1, 3600)) * 1000)
-    }
-
     /// 편집 메모리 한도 (바이트). 너무 작게 적어도 64MB는 쓴다.
     pub fn max_edit_bytes(&self) -> usize {
         self.max_edit_memory_mb.max(64) as usize * 1024 * 1024
@@ -174,8 +165,6 @@ impl Default for Settings {
             left_click_color: 0x0000ff,  // 빨강
             right_click_color: 0xff0000, // 파랑
             skip_same_frame: true,
-            max_rec_sec: 60,
-            rec_no_time_limit: false,
             rec_global_snapshot_hotkey: false,
             use_magnifier: true,
             use_semi_transparency: true,
@@ -206,7 +195,6 @@ impl Default for Settings {
             rec_direct_save_quality: 90,
             rec_direct_save_open_folder: true,
             rec_direct_save_drop_frames: true,
-            rec_direct_save_no_time_limit: true,
             rec_countdown_sec: 0,
 
             enable_undo: true,
@@ -274,31 +262,8 @@ fn settings_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("OpenCam").join("settings.json")
 }
 
-// 예전 앱은 사용자가 건드리지 않아도 60초와 MP4 제한 켜짐을 파일에 썼다.
-// 파일에만 표시를 남겨, 새 버전에서 직접 선택한 60초는 다음 실행에도 그대로 둔다.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedSettings {
-    #[serde(default)]
-    mp4_unlimited_by_default: bool,
-    #[serde(flatten)]
-    settings: Settings,
-}
-
-fn decode(text: &str) -> serde_json::Result<Settings> {
-    let SavedSettings { mut settings, mp4_unlimited_by_default } = serde_json::from_str(text)?;
-    if !mp4_unlimited_by_default && settings.max_rec_sec == 60 {
-        settings.rec_direct_save_no_time_limit = true;
-    }
-    Ok(settings)
-}
-
-fn encode(settings: &Settings) -> serde_json::Result<String> {
-    serde_json::to_string_pretty(&SavedSettings { mp4_unlimited_by_default: true, settings: settings.clone() })
-}
-
 pub fn load() -> Settings {
-    std::fs::read_to_string(settings_path()).ok().and_then(|s| decode(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub fn save(s: &Settings) -> anyhow::Result<()> {
@@ -311,7 +276,7 @@ pub fn save(s: &Settings) -> anyhow::Result<()> {
     // 다음에 켤 때 모든 설정이 기본값으로 돌아갔다. 동시 호출이 겹치지 않게 고유한 임시 이름을 쓴다.
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = p.with_file_name(format!("settings.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, encode(s)?)?;
+    std::fs::write(&tmp, serde_json::to_string_pretty(s)?)?;
     for i in 0..5 {
         match std::fs::rename(&tmp, &p) {
             Ok(()) => return Ok(()),
@@ -330,27 +295,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mp4_default_and_saved_time_limits() {
-        for s in [
-            Settings::default(),
-            decode("{}").unwrap(),
-            decode(r#"{"maxRecSec":60,"recDirectSaveNoTimeLimit":false}"#).unwrap(),
-        ] {
-            assert_eq!(s.recording_limit_ms(true), None);
-            assert_eq!(s.recording_limit_ms(false), Some(60_000));
-            assert!(!s.rec_direct_only && !s.rec_direct_save && s.rec_direct_save_drop_frames);
-        }
-        let mut s = decode(r#"{"maxRecSec":3600,"recDirectSaveNoTimeLimit":false,"fps":30}"#).unwrap();
-        assert_eq!(s.recording_limit_ms(true), Some(3_600_000));
+    fn old_recording_limits_are_ignored_without_losing_other_settings() {
+        let old = r#"{"maxRecSec":60,"recNoTimeLimit":false,"recDirectSaveNoTimeLimit":false,
+                      "mp4UnlimitedByDefault":true,"fps":30,"recDirectSave":true,"recCountdownSec":3}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
         assert_eq!(s.fps, 30);
-        s.max_rec_sec = 60;
-        let saved = encode(&s).unwrap();
-        assert_eq!(decode(&saved).unwrap().recording_limit_ms(true), Some(60_000));
-        // 설정 화면 및 이전 버전에서 보던 필드도 그대로다.
-        assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap().fps, 30);
-        s.rec_no_time_limit = true;
-        assert_eq!(s.recording_limit_ms(false), None);
-        assert_eq!(s.recording_limit_ms(true), None);
+        assert!(s.rec_direct_save && s.rec_direct_save_drop_frames && !s.rec_direct_only);
+        assert_eq!(s.rec_countdown_sec, 3);
+        let saved = serde_json::to_value(s).unwrap();
+        for key in ["maxRecSec", "recNoTimeLimit", "recDirectSaveNoTimeLimit", "mp4UnlimitedByDefault", "timerSec"] {
+            assert!(saved.get(key).is_none());
+        }
     }
 
     #[test]

@@ -16,11 +16,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// 타이머는 이번 녹화에만 쓴다. 직접 입력은 시·분·초 두 자리씩 받는다.
+pub fn timer_ms(seconds: Option<u32>) -> anyhow::Result<Option<u64>> {
+    match seconds {
+        None => Ok(None),
+        Some(sec @ 1..=359_999) => Ok(Some(u64::from(sec) * 1000)),
+        _ => anyhow::bail!("녹화 타이머는 1초부터 99시간 59분 59초까지 선택할 수 있습니다."),
+    }
+}
+
 pub struct RecordOptions {
     pub region: Rect,
     pub fps: u32,
     pub skip_same_frame: bool,
-    pub max_ms: Option<u64>,
+    pub timer_ms: Option<u64>,
     pub max_bytes: usize,
     pub cursor: CursorOptions,
     /// 녹화하면서 MP4로 바로 저장
@@ -50,6 +59,7 @@ pub struct RecStatus {
     pub paused: bool,
     pub frames: usize,
     pub elapsed_ms: u64,
+    pub timer_ms: Option<u64>,
     pub memory_mb: u64,
     pub space_warning: Option<storage::Warning>,
     pub stop_reason: Option<String>,
@@ -98,6 +108,7 @@ impl Recorder {
                 paused: false,
                 frames: 0,
                 elapsed_ms: 0,
+                timer_ms: opts.timer_ms,
                 memory_mb: 0,
                 space_warning: None,
                 stop_reason: None,
@@ -210,6 +221,8 @@ fn add_time(delay_ms: &mut u32, dt: Duration, carry: &mut Duration) {
 fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status: impl Fn(RecStatus)) {
     let fps = opts.fps.clamp(1, 100);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let timer = opts.timer_ms.map(Duration::from_millis);
+    let timer_frames = opts.timer_ms.map(|ms| (ms * u64::from(fps)).div_ceil(1000));
     let mut next = Instant::now();
     let mut spare = Vec::new();
     let mut last_px: Option<Arc<Vec<u8>>> = None;
@@ -246,10 +259,16 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             break;
         }
 
+        // 다음 캡처 시각을 기다리는 중에도 타이머를 확인한다. 일시정지 중에는 시간이 흐르지 않는다.
+        let now = Instant::now();
+        if timer.is_some_and(|end| recorded + last_tick.map_or(Duration::ZERO, |t| now - t) >= end) {
+            stop_reason = Some("녹화 타이머가 끝났습니다".into());
+            break;
+        }
         if s.paused.load(Ordering::SeqCst) {
             // 일시정지 직전까지의 시간만 넣고, 쉬는 시간은 프레임 시간에 넣지 않는다
             if let Some(t) = last_tick.take() {
-                let dt = t.elapsed();
+                let dt = now - t;
                 if extend {
                     extend_last(&s, dt, &mut carry);
                 }
@@ -264,7 +283,6 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             continue;
         }
 
-        let now = Instant::now();
         if now < next {
             std::thread::sleep((next - now).min(Duration::from_millis(5)));
             continue;
@@ -302,6 +320,8 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
                 break;
             }
             let target = (recorded.as_secs_f64() * fps as f64).round() as u64 + 1;
+            // 끝나기 직전의 반올림으로 MP4에 한 장이 더 들어가지 않게 한다.
+            let target = timer_frames.map_or(target, |frames| target.min(frames));
             let copies = target.saturating_sub(written) as u32;
             // 캡처가 밀려 여러 칸을 한꺼번에 채울 때, 지난 칸들은 그때 보이던 앞 화면으로 채우고 지금 화면은 한 칸만 넣는다.
             // 모두 지금 화면으로 채우면 화면이 실제보다 일찍 바뀐 것처럼 저장된다.
@@ -342,12 +362,6 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
         // 이번 화면까지는 편집용 프레임에 담겼다 (아래에서 한도에 닿아도 다음 캡처까지는 보인 시간이다)
         extend = keep;
 
-        if let Some(max) = opts.max_ms
-            && recorded.as_millis() as u64 >= max
-        {
-            stop_reason = Some("최대 녹화 시간이 지나 녹화를 멈췄습니다".into());
-            break;
-        }
         if keep && bytes >= opts.max_bytes {
             if direct.is_some() && opts.drop_frames_after_limit {
                 // MP4에는 계속 저장하고, 편집용 프레임만 더 모으지 않는다
@@ -367,9 +381,10 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     if let (Some(a), Some(_)) = (&audio, last_tick) {
         a.mark(audio::now(), false);
     }
-    // 마지막 프레임: 멈춘 시점까지 보인 시간, 최소 한 칸
+    // 캡처나 저장이 늦어져도 마지막 화면은 타이머가 끝난 시점까지만 넣는다.
     if let Some(t) = last_tick {
-        let dt = t.elapsed();
+        let elapsed = t.elapsed();
+        let dt = timer.map_or(elapsed, |end| elapsed.min(end.saturating_sub(recorded)));
         if extend {
             extend_last(&s, dt, &mut carry);
         }
@@ -394,12 +409,15 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
         }
         *s.direct_result.lock() = Some(saved);
     }
-    if let Some(last) = s.frames.lock().last_mut() {
+    if timer != Some(recorded)
+        && let Some(last) = s.frames.lock().last_mut()
+    {
         last.delay_ms = last.delay_ms.max(interval.as_millis() as u32);
     }
 
     let mut st = s.status.lock();
     st.recording = false;
+    st.elapsed_ms = recorded.as_millis() as u64;
     st.space_warning = None;
     st.paused = false;
     st.stop_reason = stop_reason;
@@ -491,14 +509,14 @@ mod tests {
         }
     }
 
-    fn start_static(skip: bool, direct: Option<Mp4Stream>, max_ms: Option<u64>) -> Recorder {
+    fn start_static(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> Recorder {
         let rgb = direct.as_ref().is_some_and(|s| s.format == CaptureFormat::Rgb24);
         let screen = StaticScreen(Arc::new(if rgb { [23, 76, 118].repeat(16) } else { [23, 76, 118, 255].repeat(16) }));
         let opts = RecordOptions {
             region: screen.region(),
             fps: 50,
             skip_same_frame: skip,
-            max_ms,
+            timer_ms,
             direct_only: true,
             direct,
             max_bytes: 1 << 20,
@@ -522,6 +540,8 @@ mod tests {
         while rec.status().recording && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(!rec.status().recording);
+        assert_eq!(rec.status().elapsed_ms, 180);
         let (w, h, px) = rec.latest_image().unwrap();
         assert_eq!((w, h), (4, 4));
         assert_eq!(px.as_slice(), [23, 76, 118, 255].repeat(16));
@@ -529,13 +549,45 @@ mod tests {
     }
 
     #[test]
+    fn timer_is_optional_and_checks_the_input_range() {
+        assert_eq!(timer_ms(None).unwrap(), None);
+        assert_eq!(timer_ms(Some(300)).unwrap(), Some(300_000));
+        assert_eq!(timer_ms(Some(359_999)).unwrap(), Some(359_999_000));
+        assert!(timer_ms(Some(0)).is_err());
+        assert!(timer_ms(Some(360_000)).is_err());
+    }
+
+    #[test]
+    fn timer_does_not_count_paused_time() {
+        let rec = start_static(true, None, timer_ms(Some(1)).unwrap());
+        let start = Instant::now();
+        while rec.latest_image().is_none() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rec.set_paused(true);
+        std::thread::sleep(Duration::from_millis(1100));
+        let paused = rec.status();
+        assert!(paused.recording && paused.paused);
+        assert_eq!(paused.timer_ms, Some(1000));
+        rec.set_paused(false);
+        while rec.status().recording && start.elapsed() < Duration::from_secs(6) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = rec.status();
+        assert!(!done.recording);
+        assert_eq!(done.elapsed_ms, 1000);
+        assert_eq!(rec.stop().frames[0].delay_ms, 1000);
+    }
+
+    #[test]
     fn static_screen_shares_pixels_and_only_merges_when_enabled() {
         let all = static_record(false, None).frames;
         assert!(all.len() > 1);
+        assert_eq!(all.iter().map(|f| f.delay_ms).sum::<u32>(), 180);
         assert!(all.windows(2).all(|p| p[0].id != p[1].id && p[0].pixels_id() == p[1].pixels_id()));
         let merged = static_record(true, None).frames;
         assert_eq!(merged.len(), 1);
-        assert!(merged[0].delay_ms >= 180);
+        assert_eq!(merged[0].delay_ms, 180);
     }
 
     #[test]
@@ -552,7 +604,7 @@ mod tests {
             assert!(!result.dropped);
             let path = result.direct.unwrap().unwrap();
             let info = crate::import::probe_video(&path.to_string_lossy()).unwrap();
-            assert!(info.duration_ms >= 180);
+            assert_eq!(info.duration_ms, 180);
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -564,8 +616,7 @@ mod tests {
         let path = dir.join("long.mp4");
         let stream =
             Mp4Stream::start_with(&path, (4, 4), 50, 80, true, crate::h264::Encoder::Cpu, CaptureFormat::Rgb24)?;
-        let limit = crate::settings::Settings::default().recording_limit_ms(true);
-        let rec = start_static(true, Some(stream), limit);
+        let rec = start_static(true, Some(stream), timer_ms(None)?);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(62) && rec.status().recording {
             std::thread::sleep(Duration::from_millis(50));
@@ -616,7 +667,7 @@ mod tests {
             region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: false,
-            max_ms: Some(600),
+            timer_ms: Some(600),
             direct_only: false,
             max_bytes: 1, // 첫 프레임에서 바로 한도
             cursor: CursorOptions {
@@ -632,7 +683,7 @@ mod tests {
             drop_frames_after_limit: true,
         };
         let rec = Recorder::spawn(FakeScreen(0), opts, |_| {}).unwrap();
-        // 최대 녹화 시간으로 스스로 멈출 때까지 기다린다
+        // 타이머가 끝나 스스로 멈출 때까지 기다린다
         let t = Instant::now();
         while rec.status().recording && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
@@ -665,7 +716,7 @@ mod tests {
             region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: false,
-            max_ms: None,
+            timer_ms: None,
             direct_only: false,
             max_bytes: usize::MAX,
             cursor: CursorOptions {

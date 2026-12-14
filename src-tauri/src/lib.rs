@@ -364,7 +364,11 @@ fn finish_area_selection(app: AppHandle, window: WebviewWindow, rect: Option<Rec
     Ok(())
 }
 
-fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encoder)>) -> CmdResult<()> {
+fn start_recording(
+    app: &AppHandle,
+    prepared: Option<(Rect, u32, u8, h264::Encoder)>,
+    timer_ms: Option<u64>,
+) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     if slot.is_some() {
@@ -372,7 +376,7 @@ fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encod
     }
     // 앞 녹화를 마무리하는 중에는 시작하지 않는다. 이때는 녹화 틀이 아직 보여서, 끝내려고 단축키를
     // 연달아 두 번 누르면 새 녹화가 시작되고, 곧 녹화 틀이 숨겨진 뒤에도 그 녹화가 보이지 않게 계속됐다.
-    if state.finishing.load(Ordering::SeqCst) {
+    if state.finishing.load(Ordering::SeqCst) || !recorder_window(app)?.is_visible().map_err(err)? {
         return Ok(());
     }
     let region = capture_rect(app)?;
@@ -391,13 +395,7 @@ fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encod
     }
     let s = state.settings.lock().clone();
     let encoder = if let Some((rect, fps, quality, encoder)) = prepared {
-        if rect != region
-            || fps != s.fps
-            || quality != s.rec_direct_save_quality
-            || !s.rec_direct_save
-            || !s.mp4_gpu
-            || !recorder_window(app)?.is_visible().map_err(err)?
-        {
+        if rect != region || fps != s.fps || quality != s.rec_direct_save_quality || !s.rec_direct_save || !s.mp4_gpu {
             return Err("준비 중에 녹화 영역이나 설정이 바뀌었습니다. 다시 시작해 주세요".into());
         }
         encoder
@@ -437,7 +435,7 @@ fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encod
         region,
         fps: s.fps.clamp(1, 100),
         skip_same_frame: s.skip_same_frame,
-        max_ms: s.recording_limit_ms(direct.is_some()),
+        timer_ms,
         direct,
         direct_only: s.rec_direct_only,
         audio,
@@ -456,7 +454,7 @@ fn start_recording(app: &AppHandle, prepared: Option<(Rect, u32, u8, h264::Encod
     let rec = Recorder::start(opts, move |status: RecStatus| {
         let _ = handle.emit("rec-status", &status);
         if !status.recording {
-            // 최대 시간·오류로 스스로 멈춘 경우. 녹화 스레드 안이라 join할 수 없어서 다른 스레드에서 정리한다.
+            // 타이머·오류로 스스로 멈춘 경우. 녹화 스레드 안이라 join할 수 없어서 다른 스레드에서 정리한다.
             let h = handle.clone();
             std::thread::spawn(move || finish_recording(&h));
         }
@@ -531,6 +529,7 @@ fn finish_recording(app: &AppHandle) {
             paused: false,
             frames: frames.len(),
             elapsed_ms: 0,
+            timer_ms: None,
             memory_mb: 0,
             space_warning: None,
             stop_reason: reason,
@@ -590,7 +589,8 @@ fn show_editor(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn rec_start(app: AppHandle) -> CmdResult<()> {
+async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
+    let timer_ms = recorder::timer_ms(timer_sec).map_err(err)?;
     let state = app.state::<AppState>();
     if state.preparing.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -615,7 +615,7 @@ async fn rec_start(app: AppHandle) -> CmdResult<()> {
     let handle = app.clone();
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     app.run_on_main_thread(move || {
-        let _ = tx.try_send(start_recording(&handle, prepared));
+        let _ = tx.try_send(start_recording(&handle, prepared, timer_ms));
     })
     .map_err(err)?;
     rx.recv().await.ok_or_else(|| "녹화 시작 결과를 받지 못했습니다".to_string())?
@@ -855,15 +855,9 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         if recording {
             let h = app.clone();
             std::thread::spawn(move || finish_recording(&h));
-        } else if state.preparing.load(Ordering::SeqCst) {
-            return;
-        } else if visible && {
-            let s = state.settings.lock();
-            s.rec_countdown_sec > 0 || (s.rec_direct_save && s.mp4_gpu)
-        } {
+        } else if visible && !state.preparing.load(Ordering::SeqCst) && !state.finishing.load(Ordering::SeqCst) {
+            // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
             let _ = app.emit("rec-start-request", ());
-        } else if let Err(e) = start_recording(app, None) {
-            let _ = app.emit("notice", e);
         }
     } else if Some(*sc) == pause
         && let Some(r) = state.recorder.lock().as_ref()

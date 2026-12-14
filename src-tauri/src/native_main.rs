@@ -43,6 +43,46 @@ const CLOSE: usize = 104;
 const REFRESH: usize = 105;
 const ACTION: u32 = WM_APP + 1;
 const RATES: [u32; 5] = [15, 24, 30, 50, 60];
+const TIMERS: [(&str, u32); 10] = [
+    ("10초", 10),
+    ("30초", 30),
+    ("1분", 60),
+    ("3분", 180),
+    ("5분", 300),
+    ("10분", 600),
+    ("15분", 900),
+    ("30분", 1800),
+    ("1시간", 3600),
+    ("2시간", 7200),
+];
+
+fn parse_timer(text: &str) -> Result<Option<u64>> {
+    let text = text.trim();
+    if text == "무제한" {
+        return Ok(None);
+    }
+    if let Some(&(_, sec)) = TIMERS.iter().find(|(name, _)| *name == text) {
+        return recorder::timer_ms(Some(sec));
+    }
+    let fields: Vec<_> = text.split(':').collect();
+    let invalid = || anyhow!("녹화 타이머를 목록에서 고르거나 0:05:00처럼 시:분:초로 입력해 주세요.");
+    let (h, m, s) = match fields.as_slice() {
+        [m, s] => ("0", *m, *s),
+        [h, m, s] => (*h, *m, *s),
+        _ => return Err(invalid()),
+    };
+    let number = |v: &str| {
+        if v.len() > 2 || !v.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        v.parse::<u32>().map_err(|_| invalid())
+    };
+    let (h, m, s) = (number(h)?, number(m)?, number(s)?);
+    if m > 59 || s > 59 {
+        return Err(invalid());
+    }
+    recorder::timer_ms(Some(h * 3600 + m * 60 + s))
+}
 
 #[derive(Default)]
 struct Control {
@@ -52,11 +92,13 @@ struct Control {
 }
 
 struct Job {
+    timer_ms: Option<u64>,
     control: Arc<Control>,
     worker: JoinHandle<Result<String>>,
 }
 
 struct Options {
+    timer_ms: Option<u64>,
     region: Rect,
     fps: u32,
     sound: bool,
@@ -94,7 +136,7 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         region: r,
         fps: opt.fps,
         skip_same_frame: true,
-        max_ms: s.recording_limit_ms(true),
+        timer_ms: opt.timer_ms,
         max_bytes: s.max_edit_bytes(),
         direct_only: true,
         direct: Some(stream),
@@ -149,6 +191,7 @@ struct Panel {
     display: HWND,
     refresh: HWND,
     rate: HWND,
+    timer: HWND,
     cursor: HWND,
     sound: HWND,
     gpu: HWND,
@@ -278,15 +321,16 @@ impl Panel {
             let cursor = check("커서 표시", 20, 135, settings.capture_cursor)?;
             let sound = check("PC 소리 녹음", 164, 156, false)?;
             let gpu = check("GPU 우선 사용", 336, 175, settings.mp4_gpu)?;
-            let limit = match settings.recording_limit_ms(true) {
-                Some(ms) => format!("최대 {}초", ms / 1000),
-                None => "시간 제한 없음".to_string(),
-            };
-            label(
-                &format!("MP4만 저장  ·  {limit}  ·  품질 {}  ·  편집용 프레임 없음", settings.rec_direct_save_quality),
-                129,
-                24,
-            )?;
+            child(w!("STATIC"), "녹화 타이머", 0, WINDOW_STYLE(0), 20, 128, 86, 24)?;
+            let edit_combo = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32);
+            let timer = child(w!("COMBOBOX"), "", 0, edit_combo, 110, 124, 116, 285)?;
+            add_item(timer, "무제한");
+            for (label, _) in TIMERS {
+                add_item(timer, label);
+            }
+            send(timer, CB_SETCURSEL, 0, 0);
+            let info = format!("시:분:초 직접 입력 가능  ·  MP4만 저장  ·  품질 {}", settings.rec_direct_save_quality);
+            child(w!("STATIC"), &info, 0, WINDOW_STYLE(0), 236, 128, 290, 24)?;
             label(&format!("저장 폴더  {}", settings.output_dir), 158, 48)?;
             let start = button("녹화 시작", START, 20, 162)?;
             let pause = button("일시정지", PAUSE, 190, 160)?;
@@ -302,6 +346,7 @@ impl Panel {
                 display,
                 refresh,
                 rate,
+                timer,
                 cursor,
                 sound,
                 gpu,
@@ -347,7 +392,7 @@ impl Panel {
 
     fn buttons(&self) {
         let idle = self.job.is_none();
-        for hwnd in [self.display, self.rate, self.refresh, self.sound, self.gpu, self.cursor] {
+        for hwnd in [self.display, self.rate, self.timer, self.refresh, self.sound, self.gpu, self.cursor] {
             enabled(hwnd, idle);
         }
         enabled(self.start, idle && !self.monitors.is_empty());
@@ -362,7 +407,13 @@ impl Panel {
         let index = send(self.display, CB_GETCURSEL, 0, 0) as usize;
         let rate = send(self.rate, CB_GETCURSEL, 0, 0) as usize;
         let checked = |h| send(h, BM_GETCHECK, 0, 0) == 1;
+        let mut text = [0u16; 32];
+        let len = unsafe { GetWindowTextW(self.timer, &mut text) } as usize;
+        if len >= text.len() - 1 {
+            bail!("녹화 타이머는 시:분:초로 입력해 주세요.");
+        }
         Ok(Options {
+            timer_ms: parse_timer(&String::from_utf16_lossy(&text[..len]))?,
             region: *self.monitors.get(index).ok_or_else(|| anyhow!("녹화할 모니터를 선택해 주세요."))?,
             fps: *RATES.get(rate).ok_or_else(|| anyhow!("초당 프레임 수를 선택해 주세요."))?,
             sound: checked(self.sound),
@@ -373,6 +424,7 @@ impl Panel {
 
     fn start(&mut self) -> Result<()> {
         let options = self.options()?;
+        let timer_ms = options.timer_ms;
         // 녹화 버튼과 상태가 영상에 찍히는 일을 막는다.
         unsafe {
             let mut affinity = 0;
@@ -387,7 +439,7 @@ impl Panel {
         let settings = self.settings.clone();
         let worker =
             thread::Builder::new().name("opencam-native".into()).spawn(move || record(settings, options, &copy))?;
-        self.job = Some(Job { control, worker });
+        self.job = Some(Job { timer_ms, control, worker });
         self.idle_space = None;
         set_text(self.message, "녹화 준비 중…");
         self.buttons();
@@ -437,6 +489,9 @@ impl Panel {
             return true;
         };
         if job.worker.is_finished() {
+            if job.control.status.lock().unwrap().is_some() {
+                send(self.timer, CB_SETCURSEL, 0, 0);
+            }
             let result =
                 self.job.take().unwrap().worker.join().unwrap_or_else(|_| Err(anyhow!("녹화가 중단되었습니다.")));
             self.buttons();
@@ -458,11 +513,13 @@ impl Panel {
             && let Some((ms, enc, warning)) = status
         {
             let label = if job.control.pause.load(SeqCst) { "일시정지" } else { "녹화 중" };
+            let (kind, sec) = match job.timer_ms {
+                Some(end) => ("남은 시간", end.saturating_sub(ms).div_ceil(1000)),
+                None => ("녹화 시간", ms / 1000),
+            };
             enabled(self.pause, true);
-            set_text(
-                self.message,
-                &format!("{label}   {:02}:{:02}:{:02}   ·   {enc}", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60),
-            );
+            let clock = format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60);
+            set_text(self.message, &format!("{label}   {kind} {clock}   ·   {enc}"));
             self.show_space(warning);
         }
         true
@@ -528,6 +585,17 @@ mod native_tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
     #[test]
+    fn timer_choices_and_custom_times() {
+        assert_eq!(parse_timer("무제한").unwrap(), None);
+        assert_eq!(parse_timer("5분").unwrap(), Some(300_000));
+        assert_eq!(parse_timer("05:00").unwrap(), Some(300_000));
+        assert_eq!(parse_timer("1:02:03").unwrap(), Some(3_723_000));
+        for text in ["", "0:00", "60:00", "0:60", "1:2:", "+1:1", "100:00:00"] {
+            assert!(parse_timer(text).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "Win32 창을 만들 수 있는 환경에서만 실행"]
     fn controls_handle_pause_and_close_without_recording_the_desktop() {
         let mut panel = Panel::create(Settings::default()).unwrap();
@@ -540,6 +608,13 @@ mod native_tests {
         assert!(enabled(panel.start) && !enabled(panel.stop));
         assert!(!panel.options().unwrap().sound);
         assert_eq!(panel.options().unwrap().region, left);
+        assert_eq!(panel.options().unwrap().timer_ms, None);
+        send(panel.timer, CB_SETCURSEL, 5, 0);
+        assert_eq!(panel.options().unwrap().timer_ms, Some(300_000));
+        set_text(panel.timer, "0:60");
+        assert!(panel.options().is_err());
+        set_text(panel.timer, "0:01:30");
+        assert_eq!(panel.options().unwrap().timer_ms, Some(90_000));
         send(panel.display, CB_SETCURSEL, 1, 0);
         send(panel.rate, CB_SETCURSEL, 2, 0);
         send(panel.gpu, BM_SETCHECK, 1, 0);
@@ -554,15 +629,16 @@ mod native_tests {
             }
             Ok("저장 완료".to_owned())
         });
-        panel.job = Some(Job { control: control.clone(), worker });
+        panel.job = Some(Job { timer_ms: opt.timer_ms, control: control.clone(), worker });
         panel.buttons();
         assert!(!enabled(panel.start) && enabled(panel.stop) && !enabled(panel.pause));
+        assert!(!enabled(panel.timer));
         let warning = storage::Warning { urgent: true, message: "저장 공간 매우 부족".to_owned() };
         *control.status.lock().unwrap() = Some((3456, "libx264", Some(warning)));
         assert!(panel.tick() && enabled(panel.pause));
         let mut text = [0u16; 100];
         let n = unsafe { GetWindowTextW(panel.message, &mut text) };
-        assert!(String::from_utf16_lossy(&text[..n as usize]).contains("00:00:03"));
+        assert!(String::from_utf16_lossy(&text[..n as usize]).contains("남은 시간 00:01:27"));
         let n = unsafe { GetWindowTextW(panel.space_label, &mut text) };
         assert!(String::from_utf16_lossy(&text[..n as usize]).contains("저장 공간 매우 부족"));
         *control.status.lock().unwrap() = Some((4567, "libx264", None));
@@ -583,5 +659,7 @@ mod native_tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(panel.job.is_none());
+        assert!(enabled(panel.timer));
+        assert_eq!(panel.options().unwrap().timer_ms, None);
     }
 }

@@ -34,8 +34,6 @@ export interface Settings {
   leftClickColor: number;
   rightClickColor: number;
   skipSameFrame: boolean;
-  maxRecSec: number;
-  recNoTimeLimit: boolean;
   recGlobalSnapshotHotkey: boolean;
   useMagnifier: boolean;
   useSemiTransparency: boolean;
@@ -56,7 +54,6 @@ export interface Settings {
   recDirectSaveQuality: number;
   recDirectSaveOpenFolder: boolean;
   recDirectSaveDropFrames: boolean;
-  recDirectSaveNoTimeLimit: boolean;
   recCountdownSec: number;
 
   enableUndo: boolean;
@@ -128,6 +125,7 @@ export interface RecStatus {
   paused: boolean;
   frames: number;
   elapsedMs: number;
+  timerMs: number | null;
   memoryMb: number;
   spaceWarning: SpaceWarning | null;
   stopReason: string | null;
@@ -409,7 +407,7 @@ export const api = {
   captureWindowBounds: (id: string, pid: number) => invoke<{ rect: Rect; activated: boolean }>("capture_window_bounds", { id, pid }),
   beginAreaSelection: () => invoke<void>("begin_area_selection"),
   finishAreaSelection: (rect: Rect | null) => invoke<void>("finish_area_selection", { rect }),
-  recStart: () => invoke<void>("rec_start"),
+  recStart: (timerSec: number | null) => invoke<void>("rec_start", { timerSec }),
   recStop: () => invoke<void>("rec_stop"),
   recPause: () => invoke<boolean>("rec_pause"),
   recStatus: () => invoke<RecStatus | null>("rec_status"),
