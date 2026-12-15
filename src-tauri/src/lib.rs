@@ -1077,7 +1077,7 @@ fn default_save_path(state: State<AppState>, ext: String) -> String {
 }
 
 #[tauri::command(async)]
-fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<String> {
+fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<(String, bool)> {
     let cur = PathBuf::from(&current);
     let mut d = app.dialog().file().add_filter(ext.to_uppercase(), &[&ext]);
     if let Some(dir) = cur.parent() {
@@ -1086,7 +1086,8 @@ fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<String
     if let Some(name) = cur.file_name() {
         d = d.set_file_name(name.to_string_lossy());
     }
-    d.blocking_save_file()?.into_path().ok().map(|p| p.to_string_lossy().into_owned())
+    let path = d.blocking_save_file()?.into_path().ok()?;
+    Some((path.to_string_lossy().into_owned(), path.is_file()))
 }
 
 #[tauri::command(async)]
@@ -1168,12 +1169,18 @@ async fn export_conflicts(app: AppHandle, opts: ExportOptions, path: String, fmt
 
 /// 저장한 파일 목록과 전체 크기를 돌려준다.
 #[tauri::command]
-async fn export_project(app: AppHandle, opts: ExportOptions, path: String, fmt: SettingOverrides) -> CmdResult<ExportResult> {
+async fn export_project(
+    app: AppHandle,
+    opts: ExportOptions,
+    path: String,
+    fmt: SettingOverrides,
+    confirmed: export::Overwrites,
+) -> CmdResult<ExportResult> {
     let (frames, s, revision) = snapshot(&app, fmt);
     let h = app.clone();
     export::set_cancel(false);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        export::export(&frames, Path::new(&path), &opts, &s, &|progress, msg| {
+        export::export_checked(&frames, Path::new(&path), &opts, &s, Some(&confirmed), &|progress, msg| {
             let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
         })
     })
@@ -1195,12 +1202,13 @@ async fn export_project_fit(
     fit: export::FitOptions,
     path: String,
     fmt: SettingOverrides,
+    confirmed: export::Overwrites,
 ) -> CmdResult<ExportResult> {
     let (frames, s, revision) = snapshot(&app, fmt);
     let h = app.clone();
     export::set_cancel(false);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, &|progress, msg| {
+        export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, Some(&confirmed), &|progress, msg| {
             let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
         })
     })
@@ -1827,7 +1835,7 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
 fn save_frame_image(state: State<AppState>, index: usize, path: String) -> CmdResult<()> {
     let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
     let q = state.settings.lock().jpg_export_quality;
-    export::write_files(&[PathBuf::from(path)], || Ok(()), |_, p| write_image(p, f.width, f.height, &f.rgba(), q))
+    export::write_files(&[PathBuf::from(path)], None, || Ok(()), |_, p| write_image(p, f.width, f.height, &f.rgba(), q))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -1835,7 +1843,7 @@ fn save_frame_image(state: State<AppState>, index: usize, path: String) -> CmdRe
 #[serde(untagged)]
 enum FrameExport {
     Saved(usize),
-    Confirm { prefix: String, conflicts: usize },
+    Confirm { prefix: String, conflicts: Vec<PathBuf> },
 }
 
 /// 고른 프레임들을 이미지로 저장한다. 같은 이름이 있으면 실제 이름과 겹치는 파일 수를 먼저 알린다.
@@ -1846,7 +1854,7 @@ async fn export_frames(
     dir: String,
     prefix: String,
     format: String,
-    overwrite: Option<bool>,
+    confirmed: Option<export::Overwrites>,
 ) -> CmdResult<FrameExport> {
     let (frames, q) = {
         let state = app.state::<AppState>();
@@ -1857,8 +1865,7 @@ async fn export_frames(
         (frames, q)
     };
     let ext = if matches!(format.as_str(), "jpg" | "bmp" | "webp") { format } else { "png".into() };
-    let overwrite = overwrite.unwrap_or(false);
-    let prefix = if overwrite {
+    let prefix = if confirmed.is_some() {
         // 확인하는 사이에 시간이 바뀌어도 이미 보여 준 이름을 그대로 쓴다.
         export::file_name_from_rule(&prefix.replace('%', "%%"))
     } else {
@@ -1867,14 +1874,16 @@ async fn export_frames(
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<FrameExport> {
         let dir = PathBuf::from(dir);
         let paths: Vec<_> = (1..=frames.len()).map(|n| dir.join(format!("{prefix}_{n:04}.{ext}"))).collect();
-        if !overwrite {
-            let conflicts = paths.iter().filter(|p| p.exists()).count();
-            if conflicts > 0 {
+        if confirmed.is_none() {
+            let conflicts: Vec<_> = paths.iter().filter(|p| p.exists()).cloned().collect();
+            if !conflicts.is_empty() {
                 return Ok(FrameExport::Confirm { prefix, conflicts });
             }
         }
+        let confirmed = confirmed.unwrap_or_default();
         export::write_files(
             &paths,
+            Some(&confirmed),
             || Ok(()),
             |i, path| {
                 let f = &frames[i];
@@ -1932,7 +1941,7 @@ fn readme_text() -> CmdResult<String> {
 fn write_readme(path: Option<PathBuf>) -> CmdResult<bool> {
     let Some(path) = path else { return Ok(false) };
     let text = readme_text()?;
-    export::write_files(&[path], || Ok(()), |_, tmp| Ok(std::fs::write(tmp, &text)?))
+    export::write_files(&[path], None, || Ok(()), |_, tmp| Ok(std::fs::write(tmp, &text)?))
         .map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
     Ok(true)
 }
@@ -2655,7 +2664,7 @@ mod tests {
         let pixels = [5, 20, 90, 0].repeat(16 * 16);
         for ext in ["png", "jpg", "bmp", "webp"] {
             let path = dir.join(format!("시험 그림_0001.{ext}"));
-            export::write_files(std::slice::from_ref(&path), || Ok(()), |_, p| write_image(p, 16, 16, &pixels, 95))
+            export::write_files(std::slice::from_ref(&path), None, || Ok(()), |_, p| write_image(p, 16, 16, &pixels, 95))
                 .unwrap();
             let image = image::open(path).unwrap().into_rgba8();
             assert_eq!(image.dimensions(), (16, 16));

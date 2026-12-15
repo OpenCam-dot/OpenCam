@@ -1289,6 +1289,7 @@ export default function Editor() {
       {dialog === "exportFrames" && settings && (
         <ExportFramesDialog
           count={target.length}
+          busy={busy}
           settings={settings}
           onClose={() => setDialog(null)}
           onExport={async (dir, prefix, format, openAfter) => {
@@ -1298,15 +1299,16 @@ export default function Editor() {
             try {
               let n = await api.exportFrames(target, dir, prefix, format);
               if (typeof n !== "number") {
-                if (!(await confirmAsk(`같은 이름의 파일이 ${n.conflicts}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
-                n = await api.exportFrames(target, dir, n.prefix, format, true);
+                if (!(await confirmAsk(`같은 이름의 파일이 ${n.conflicts.length}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
+                n = await api.exportFrames(target, dir, n.prefix, format, n.conflicts);
               }
               if (typeof n !== "number") return;
               setDialog(null);
               showToast(`${n}장을 내보냈습니다`);
               if (openAfter) await api.revealFile(dir);
             } catch (e) {
-              showToast(errText(e));
+              // 원본을 복원할 수 없을 때 안내하는 폴더를 읽고 복사할 수 있게 한다.
+              await alertAsk(errText(e));
             } finally {
               setBusy(false);
               setBusyText("처리 중…");

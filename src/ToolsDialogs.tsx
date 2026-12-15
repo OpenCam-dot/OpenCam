@@ -467,11 +467,13 @@ export function ManageDialog({
 
 export function ExportFramesDialog({
   count,
+  busy,
   settings,
   onClose,
   onExport,
 }: {
   count: number;
+  busy: boolean;
   settings: Settings;
   onClose: () => void;
   onExport: (dir: string, prefix: string, format: string, openAfter: boolean) => void;
@@ -480,6 +482,13 @@ export function ExportFramesDialog({
   const [prefix, setPrefix] = useState("frame_%Y%m%d_%H%M%S");
   const [format, setFormat] = useState("png");
   const [openAfter, setOpenAfter] = useState(true);
+  if (busy) {
+    return (
+      <Modal title="프레임 내보내기" onClose={() => {}} cancelOnly>
+        <p role="status">이미지 {count}장을 내보내는 중…</p>
+      </Modal>
+    );
+  }
   return (
     <Modal title="프레임 내보내기" onClose={onClose} okText="내보내기" okDisabled={!dir} onOk={() => onExport(dir, prefix, format, openAfter)} wide>
       <p className="hint">{count}장을 이미지 파일로 저장합니다 (이름_0001, 이름_0002 …).</p>

@@ -428,15 +428,15 @@ export const api = {
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),
   trimBounds: () => invoke<[number, number, number, number] | null>("trim_bounds"),
   defaultSavePath: (ext: string) => invoke<string>("default_save_path", { ext }),
-  pickSavePath: (current: string, ext: string) => invoke<string | null>("pick_save_path", { current, ext }),
+  pickSavePath: (current: string, ext: string) => invoke<[path: string, existed: boolean] | null>("pick_save_path", { current, ext }),
   pickFolder: (current: string) => invoke<string | null>("pick_folder", { current }),
   // fmt: 이번 저장에만 쓰는 설정 값(저장 창의 형식별 옵션). 설정 파일은 바꾸지 않는다.
   exportConflicts: (opts: ExportOptions, path: string, fmt?: Partial<Settings>) =>
     invoke<string[]>("export_conflicts", { opts, path, fmt }),
-  exportProject: (opts: ExportOptions, path: string, fmt?: Partial<Settings>) =>
-    invoke<ExportResult>("export_project", { opts, path, fmt }),
-  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt?: Partial<Settings>) =>
-    invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt }),
+  exportProject: (opts: ExportOptions, path: string, fmt: Partial<Settings>, confirmed: string[]) =>
+    invoke<ExportResult>("export_project", { opts, path, fmt, confirmed }),
+  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt: Partial<Settings>, confirmed: string[]) =>
+    invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt, confirmed }),
   estimateSize: (opts: ExportOptions, fmt?: Partial<Settings>) => invoke<number>("estimate_size", { opts, fmt }),
   /** 진행 중인 저장을 멈춘다 */
   cancelExport: () => invoke<void>("cancel_export"),
@@ -481,8 +481,8 @@ export const api = {
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
   saveFrameImage: (index: number, path: string) => invoke<void>("save_frame_image", { index, path }),
-  exportFrames: (indices: number[], dir: string, prefix: string, format: string, overwrite = false) =>
-    invoke<number | { prefix: string; conflicts: number }>("export_frames", { indices, dir, prefix, format, overwrite }),
+  exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: string[]) =>
+    invoke<number | { prefix: string; conflicts: string[] }>("export_frames", { indices, dir, prefix, format, confirmed }),
   pickSaveFile: (current: string, filters: FileFilter[]) => invoke<string | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
   readmeText: () => invoke<string>("readme_text"),

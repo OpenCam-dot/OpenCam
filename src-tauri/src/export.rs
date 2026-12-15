@@ -13,6 +13,9 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+/// 저장 창에서 덮어쓰기를 확인한 실제 파일 이름. 연속 이미지의 번호까지 포함한다.
+pub type Overwrites = std::collections::HashSet<PathBuf>;
+
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -218,6 +221,7 @@ pub fn export_fit(
     opt: &ExportOptions,
     fit: &FitOptions,
     s: &Settings,
+    confirmed: Option<&Overwrites>,
     progress: Progress,
 ) -> Result<(Vec<PathBuf>, FitInfo)> {
     if !matches!(opt.format, Format::Gif | Format::Webp) {
@@ -226,6 +230,8 @@ pub fn export_fit(
     if frames.is_empty() {
         bail!("저장할 프레임이 없습니다");
     }
+    // 여러 번 저장해 보는 동안에도 사용자가 고른 원본은 바뀔 수 있다.
+    let before = file_state(path)?.as_ref().map(FileState::of);
     // 무손실 WebP의 "화질"은 압축에 들이는 수고라서 100이 가장 작다. 낮추면 오히려 커지므로 화질은 건드리지 않는다.
     let lossless = opt.format == Format::Webp && s.webp_lossless;
     let fit = &FitOptions { allow_quality: fit.allow_quality && !lossless, ..fit.clone() };
@@ -350,7 +356,11 @@ pub fn export_fit(
         };
         // 다른 드라이브로 옮길 때도 새 파일에만 복사한다. 복사 도중 용량이 부족해도 원본은 그대로다.
         let paths = vec![path.to_path_buf()];
-        write_files(&paths, check_cancel, |_, pending| {
+        let check = || {
+            check_cancel()?;
+            check_unchanged(path, before).map(|_| ())
+        };
+        write_files(&paths, confirmed, check, |_, pending| {
             if std::fs::rename(&temp, pending).is_err() {
                 std::fs::copy(&temp, pending)?;
             }
@@ -513,20 +523,34 @@ fn draw_progress(px: &mut [u8], w: u32, h: u32, pos: f32, s: &Settings) {
 }
 
 pub fn export(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings, progress: Progress) -> Result<Vec<PathBuf>> {
+    export_checked(frames, path, opt, s, None, progress)
+}
+
+pub fn export_checked(
+    frames: &[Frame],
+    path: &Path,
+    opt: &ExportOptions,
+    s: &Settings,
+    confirmed: Option<&Overwrites>,
+    progress: Progress,
+) -> Result<Vec<PathBuf>> {
     if frames.is_empty() {
         bail!("저장할 프레임이 없습니다");
     }
     progress(0.0, "준비 중");
-    let frames = prepare(frames, opt, s);
     if opt.format == Format::Png {
-        return png_sequence(&frames, path, progress);
+        let frames = prepare(frames, opt, s);
+        return png_sequence(&frames, path, confirmed, progress, check_cancel);
     }
     let paths = vec![path.to_path_buf()];
-    write_files(&paths, check_cancel, |_, tmp| match opt.format {
-        Format::Gif => gif_direct(&frames, tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress),
-        Format::Webp => webp(&frames, tmp, opt.quality, s, progress),
-        Format::Apng => apng(&frames, tmp, s, progress),
-        _ => video(&frames, tmp, opt.format, opt.quality, s, progress),
+    write_files(&paths, confirmed, check_cancel, |_, tmp| {
+        let frames = prepare(frames, opt, s);
+        match opt.format {
+            Format::Gif => gif_direct(&frames, tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress),
+            Format::Webp => webp(&frames, tmp, opt.quality, s, progress),
+            Format::Apng => apng(&frames, tmp, s, progress),
+            _ => video(&frames, tmp, opt.format, opt.quality, s, progress),
+        }
     })?;
     Ok(paths)
 }
@@ -1778,19 +1802,16 @@ pub fn planned_paths(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Set
     png_sequence_paths(path, prepare(frames, &opt, s).len())
 }
 
-fn png_sequence(frames: &[Frame], path: &Path, progress: Progress) -> Result<Vec<PathBuf>> {
-    png_sequence_with(frames, path, progress, check_cancel)
-}
-
-fn png_sequence_with(
+fn png_sequence(
     frames: &[Frame],
     path: &Path,
+    confirmed: Option<&Overwrites>,
     progress: Progress,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<Vec<PathBuf>> {
     let paths = png_sequence_paths(path, frames.len());
     let done = std::sync::atomic::AtomicUsize::new(0);
-    write_files(&paths, &check, |i, temp| {
+    write_files(&paths, confirmed, &check, |i, temp| {
         let f = &frames[i];
         write_png(temp, f.width, f.height, &f.rgba())?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1819,6 +1840,7 @@ fn create_temp_dir(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
 /// 교체 도중에 잠긴 파일을 만나거나 취소하면 앞의 파일도 되돌린다.
 pub(crate) fn write_files(
     paths: &[PathBuf],
+    confirmed: Option<&Overwrites>,
     check: impl Fn() -> Result<()> + Sync,
     write: impl Fn(usize, &Path) -> Result<()> + Sync,
 ) -> Result<()> {
@@ -1826,6 +1848,13 @@ pub(crate) fn write_files(
     let Some(first) = paths.first() else { return Ok(()) };
     let dir = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
+    // 직접 고른 파일과 내부 작업은 쓰기 시작할 때 있던 파일만 교체할 수 있다.
+    // 사용자가 확인한 목록이 있으면 그 밖의 이름은 무조건 새 파일로만 만든다.
+    let mut originals = Vec::with_capacity(paths.len());
+    for path in paths {
+        let replace = confirmed.is_none_or(|names| names.contains(path));
+        originals.push(if replace { file_state(path)?.map(|m| FileState::of(&m)) } else { None });
+    }
     let stage = create_temp_dir(dir, ".opencam_saving")?;
     let mut keep = false;
     let result = (|| {
@@ -1847,18 +1876,19 @@ pub(crate) fn write_files(
         // 동시에 같은 이름으로 내보내도 복원할 때 서로의 파일이 섞이지 않게 한다.
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
-        let mut originals = Vec::with_capacity(paths.len());
+        let mut backups = Vec::with_capacity(paths.len());
         let result: Result<()> = temps.iter().zip(paths).try_for_each(|(src, dst)| {
             check()?;
-            let backup = replace_file(src, dst, &stage, originals.len() + 1 < paths.len())
+            let index = backups.len();
+            let backup = replace_file(src, dst, &stage, index + 1 < paths.len(), originals[index])
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
-            originals.push(backup);
+            backups.push(backup);
             Ok(())
         });
         if let Err(error) = result {
             // 실제로 교체한 파일까지만 역순으로 되돌린다. 한 곳이 잠겨도 나머지는 계속 복원한다.
             let mut failed = None;
-            for (path, old) in paths.iter().zip(originals).rev() {
+            for (path, old) in paths.iter().zip(backups).rev() {
                 let restore = match old {
                     Some(old) => fs::rename(old, path),
                     None => fs::remove_file(path),
@@ -1881,12 +1911,90 @@ pub(crate) fn write_files(
     result
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FileState {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileState {
+    fn of(m: &std::fs::Metadata) -> Self {
+        Self { len: m.len(), modified: m.modified().ok(), created: m.created().ok() }
+    }
+}
+
+fn file_state(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("{}을 확인할 수 없습니다", path.display())),
+    }
+}
+
+fn check_unchanged(path: &Path, before: Option<FileState>) -> Result<Option<std::fs::Metadata>> {
+    let current = file_state(path)?;
+    if current.as_ref().map(FileState::of) != before {
+        bail!("저장 중에 원본이 바뀌었습니다. 파일을 확인하고 다시 저장해 주세요");
+    }
+    Ok(current)
+}
+
+/// 새 이름을 검사하고 옮기는 사이에 다른 프로그램이 만든 파일도 보호한다.
+fn move_new(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
+        // 임시 폴더 이름까지 붙이면 일반 Windows 경로의 길이 한도를 넘을 수 있다.
+        let name = |p: &Path| -> Result<HSTRING> {
+            use std::ffi::OsString;
+            use std::path::{Component, Prefix};
+            if p.as_os_str().len() < 248 && p.is_absolute() {
+                return Ok(HSTRING::from(p.as_os_str()));
+            }
+            let full = std::path::absolute(p)?;
+            let mut parts = full.components();
+            let mut long = OsString::from(r"\\?\");
+            match parts.next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::Disk(_) => long.push(full),
+                    Prefix::UNC(server, share) => {
+                        long.push(r"UNC\");
+                        long.push(server);
+                        long.push(r"\");
+                        long.push(share);
+                        long.push(parts.as_path());
+                    }
+                    _ => long = full.into_os_string(),
+                },
+                _ => long = full.into_os_string(),
+            }
+            Ok(HSTRING::from(long.as_os_str()))
+        };
+        // MoveFileW는 목적지에 파일이 있으면 교체하지 않고 실패한다.
+        unsafe { MoveFileW(&name(src)?, &name(dst)?) }?;
+    }
+    #[cfg(not(windows))]
+    std::fs::hard_link(src, dst)?;
+    Ok(())
+}
+
 /// 마지막 파일은 교체에 성공하면 작업이 끝나므로 원본을 따로 보관할 필요가 없다.
-fn replace_file(src: &Path, dst: &Path, stage: &Path, needs_backup: bool) -> Result<Option<PathBuf>> {
+fn replace_file(
+    src: &Path,
+    dst: &Path,
+    stage: &Path,
+    needs_backup: bool,
+    before: Option<FileState>,
+) -> Result<Option<PathBuf>> {
     use std::fs;
-    let backup = match fs::symlink_metadata(dst) {
-        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
-        Ok(_) if needs_backup => {
+    if before.is_none() {
+        move_new(src, dst).context("같은 이름의 파일이 생겼거나 파일을 옮길 수 없습니다. 저장할 이름을 확인해 주세요")?;
+        return Ok(None);
+    }
+    let backup = match check_unchanged(dst, before)? {
+        Some(meta) if !meta.is_file() || meta.permissions().readonly() => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
+        Some(_) if needs_backup => {
             // 이름 변경을 막은 파일도 하드 링크는 생길 수 있다. 잠긴 동안은 그 링크도 지울 수 없다.
             #[cfg(windows)]
             let _can_replace = {
@@ -1901,9 +2009,7 @@ fn replace_file(src: &Path, dst: &Path, stage: &Path, needs_backup: bool) -> Res
             }
             Some(old)
         }
-        Ok(_) => None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+        _ => None,
     };
     // 원본 위에 직접 복사하면 용량 부족이나 쓰기 오류로 원본과 새 파일을 모두 잃을 수 있다.
     fs::rename(src, dst)?;
@@ -2329,19 +2435,19 @@ mod tests {
         let s = Settings::default();
         let dir = image_test_dir("fit_webp");
         let path = dir.join("fit.webp");
-        let (_, generous) = export_fit(&input, &path, &opt, &fit(u64::MAX), &s, &|_, _| {}).unwrap();
+        let (_, generous) = export_fit(&input, &path, &opt, &fit(u64::MAX), &s, None, &|_, _| {}).unwrap();
         assert!(generous.fitted && generous.quality == 100 && generous.resize_percent == 100 && path.exists());
         let largest = std::fs::metadata(&path).unwrap().len();
-        let (_, tiny) = export_fit(&input, &path, &opt, &fit(1), &s, &|_, _| {}).unwrap();
+        let (_, tiny) = export_fit(&input, &path, &opt, &fit(1), &s, None, &|_, _| {}).unwrap();
         let smallest = std::fs::metadata(&path).unwrap().len();
         assert!(!tiny.fitted && tiny.quality == 50 && tiny.resize_percent == 50 && path.exists());
         assert!(smallest < largest);
         let target = (largest + smallest) / 2;
-        let (_, medium) = export_fit(&input, &path, &opt, &fit(target), &s, &|_, _| {}).unwrap();
+        let (_, medium) = export_fit(&input, &path, &opt, &fit(target), &s, None, &|_, _| {}).unwrap();
         assert!(!medium.fitted || std::fs::metadata(&path).unwrap().len() <= target);
         // 무손실 WebP는 화질을 낮추면 오히려 커진다: 화질은 그대로 두고 크기만 줄인다
         let lossless = Settings { webp_lossless: true, ..Settings::default() };
-        let (_, kept) = export_fit(&input, &path, &opt, &fit(1), &lossless, &|_, _| {}).unwrap();
+        let (_, kept) = export_fit(&input, &path, &opt, &fit(1), &lossless, None, &|_, _| {}).unwrap();
         assert_eq!((kept.quality, kept.resize_percent), (opt.quality, 50));
         let prefix = format!("opencam_fit_{}_", std::process::id());
         assert!(!std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&prefix)));
@@ -2369,6 +2475,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let result = write_files(
             std::slice::from_ref(&path),
+            None,
             || {
                 if cancel.load(Ordering::SeqCst) {
                     bail!(CANCEL_MESSAGE);
@@ -2397,7 +2504,7 @@ mod tests {
         let input = frames(4, 100);
         let path = std::env::temp_dir().join(format!("opencam_fit_test_{}.gif", std::process::id()));
         let s = Settings::default();
-        let (_, info) = export_fit(&input, &path, &opts(Format::Gif), &fit(1_000_000), &s, &|_, _| {}).unwrap();
+        let (_, info) = export_fit(&input, &path, &opts(Format::Gif), &fit(1_000_000), &s, None, &|_, _| {}).unwrap();
         assert!(info.fitted && info.quality == 100 && path.exists());
         // 사용자가 낮춰 둔 값(화질 60, 20 FPS, 크기 50%)이 있어도 목표가 넉넉하면 가장 큰 값으로 저장한다
         let mut low = opts(Format::Gif);
@@ -2405,9 +2512,9 @@ mod tests {
         low.limit_fps = Some(20);
         low.skip_similar = Some(10);
         low.resize_percent = 50;
-        let (_, info) = export_fit(&input, &path, &low, &fit(1_000_000), &s, &|_, _| {}).unwrap();
+        let (_, info) = export_fit(&input, &path, &low, &fit(1_000_000), &s, None, &|_, _| {}).unwrap();
         assert_eq!((info.fitted, info.quality, info.limit_fps, info.resize_percent), (true, 100, None, 100));
-        assert!(export_fit(&input, &path, &opts(Format::Png), &fit(100), &s, &|_, _| {}).is_err());
+        assert!(export_fit(&input, &path, &opts(Format::Png), &fit(100), &s, None, &|_, _| {}).is_err());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3270,7 +3377,7 @@ mod tests {
         let (opt, s) = (opts(Format::Gif), Settings::default());
         assert!(export(&input, &path, &opt, &s, &|_, _| {}).is_err());
         assert_eq!(std::fs::read(&path)?, b"original");
-        assert!(export_fit(&input, &path, &opt, &fit(1000), &s, &|_, _| {}).is_err());
+        assert!(export_fit(&input, &path, &opt, &fit(1000), &s, None, &|_, _| {}).is_err());
         assert_eq!(std::fs::read(&path)?, b"original");
         assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
         drop(lock);
@@ -3331,12 +3438,111 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_names_can_be_replaced_including_fit_and_numbered_files() -> Result<()> {
+        let dir = image_test_dir("confirmed_only");
+        let input = frames(2, 100);
+        let s = Settings::default();
+        let path = dir.join("영상.gif");
+        let gif = opts(Format::Gif);
+        let none = Overwrites::new();
+        std::fs::write(&path, b"other")?;
+        assert!(export_checked(&input, &path, &gif, &s, Some(&none), &|_, _| {}).is_err());
+        assert!(export_fit(&input, &path, &gif, &fit(1_000_000), &s, Some(&none), &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path)?, b"other");
+        let paths = png_sequence_paths(&path, 2);
+        std::fs::write(&paths[0], b"first")?;
+        std::fs::write(&paths[1], b"second")?;
+        let mut allowed = Overwrites::from([paths[0].clone()]);
+        let save = |confirmed: &Overwrites| {
+            export_checked(&input, &path, &opts(Format::Png), &s, Some(confirmed), &|_, _| {})
+        };
+        assert!(save(&allowed).is_err());
+        assert_eq!(std::fs::read(&paths[0])?, b"first");
+        assert_eq!(std::fs::read(&paths[1])?, b"second");
+        allowed.insert(paths[1].clone());
+        assert_eq!(save(&allowed)?, paths);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn changed_file_during_encoding_is_preserved() -> Result<()> {
+        let dir = image_test_dir("changed_file");
+        let path = dir.join("사진.webp");
+        std::fs::write(&path, b"old")?;
+        let result = write_files(
+            std::slice::from_ref(&path),
+            Some(&Overwrites::from([path.clone()])),
+            || Ok(()),
+            |_, temp| {
+                std::fs::write(temp, b"new")?;
+                std::fs::write(&path, b"updated elsewhere")?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path)?, b"updated elsewhere");
+        let result = export_fit(
+            &frames(2, 100),
+            &path,
+            &opts(Format::Webp),
+            &fit(1_000_000),
+            &Settings::default(),
+            Some(&Overwrites::from([path.clone()])),
+            &|_, _| std::fs::write(&path, b"also changed during fitting").unwrap(),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path)?, b"also changed during fitting");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn long_folder_name_does_not_stop_a_new_file_from_being_saved() -> Result<()> {
+        let dir = image_test_dir("long_save");
+        let path = dir.join("a".repeat(120)).join("b".repeat(120)).join("영상.gif");
+        export(&frames(2, 100), &path, &opts(Format::Gif), &Settings::default(), &|_, _| {})?;
+        assert!(std::fs::read(path)?.starts_with(b"GIF"));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn late_file_during_encoding_is_kept_and_earlier_replacements_are_rolled_back() -> Result<()> {
+        let dir = image_test_dir("late_file");
+        let paths = png_sequence_paths(&dir.join("장면.png"), 3);
+        std::fs::write(&paths[0], b"original")?;
+        let result = write_files(
+            &paths,
+            None,
+            || Ok(()),
+            |i, temp| {
+                std::fs::write(temp, b"new")?;
+                if i == 2 {
+                    std::fs::write(&paths[i], b"other program")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&paths[0])?, b"original");
+        assert!(!paths[1].exists());
+        assert_eq!(std::fs::read(&paths[2])?, b"other program");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn image_write_error_keeps_originals_and_cleans_up() {
         let dir = image_test_dir("image_no_space");
         let paths = png_sequence_paths(&dir.join("그림.png"), 3);
         std::fs::write(&paths[0], b"original").unwrap();
         let result = write_files(
             &paths,
+            None,
             || Ok(()),
             |i, p| {
                 std::fs::write(p, b"new")?;
@@ -3360,7 +3566,7 @@ mod tests {
         std::fs::write(&paths[0], b"first").unwrap();
         std::fs::create_dir(&paths[2]).unwrap();
         std::fs::write(&paths[3], b"last").unwrap();
-        let res = png_sequence(&frames(4, 100), &target, &|_, _| {});
+        let res = png_sequence(&frames(4, 100), &target, None, &|_, _| {}, check_cancel);
         assert!(res.is_err());
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first");
         assert!(!paths[1].exists());
@@ -3382,14 +3588,14 @@ mod tests {
         }
         let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&paths[1]).unwrap();
         let images = frames(4, 100);
-        let error = png_sequence(&images, &target, &|_, _| {}).unwrap_err();
+        let error = png_sequence(&images, &target, None, &|_, _| {}, check_cancel).unwrap_err();
         assert!(format!("{error:#}").contains("그림_0002.png"));
         for (i, p) in paths.iter().enumerate() {
             assert_eq!(std::fs::read(p).unwrap(), [i as u8]);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         drop(lock);
-        assert_eq!(png_sequence(&images, &target, &|_, _| {}).unwrap(), paths);
+        assert_eq!(png_sequence(&images, &target, None, &|_, _| {}, check_cancel).unwrap(), paths);
         for (f, p) in images.iter().zip(paths) {
             assert_eq!(image::open(p).unwrap().into_rgba8().as_raw(), &f.rgba());
         }
@@ -3411,6 +3617,7 @@ mod tests {
         let lock = std::sync::Mutex::new(None);
         let err = write_files(
             &paths,
+            None,
             || {
                 // 임시 파일 세 장을 다 만들고 두 장을 교체한 시점에 첫 장이 잠기고 취소된다.
                 if calls.fetch_add(1, Ordering::SeqCst) == paths.len() + 2 {
@@ -3439,7 +3646,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let res = png_sequence_with(&frames(4, 100), &dir.join("out.png"), &|_, _| {}, || {
+        let res = png_sequence(&frames(4, 100), &dir.join("out.png"), None, &|_, _| {}, || {
             if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1 {
                 bail!(CANCEL_MESSAGE);
             }

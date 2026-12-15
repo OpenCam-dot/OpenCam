@@ -89,6 +89,7 @@ for (const name of ["original", "trial"]) {
   writeFileSync(join(dir, "Cargo.toml"), [
     "[package]", 'name = "' + (name === "trial" ? name : original) + '"', 'version = "0.0.0"', 'edition = "2024"', "publish = false",
     "[features]", "force-rust = []", "[dependencies]", deps,
+    name === "trial" ? 'windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }' : "",
     name === "trial" || recent ? `opencam-media = { path = ${JSON.stringify(join(root, "media"))} }` : "",
   ].join("\n"));
 }

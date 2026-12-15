@@ -222,11 +222,13 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       }
       const o = { ...opts(), gifFit50fps: fit50 };
       // 연속 PNG는 "찾아보기"에서 고른 이름에 번호가 붙으므로 실제 파일을 따로 확인한다.
+      let confirmed = [target];
       if (format === "png" || target !== confirmedPath.current) {
-        const conflicts = await api.exportConflicts(o, target, fmt);
+        confirmed = await api.exportConflicts(o, target, fmt);
         if (job.cancelled) return;
-        if (conflicts.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) return;
+        if (confirmed.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) return;
       }
+      confirmedPath.current = "";
       un = await listen<{ progress: number; message: string }>("export-progress", (e) => {
         if (!job.cancelled && saveJob.current === job) setProgress({ p: e.payload.progress, msg: e.payload.message });
       });
@@ -237,8 +239,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       const mins = { minQuality: pct(minQuality, 25), minFps: pct(minFps, 10), minResize: pct(minResize, 25) };
       job.encoding = true;
       const result = fitting
-        ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt)
-        : await api.exportProject(o, target, fmt);
+        ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed)
+        : await api.exportProject(o, target, fmt, confirmed);
       job.encoding = false;
       setDone(result);
       onSaved();
@@ -692,13 +694,17 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         )}
         {error && <p className="error">{error}</p>}
         <div className="pane-foot-row">
-          <input className="path" aria-label="저장할 파일" value={path} onChange={(e) => setPath(e.target.value)} disabled={working} />
+          <input className="path" aria-label="저장할 파일" value={path} onChange={(e) => {
+            confirmedPath.current = "";
+            setPath(e.target.value);
+          }} disabled={working} />
           <button
             disabled={working}
             onClick={async () => {
-              const p = await api.pickSavePath(path, FORMAT_EXT[format]);
-              if (p) {
-                confirmedPath.current = p;
+              const chosen = await api.pickSavePath(path, FORMAT_EXT[format]);
+              if (chosen) {
+                const [p, existed] = chosen;
+                confirmedPath.current = existed ? p : "";
                 setPath(p);
               }
             }}
