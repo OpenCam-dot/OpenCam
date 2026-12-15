@@ -106,7 +106,7 @@ fn main() -> Result<()> {
             Arc::new(bytes)
         })
         .collect();
-    let chosen = h264::choose(true, W, H, (FPS as u64, 1), 90, true);
+    let chosen = h264::choose(true, W, H, (FPS as u64, 1), 90, true, || false);
     println!("{W}×{H}  {FPS} FPS  {FRAMES}장  GPU 우선 선택 결과 {}", chosen.name());
     use CaptureFormat::{Rgb24, Rgba};
     let mut modes = vec![

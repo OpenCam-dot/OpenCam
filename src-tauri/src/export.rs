@@ -1438,7 +1438,7 @@ fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Setting
     if gpu {
         progress(0.0, "GPU 인코더 확인 중");
     }
-    let enc = h264::choose(gpu, frames[0].width, frames[0].height, fps, quality, false);
+    let enc = h264::choose(gpu, frames[0].width, frames[0].height, fps, quality, false, cancelled);
     check_cancel()?;
     let run = |enc| encode_video(frames, path, format, quality, s, progress, enc, fps);
     match run(enc) {

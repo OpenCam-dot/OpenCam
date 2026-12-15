@@ -110,7 +110,7 @@ struct Options {
 fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
     let r = opt.region;
     let quality = s.rec_direct_save_quality;
-    let encoder = h264::choose(opt.gpu, r.w as u32, r.h as u32, (opt.fps as u64, 1), quality, true);
+    let encoder = h264::choose(opt.gpu, r.w as u32, r.h as u32, (opt.fps as u64, 1), quality, true, || false);
     if control.stop.load(SeqCst) {
         return Ok("녹화 준비를 취소했습니다.".into());
     }

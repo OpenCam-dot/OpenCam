@@ -659,8 +659,12 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
         let r = capture_rect(&app)?;
         let fps = s.fps;
         let quality = s.rec_direct_save_quality;
+        let handle = app.clone();
         let enc = tauri::async_runtime::spawn_blocking(move || {
-            h264::choose(true, r.w as u32, r.h as u32, (fps.clamp(1, 100) as u64, 1), quality, true)
+            let state = handle.state::<AppState>();
+            h264::choose(true, r.w as u32, r.h as u32, (fps.clamp(1, 100) as u64, 1), quality, true, || {
+                *state.preparing.lock() != Preparation::Checking
+            })
         })
         .await
         .map_err(err)?;

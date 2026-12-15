@@ -58,11 +58,14 @@ fn select(mut usable: impl FnMut(Encoder) -> bool) -> Encoder {
 }
 
 /// 검사 영상은 검은색 한 장이다. 화면을 캡처하거나 디스크에 쓰지 않는다.
-pub fn choose(gpu: bool, w: u32, h: u32, fps: (u64, u64), quality: u8, live: bool) -> Encoder {
+pub fn choose(gpu: bool, w: u32, h: u32, fps: (u64, u64), quality: u8, live: bool, stop: impl Fn() -> bool) -> Encoder {
     if !gpu || w == 0 || h == 0 || w > 16384 || h > 16384 {
         return Encoder::Cpu;
     }
     select(|enc| {
+        if stop() {
+            return false;
+        }
         let Ok(mut cmd) = opencam_media::command() else { return false };
         let color = format!(
             "color=black:s={}x{}:r={}/{},format=rgba",
@@ -74,17 +77,17 @@ pub fn choose(gpu: bool, w: u32, h: u32, fps: (u64, u64), quality: u8, live: boo
         cmd.args(["-v", "error", "-f", "lavfi", "-i", &color, "-frames:v", "1"]);
         enc.configure(&mut cmd, quality, live);
         cmd.args(["-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        probe(&mut cmd, Duration::from_secs(2))
+        probe(&mut cmd, Duration::from_secs(2), &stop)
     })
 }
 
-fn probe(cmd: &mut Command, limit: Duration) -> bool {
+fn probe(cmd: &mut Command, limit: Duration, stop: impl Fn() -> bool) -> bool {
     let Ok(mut child) = cmd.spawn() else { return false };
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if !stop() && start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -111,7 +114,8 @@ mod tests {
         assert_eq!(seen, [Encoder::Nvidia, Encoder::Intel]);
         assert_eq!(select(|e| e == Encoder::Amd), Encoder::Amd);
         assert_eq!(select(|_| false), Encoder::Cpu);
-        assert_eq!(choose(false, 1920, 1080, (60, 1), 90, true), Encoder::Cpu);
+        assert_eq!(choose(false, 1920, 1080, (60, 1), 90, true, || false), Encoder::Cpu);
+        assert_eq!(choose(true, 1920, 1080, (60, 1), 90, true, || true), Encoder::Cpu);
     }
 
     #[test]
@@ -129,13 +133,27 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_a_probe_does_not_wait_for_the_driver_timeout() {
+        // 실제 장치 대신 검은 화면을 실시간으로 만드는 명령을 중단한다.
+        let mut cmd = opencam_media::command().unwrap();
+        cmd.args(["-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=16x16:r=10", "-t", "6", "-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let start = Instant::now();
+        assert!(!probe(&mut cmd, Duration::from_secs(5), || start.elapsed() >= Duration::from_millis(150)));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
     #[cfg(unix)]
     #[test]
     fn stuck_probe_is_reaped() {
         let mut cmd = Command::new("sleep");
         cmd.arg("5");
         let start = Instant::now();
-        assert!(!probe(&mut cmd, Duration::from_millis(30)));
+        assert!(!probe(&mut cmd, Duration::from_millis(30), || false));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
