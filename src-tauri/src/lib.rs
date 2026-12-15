@@ -44,7 +44,7 @@ struct AppState {
     recorder: Mutex<Option<Recorder>>,
     /// 끝난 녹화를 마무리하는 중 (파일 정리부터 편집 창으로 넘어갈 때까지). 그동안은 새 녹화를 시작하지 않는다.
     finishing: AtomicBool,
-    preparing: AtomicBool,
+    preparing: Mutex<Preparation>,
     /// 녹화 틀 창 안에서 뚫린 구멍의 위치 (물리 픽셀, 창 왼쪽 위 기준)
     hole: Mutex<Rect>,
     full_capture: Mutex<Option<Rect>>,
@@ -364,6 +364,44 @@ fn finish_area_selection(app: AppHandle, window: WebviewWindow, rect: Option<Rec
     Ok(())
 }
 
+/// GPU 확인 중에 정지하거나 창을 닫으면, 확인이 늦게 끝나도 녹화하지 않는다.
+#[derive(Default, PartialEq)]
+enum Preparation {
+    #[default]
+    Idle,
+    Checking,
+    Cancelled,
+}
+
+impl Preparation {
+    fn cancel(&mut self) -> bool {
+        if *self == Self::Idle {
+            return false;
+        }
+        *self = Self::Cancelled;
+        true
+    }
+}
+
+struct StartPermit<'a>(&'a Mutex<Preparation>);
+
+impl<'a> StartPermit<'a> {
+    fn acquire(state: &'a Mutex<Preparation>) -> Option<Self> {
+        let mut phase = state.lock();
+        if *phase != Preparation::Idle {
+            return None;
+        }
+        *phase = Preparation::Checking;
+        Some(Self(state))
+    }
+}
+
+impl Drop for StartPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = Preparation::Idle;
+    }
+}
+
 fn start_recording(
     app: &AppHandle,
     prepared: Option<(Rect, u32, u8, h264::Encoder)>,
@@ -371,7 +409,7 @@ fn start_recording(
 ) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
-    if slot.is_some() {
+    if slot.is_some() || *state.preparing.lock() != Preparation::Checking {
         return Ok(());
     }
     // 앞 녹화를 마무리하는 중에는 시작하지 않는다. 이때는 녹화 틀이 아직 보여서, 끝내려고 단축키를
@@ -452,15 +490,20 @@ fn start_recording(
     };
     let handle = app.clone();
     let rec = Recorder::start(opts, move |status: RecStatus| {
-        let _ = handle.emit("rec-status", &status);
-        if !status.recording {
-            // 타이머·오류로 스스로 멈춘 경우. 녹화 스레드 안이라 join할 수 없어서 다른 스레드에서 정리한다.
-            let h = handle.clone();
-            std::thread::spawn(move || finish_recording(&h));
+        if status.recording {
+            let _ = handle.emit("rec-status", &status);
+        } else {
+            // 멈춤 알림은 마무리를 끝낸 쪽에서 한 번만 보낸다.
+            request_finish(&handle);
         }
     })
     .map_err(err)?;
+    // 첫 캡처가 늦어도 녹화가 시작된 뒤에는 메뉴가 녹화 틀을 숨기지 않게 한다.
+    let status = rec.status();
     *slot = Some(rec);
+    if status.recording {
+        let _ = app.emit("rec-status", &status);
+    }
     if let Some(message) = audio_warning {
         let _ = app.emit("notice", message);
     } else if s.rec_direct_save && s.mp4_gpu {
@@ -476,17 +519,27 @@ fn start_recording(
     Ok(())
 }
 
-/// 녹화를 끝내고 편집 창으로 넘어간다. 두 번 불려도 한 번만 처리된다.
-fn finish_recording(app: &AppHandle) {
+/// 정지 단추와 타이머가 겹쳐도 지금 녹화만 한 번 꺼낸다.
+/// 꺼내는 일까지 새 스레드에 맡기면 늦게 도착한 정지 요청이 다음 녹화를 끝낼 수 있다.
+fn request_finish(app: &AppHandle) {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     let Some(rec) = slot.take() else {
+        state.preparing.lock().cancel();
         return;
     };
     // 마무리가 끝날 때까지(이 함수가 어떻게 끝나든) 새 녹화를 막는다. 잠금을 쥔 채 켜서 시작 쪽과 엇갈리지 않게 한다.
     state.finishing.store(true, Ordering::SeqCst);
-    let _finishing = Finishing(&state.finishing);
+    rec.request_stop();
     drop(slot);
+    let h = app.clone();
+    // 녹화 스레드 자신이나 UI 스레드에서는 종료를 기다리지 않는다.
+    tauri::async_runtime::spawn_blocking(move || finish_recording(&h, rec));
+}
+
+fn finish_recording(app: &AppHandle, rec: Recorder) {
+    let state = app.state::<AppState>();
+    let _finishing = Finishing(&state.finishing);
     // 단축키 해제는 메인 스레드가 처리한다. 여기서 잠금을 쥔 채 기다리면, 같은 잠금을 기다리는
     // 메인 스레드(단축키·창 이벤트)와 서로 기다리며 멈춘다. 그사이 새 녹화가 시작됐으면 그대로 둔다.
     let h = app.clone();
@@ -495,8 +548,8 @@ fn finish_recording(app: &AppHandle) {
             let _ = set_snapshot_hotkey(&h, false);
         }
     });
-    let reason = rec.status().stop_reason;
     let result = rec.stop();
+    let reason = result.stop_reason;
     let frames = result.frames;
     // 알릴 것들. 알림은 한 번에 하나만 보이므로 한 줄로 모아, 사용자가 보게 될 창이 뜬 뒤에 보낸다.
     let mut notes: Vec<String> = vec![];
@@ -594,10 +647,12 @@ fn show_editor(app: &AppHandle) {
 async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
     let timer_ms = recorder::timer_ms(timer_sec).map_err(err)?;
     let state = app.state::<AppState>();
-    if state.preparing.swap(true, Ordering::SeqCst) {
+    let Some(_preparing) = StartPermit::acquire(&state.preparing) else { return Ok(()) };
+    if state.recorder.lock().is_some() || state.finishing.load(Ordering::SeqCst)
+        || !recorder_window(&app)?.is_visible().map_err(err)?
+    {
         return Ok(());
     }
-    let _preparing = Finishing(&state.preparing);
     let s = state.settings.lock().clone();
     let prepared = if s.rec_direct_save && s.mp4_gpu {
         // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
@@ -625,7 +680,7 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
 
 #[tauri::command]
 fn rec_stop(app: AppHandle) {
-    std::thread::spawn(move || finish_recording(&app));
+    request_finish(&app);
 }
 
 #[tauri::command]
@@ -858,9 +913,11 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         });
     } else if Some(*sc) == rec || Some(*sc) == *state.ctrl_prtsc_hotkey.lock() {
         if recording {
-            let h = app.clone();
-            std::thread::spawn(move || finish_recording(&h));
-        } else if visible && !state.preparing.load(Ordering::SeqCst) && !state.finishing.load(Ordering::SeqCst) {
+            request_finish(app);
+        } else if visible && !state.finishing.load(Ordering::SeqCst) {
+            if state.preparing.lock().cancel() {
+                return;
+            }
             // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
             let _ = app.emit("rec-start-request", ());
         }
@@ -2423,7 +2480,7 @@ pub fn run() {
             settings: Mutex::new(settings),
             recorder: Mutex::new(None),
             finishing: AtomicBool::new(false),
-            preparing: AtomicBool::new(false),
+            preparing: Mutex::default(),
             hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
             full_capture: Mutex::new(None),
             hotkeys: Mutex::new((None, None)),
@@ -2480,7 +2537,10 @@ pub fn run() {
                 // 녹화 틀을 닫으면 편집 창으로 돌아간다 (녹화 중에는 닫지 않는다)
                 ("recorder", tauri::WindowEvent::CloseRequested { api, .. }) => {
                     api.prevent_close();
-                    if app.state::<AppState>().recorder.lock().is_none() {
+                    let state = app.state::<AppState>();
+                    if state.recorder.lock().is_none() && !state.finishing.load(Ordering::SeqCst) {
+                        state.preparing.lock().cancel();
+                        let _ = window.emit("rec-cancel-countdown", ());
                         show_editor(app);
                     }
                 }
@@ -2853,6 +2913,20 @@ mod tests {
         // 복제 화면(같은 사각형 두 번)은 한 번만 센다
         let mirrored = [monitors[0], monitors[0]];
         assert!(!area_on_monitors(Rect { x: 1800, y: 0, w: 400, h: 300 }, &mirrored));
+    }
+
+    #[test]
+    fn cancelling_a_slow_start_keeps_it_cancelled_until_it_returns() {
+        let state = Mutex::default();
+        let first = StartPermit::acquire(&state).unwrap();
+        assert!(state.lock().cancel());
+        assert!(StartPermit::acquire(&state).is_none());
+        assert!(state.lock().cancel());
+        assert!(*state.lock() == Preparation::Cancelled);
+        drop(first);
+        assert!(!state.lock().cancel());
+        let _next = StartPermit::acquire(&state).unwrap();
+        assert!(*state.lock() == Preparation::Checking);
     }
 
     #[test]

@@ -162,8 +162,8 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         rec.set_paused(control.pause.load(SeqCst));
         thread::sleep(Duration::from_millis(30));
     }
-    let reason = rec.status().stop_reason.unwrap_or_default();
     let result = rec.stop();
+    let reason = result.stop_reason.unwrap_or_default();
     let saved =
         result.direct.ok_or_else(|| anyhow!("녹화 결과를 받지 못했습니다"))?.map_err(|e| anyhow!("{reason} {e}"))?;
     Ok(format!("저장 완료  {}\r\n{reason} {}", saved.display(), result.audio_warning.unwrap_or_default()))

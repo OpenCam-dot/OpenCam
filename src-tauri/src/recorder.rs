@@ -44,6 +44,8 @@ pub struct RecordOptions {
 /// 녹화 결과
 pub struct RecordResult {
     pub frames: Vec<Frame>,
+    /// 마지막 캡처나 파일 마무리 중에 정해진 이유까지 녹화 스레드를 기다린 뒤 읽는다.
+    pub stop_reason: Option<String>,
     /// MP4 바로 저장 결과 (저장한 파일 또는 오류)
     pub direct: Option<Result<PathBuf, String>>,
     /// 소리를 넣다가 생긴 문제 (MP4는 저장됐지만 소리가 없거나 일부만 있음)
@@ -150,14 +152,20 @@ impl Recorder {
         Some((w, h, self.format.snapshot(px)))
     }
 
+    /// 파일 마무리를 맡을 스레드가 바빠도 캡처는 바로 멈춘다.
+    pub fn request_stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+    }
+
     /// 녹화를 끝내고 결과를 돌려준다
     pub fn stop(mut self) -> RecordResult {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
         RecordResult {
             frames: std::mem::take(&mut *self.shared.frames.lock()),
+            stop_reason: self.shared.status.lock().stop_reason.take(),
             direct: self.shared.direct_result.lock().take(),
             audio_warning: self.shared.audio_warning.lock().take(),
             dropped: self.shared.dropped.load(Ordering::SeqCst),
@@ -204,18 +212,26 @@ fn keep_size(to: Rect, now: Rect) -> Rect {
 
 /// 직전 프레임이 화면에 보인 시간만큼 delay를 늘린다
 fn extend_last(s: &Shared, dt: Duration, carry: &mut Duration) {
-    if let Some(prev) = s.frames.lock().last_mut() {
-        add_time(&mut prev.delay_ms, dt, carry);
-    }
+    add_time(&mut s.frames.lock(), dt, carry);
 }
 
 /// 흐른 시간 dt를 1ms 단위인 delay에 더한다. 1ms가 안 되는 자투리는 버리지 않고 carry에 남겨 다음에 더한다.
 /// 캡처할 때마다 자투리를 버리면 60FPS(한 칸 16.7ms)에서 16ms씩만 쌓여, 편집 창의 녹화가 실제보다 3~4% 짧아진다.
-fn add_time(delay_ms: &mut u32, dt: Duration, carry: &mut Duration) {
+fn add_time(frames: &mut Vec<Frame>, dt: Duration, carry: &mut Duration) {
+    let Some(prev) = frames.last_mut() else { return };
     *carry += dt;
-    let ms = carry.as_millis() as u32;
-    *delay_ms += ms;
-    *carry -= Duration::from_millis(ms as u64);
+    let ms = carry.as_millis() as u64;
+    *carry -= Duration::from_millis(ms);
+    let mut total = u64::from(prev.delay_ms) + ms;
+    // 무제한 녹화에서 같은 화면 한 장이 약 49.7일을 넘기면 같은 픽셀을 공유하는 다음 장으로 잇는다.
+    while total > u64::from(u32::MAX) {
+        let last = frames.last_mut().unwrap();
+        last.delay_ms = u32::MAX;
+        let next = last.duplicate();
+        frames.push(next);
+        total -= u64::from(u32::MAX);
+    }
+    frames.last_mut().unwrap().delay_ms = total as u32;
 }
 
 fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status: impl Fn(RecStatus)) {
@@ -423,7 +439,10 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     st.paused = false;
     st.stop_reason = stop_reason;
     st.frames = s.frames.lock().len();
-    on_status(st.clone());
+    // 알림 쪽에서 녹화기 잠금을 잡는다. 상태 조회는 반대 순서라 상태 잠금을 먼저 놓는다.
+    let done = st.clone();
+    drop(st);
+    on_status(done);
 }
 
 /// 소리 길이를 영상 길이(total)에 맞춰 마무리하고 MP4에 넣는다. 문제가 있었으면 사용자에게 알릴 말을 돌려준다.
@@ -510,11 +529,9 @@ mod tests {
         }
     }
 
-    fn start_static(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> Recorder {
-        let rgb = direct.as_ref().is_some_and(|s| s.format == CaptureFormat::Rgb24);
-        let screen = StaticScreen(Arc::new(if rgb { [23, 76, 118].repeat(16) } else { [23, 76, 118, 255].repeat(16) }));
-        let opts = RecordOptions {
-            region: screen.region(),
+    fn test_options(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> RecordOptions {
+        RecordOptions {
+            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: skip,
             timer_ms,
@@ -531,7 +548,13 @@ mod tests {
                 left_color: 0,
                 right_color: 0,
             },
-        };
+        }
+    }
+
+    fn start_static(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> Recorder {
+        let rgb = direct.as_ref().is_some_and(|s| s.format == CaptureFormat::Rgb24);
+        let screen = StaticScreen(Arc::new(if rgb { [23, 76, 118].repeat(16) } else { [23, 76, 118, 255].repeat(16) }));
+        let opts = test_options(skip, direct, timer_ms);
         Recorder::spawn(screen, opts, |_| {}).unwrap()
     }
 
@@ -559,6 +582,33 @@ mod tests {
     }
 
     #[test]
+    fn stopping_during_the_last_capture_keeps_its_error() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct SlowFailure(Sender<()>, Receiver<()>);
+        impl Screen for SlowFailure {
+            fn region(&self) -> Rect {
+                Rect { x: 0, y: 0, w: 4, h: 4 }
+            }
+            fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>, _: Option<&Arc<Vec<u8>>>) -> anyhow::Result<Captured> {
+                self.0.send(())?;
+                self.1.recv_timeout(Duration::from_secs(5))?;
+                anyhow::bail!("모니터 연결 끊김")
+            }
+        }
+        let (entered, ready) = channel();
+        let (resume, wait) = channel();
+        let rec = Recorder::spawn(SlowFailure(entered, wait), test_options(true, None, None), |_| {}).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(rec.status().stop_reason.is_none());
+        rec.request_stop();
+        resume.send(()).unwrap();
+        assert!(rec.stop().stop_reason.unwrap().contains("모니터 연결 끊김"));
+    }
+
+    #[test]
     fn timer_does_not_count_paused_time() {
         let rec = start_static(true, None, timer_ms(Some(1)).unwrap());
         let start = Instant::now();
@@ -577,7 +627,9 @@ mod tests {
         let done = rec.status();
         assert!(!done.recording);
         assert_eq!(done.elapsed_ms, 1000);
-        assert_eq!(rec.stop().frames[0].delay_ms, 1000);
+        let result = rec.stop();
+        assert_eq!(result.frames[0].delay_ms, 1000);
+        assert_eq!(result.stop_reason.as_deref(), Some("녹화 타이머가 끝났습니다"));
     }
 
     #[test]
@@ -636,12 +688,19 @@ mod tests {
     /// 예전에는 매번 16ms로 잘라 넣어 9.6초가 됐다.
     #[test]
     fn frame_time_keeps_the_part_shorter_than_a_millisecond() {
-        let (mut delay, mut carry) = (0u32, Duration::ZERO);
+        let mut frames = vec![Frame::from_rgba(1, 1, &[0; 4], 0)];
+        let mut carry = Duration::ZERO;
         for _ in 0..600 {
-            add_time(&mut delay, Duration::from_micros(16_667), &mut carry);
+            add_time(&mut frames, Duration::from_micros(16_667), &mut carry);
         }
+        let delay = frames[0].delay_ms;
         assert!((9_999..=10_001).contains(&delay), "{delay}ms");
         assert!(carry < Duration::from_millis(1));
+        add_time(&mut frames, Duration::from_millis(u64::from(u32::MAX)), &mut carry);
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].delay_ms, frames[1].delay_ms), (u32::MAX, delay));
+        assert_eq!(frames[0].pixels_id(), frames[1].pixels_id());
+        assert_ne!(frames[0].id, frames[1].id);
     }
 
     #[test]
