@@ -67,12 +67,63 @@ pub struct RecStatus {
     pub stop_reason: Option<String>,
 }
 
+/// 화면이 늦게 도착하더라도 단추를 누른 시각에 영상과 소리의 시간을 함께 멈춘다.
+#[derive(Default)]
+struct RecordingClock {
+    elapsed: Duration,
+    since: Option<Instant>,
+    paused: bool,
+    stopped: bool,
+    audio: Option<audio::AudioClock>,
+}
+
+impl RecordingClock {
+    fn time(&self, now: Instant) -> Duration {
+        self.elapsed + self.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    /// 처음 또는 일시정지 뒤에 화면을 받기 시작할 때만 새 구간을 연다.
+    fn begin_frame(&mut self, now: Instant) -> Option<Duration> {
+        if self.stopped || self.paused {
+            return None;
+        }
+        if self.since.is_none() {
+            self.since = Some(now);
+            if let Some(audio) = &self.audio {
+                audio.mark(true);
+            }
+        }
+        Some(self.time(now))
+    }
+
+    fn end_interval(&mut self, now: Instant) {
+        if let Some(since) = self.since.take() {
+            self.elapsed += now.saturating_duration_since(since);
+            if let Some(audio) = &self.audio {
+                audio.mark(false);
+            }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        if paused {
+            self.end_interval(now);
+        }
+        self.paused = paused;
+    }
+
+    fn stop(&mut self, now: Instant) -> Duration {
+        self.end_interval(now);
+        self.stopped = true;
+        self.elapsed
+    }
+}
+
 struct Shared {
     frames: Mutex<Vec<Frame>>,
     latest: Mutex<Option<(u32, u32, Arc<Vec<u8>>)>>,
     status: Mutex<RecStatus>,
-    stop: AtomicBool,
-    paused: AtomicBool,
+    clock: Mutex<RecordingClock>,
     region: Mutex<Option<Rect>>,
     direct_result: Mutex<Option<Result<PathBuf, String>>>,
     audio_warning: Mutex<Option<String>>,
@@ -115,8 +166,10 @@ impl Recorder {
                 space_warning: None,
                 stop_reason: None,
             }),
-            stop: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
+            clock: Mutex::new(RecordingClock {
+                audio: opts.audio.as_ref().map(AudioCapture::clock),
+                ..Default::default()
+            }),
             region: Mutex::new(None),
             direct_result: Mutex::new(None),
             audio_warning: Mutex::new(None),
@@ -130,11 +183,11 @@ impl Recorder {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::SeqCst);
+        self.shared.clock.lock().set_paused(paused, Instant::now());
     }
 
     pub fn is_paused(&self) -> bool {
-        self.shared.paused.load(Ordering::SeqCst)
+        self.shared.clock.lock().paused
     }
 
     /// 녹화 중 녹화 틀이 움직였을 때
@@ -154,7 +207,7 @@ impl Recorder {
 
     /// 파일 마무리를 맡을 스레드가 바빠도 캡처는 바로 멈춘다.
     pub fn request_stop(&self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.clock.lock().stop(Instant::now());
     }
 
     /// 녹화를 끝내고 결과를 돌려준다
@@ -253,9 +306,8 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     let mut written = 0u64;
     // 메모리 한도 뒤로는 편집용 프레임을 모으지 않는다 (바로 저장일 때)
     let mut keep = !opts.direct_only || direct.is_none();
-    // 마지막 캡처 시각. 그 뒤로 흐른 시간은 마지막 프레임이 보인 시간이다.
-    let mut last_tick: Option<Instant> = None;
-    let mut recorded = Duration::ZERO; // 일시정지 시간을 뺀 녹화 시간
+    // 마지막으로 받은 프레임의 시작 시각. 일시정지 시간은 뺀다.
+    let mut recorded = Duration::ZERO;
     let mut carry = Duration::ZERO; // 편집용 프레임 시간에 아직 못 넣은 1ms 미만의 자투리
     let mut bytes = 0usize;
     let mut last_report = Instant::now() - Duration::from_secs(1);
@@ -263,7 +315,7 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     // 편집용 마지막 프레임이 아직 지금 화면인가. 편집용 프레임을 그만 모은 뒤로는 그 프레임 시간을 늘리지 않는다.
     let mut extend = keep;
 
-    while !s.stop.load(Ordering::SeqCst) {
+    while !s.clock.lock().stopped {
         // 녹화 도중에는 크기를 바꾸지 않고 자리만 옮긴다. 배율이 다른 모니터로 틀을 옮기면 같은 틀이라도
         // 픽셀 크기가 달라지는데, 그대로 따라가면 MP4에는 크기가 다른 화면이 섞여 찢어지고
         // 편집용 프레임도 크기가 섞여 저장할 때 앱이 꺼졌다.
@@ -278,25 +330,18 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
 
         // 다음 캡처 시각을 기다리는 중에도 타이머를 확인한다. 일시정지 중에는 시간이 흐르지 않는다.
         let now = Instant::now();
-        if timer.is_some_and(|end| recorded + last_tick.map_or(Duration::ZERO, |t| now - t) >= end) {
+        let (elapsed, paused) = {
+            let clock = s.clock.lock();
+            (clock.time(now), clock.paused)
+        };
+        if timer.is_some_and(|end| elapsed >= end) {
             stop_reason = Some("녹화 타이머가 끝났습니다".into());
             break;
         }
-        if s.paused.load(Ordering::SeqCst) {
-            // 일시정지 직전까지의 시간만 넣고, 쉬는 시간은 프레임 시간에 넣지 않는다
-            if let Some(t) = last_tick.take() {
-                let dt = now - t;
-                if extend {
-                    extend_last(&s, dt, &mut carry);
-                }
-                recorded += dt;
-                if let Some(a) = &audio {
-                    a.mark(audio::now(), false);
-                }
-            }
+        if paused {
             std::thread::sleep(Duration::from_millis(15));
             next = Instant::now();
-            report(&s, &on_status, &mut last_report, true, recorded, bytes, space.as_ref());
+            report(&s, &on_status, &mut last_report, true, elapsed, bytes, space.as_ref());
             continue;
         }
 
@@ -304,11 +349,8 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             std::thread::sleep((next - now).min(Duration::from_millis(5)));
             continue;
         }
-        // 이번 캡처부터 녹화 시간이 흐른다(처음, 또는 일시정지가 풀린 뒤). 소리에게는 캡처하기 전에 알린다.
-        // 캡처는 길면 1초까지 걸리는데, 그 뒤에 알리면 그동안 온 소리가 버려져 앞부분이 무음이 된다.
-        if let (Some(a), None) = (&audio, last_tick) {
-            a.mark(audio::now(), true);
-        }
+        // 첫 캡처는 오래 걸릴 수 있으므로 기다리기 전에 소리도 시작한다.
+        let Some(tick) = s.clock.lock().begin_frame(Instant::now()) else { continue };
         next += interval;
         if next < now {
             next = now + interval; // 밀렸으면 따라잡지 말고 다음 칸부터
@@ -322,14 +364,24 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
                 break;
             }
         };
+        {
+            let clock = s.clock.lock();
+            // 기다리는 사이 일시정지했다가 다시 시작한 경우에도 이 화면은 쓰지 않는다.
+            if clock.since.is_none() {
+                continue;
+            }
+            if timer.is_some_and(|end| clock.time(Instant::now()) >= end) {
+                stop_reason = Some("녹화 타이머가 끝났습니다".into());
+                break;
+            }
+        }
         let r = cap.region();
         *s.latest.lock() = Some((r.w as u32, r.h as u32, px.clone()));
-        if let Some(t) = last_tick.replace(now) {
-            let dt = now.duration_since(t);
+        if last_px.is_some() {
             if extend {
-                extend_last(&s, dt, &mut carry);
+                extend_last(&s, tick - recorded, &mut carry);
             }
-            recorded += dt;
+            recorded = tick;
         }
         if let Some(d) = &direct {
             if d.failed() {
@@ -393,20 +445,14 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
         report(&s, &on_status, &mut last_report, false, recorded, bytes, space.as_ref());
     }
 
+    let elapsed = s.clock.lock().stop(Instant::now());
     drop(space);
-    // 소리에게 녹화 시간이 여기서 멈췄다고 알린다
-    if let (Some(a), Some(_)) = (&audio, last_tick) {
-        a.mark(audio::now(), false);
-    }
     // 캡처나 저장이 늦어져도 마지막 화면은 타이머가 끝난 시점까지만 넣는다.
-    if let Some(t) = last_tick {
-        let elapsed = t.elapsed();
-        let dt = timer.map_or(elapsed, |end| elapsed.min(end.saturating_sub(recorded)));
-        if extend {
-            extend_last(&s, dt, &mut carry);
-        }
-        recorded += dt;
+    let total = timer.map_or(elapsed, |end| elapsed.min(end));
+    if extend {
+        extend_last(&s, total.saturating_sub(recorded), &mut carry);
     }
+    recorded = total;
     if let Some(d) = direct {
         // 마지막 화면을 멈춘 시점까지 채우고 파일을 마무리한다
         let saved = if let Some(px) = &last_px {
@@ -581,6 +627,83 @@ mod tests {
         assert_eq!(timer_ms(Some(359_999)).unwrap(), Some(359_999_000));
         assert!(timer_ms(Some(0)).is_err());
         assert!(timer_ms(Some(360_000)).is_err());
+    }
+
+    #[test]
+    fn clock_stops_during_capture_and_resumes_at_the_next_frame() {
+        let mut clock = RecordingClock::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(clock.begin_frame(t), Some(ms(0)));
+        assert_eq!(clock.begin_frame(t + ms(20)), Some(ms(20)));
+        clock.set_paused(true, t + ms(27));
+        clock.set_paused(true, t + ms(50));
+        assert_eq!(clock.begin_frame(t + ms(70)), None);
+        clock.set_paused(false, t + ms(500));
+        assert!(clock.since.is_none());
+        assert_eq!(clock.begin_frame(t + ms(650)), Some(ms(27)));
+        assert_eq!(clock.stop(t + ms(690)), ms(67));
+        assert_eq!(clock.begin_frame(t + ms(700)), None);
+        assert_eq!(clock.stop(t + ms(1200)), ms(67));
+    }
+
+    #[test]
+    fn late_pixels_after_stop_or_pause_are_not_recorded() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct SlowScreen(u8, Sender<()>, Receiver<()>);
+        impl Screen for SlowScreen {
+            fn region(&self) -> Rect {
+                Rect { x: 0, y: 0, w: 4, h: 4 }
+            }
+            fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>, _: Option<&Arc<Vec<u8>>>) -> anyhow::Result<Captured> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    self.1.send(())?;
+                    self.2.recv_timeout(Duration::from_secs(5))?;
+                }
+                Ok(Captured { pixels: Arc::new(vec![self.0; 64]), different: true })
+            }
+        }
+        for pause in [false, true] {
+            let (entered, ready) = channel();
+            let (resume, wait) = channel();
+            let dir = std::env::temp_dir().join(format!("opencam_late_frame_{}", std::process::id()));
+            let path = dir.join("정지.mp4");
+            let direct = Mp4Stream::start(&path, 4, 4, 50, 80, true).unwrap();
+            let mut options = test_options(false, Some(direct), None);
+            options.direct_only = false;
+            let rec = Recorder::spawn(SlowScreen(0, entered, wait), options, |_| {}).unwrap();
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            if pause {
+                rec.set_paused(true);
+            } else {
+                rec.request_stop();
+            }
+            let end = rec.shared.clock.lock().elapsed;
+            // 정지 단추를 누르고 나서야 두 번째 화면이 도착한다.
+            std::thread::sleep(Duration::from_millis(160));
+            resume.send(()).unwrap();
+            if pause {
+                let start = Instant::now();
+                while !rec.status().paused && start.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(rec.status().paused);
+                assert_eq!(rec.latest_image().unwrap().2[0], 1);
+            }
+            let result = rec.stop();
+            assert_eq!(result.frames.len(), 1, "정지 뒤 받은 화면을 넣었습니다");
+            assert_eq!(result.frames[0].rgba()[0], 1);
+            assert_eq!(result.frames[0].delay_ms, (end.as_millis() as u32).max(20));
+            assert_eq!(result.direct.unwrap().unwrap(), path);
+            let info = crate::import::probe_video(&path.to_string_lossy()).unwrap();
+            let count = (end.as_secs_f64() * 50.0).round().max(1.0) as u64;
+            assert_eq!(info.duration_ms, count * 20);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

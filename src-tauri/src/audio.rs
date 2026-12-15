@@ -38,8 +38,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// 소리 묶음은 조금 늦게 도착한다. 이만큼 지난 시각까지는 올 소리가 다 왔다고 본다.
 const SETTLED: i64 = TICKS / 5;
 
-/// 지금 시각 (`TICKS` 단위). `AudioCapture::mark`에 넘긴다.
-pub fn now() -> i64 {
+/// 지금 시각 (`TICKS` 단위).
+fn now() -> i64 {
     static FREQ: OnceLock<i64> = OnceLock::new();
     let freq = *FREQ.get_or_init(|| {
         let mut f = 0i64;
@@ -90,13 +90,22 @@ pub struct AudioCapture {
     path: PathBuf,
 }
 
+/// 화면 캡처나 MP4 전송을 기다리지 않고 정지 시각을 바로 알린다.
+pub struct AudioClock(Arc<Shared>);
+
+impl AudioClock {
+    pub fn mark(&self, running: bool) {
+        self.0.marks.lock().push_back((now(), running));
+    }
+}
+
 impl AudioCapture {
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// 소리 받기를 시작한다. 장치가 없거나 열 수 없으면 바로 오류를 돌려준다.
-    /// `mark(시각, true)`를 부르기 전의 소리는 버린다.
+    /// `AudioClock::mark(true)`를 부르기 전의 소리는 버린다.
     pub fn start(video: &Path) -> Result<Self> {
         let temp = RecordingTemp::audio(video)?;
         let path = temp.path().to_owned();
@@ -120,9 +129,8 @@ impl AudioCapture {
         }
     }
 
-    /// 녹화가 돌기 시작했거나(running) 멈췄음(일시정지)을 그 시각(`now()`)과 함께 알린다
-    pub fn mark(&self, at: i64, running: bool) {
-        self.shared.marks.lock().push_back((at, running));
+    pub fn clock(&self) -> AudioClock {
+        AudioClock(self.shared.clone())
     }
 
     /// 녹음을 끝낸다. 소리가 영상 길이(total)보다 짧으면 무음을 붙인다.
@@ -767,9 +775,9 @@ mod tests {
             }
         };
         let path = cap.path().to_owned();
-        cap.mark(now(), true);
+        cap.clock().mark(true);
         std::thread::sleep(Duration::from_millis(600));
-        cap.mark(now(), false);
+        cap.clock().mark(false);
         let file = cap.finish(Duration::from_millis(600)).unwrap();
         // 0.6초는 채우고, 넘쳐도 조금만
         assert!(file.frames >= 8000 * 6 / 10, "{}", file.frames);
@@ -805,6 +813,18 @@ mod tests {
         let temp = RecordingTemp::audio(&std::env::temp_dir().join("test.mp4")).unwrap();
         let path = temp.path().to_owned();
         (AudioCapture { shared, done_rx, path }, tx, AudioFile { temp, frames: 1, warning: None })
+    }
+
+    #[test]
+    fn clock_sends_start_and_stop_to_the_same_audio_capture() {
+        let (cap, _, _file) = pending_capture();
+        let clock = cap.clock();
+        clock.mark(true);
+        clock.mark(false);
+        let marks = cap.shared.marks.lock();
+        assert_eq!(marks.len(), 2);
+        assert!(marks[0].1 && !marks[1].1);
+        assert!(marks[0].0 <= marks[1].0);
     }
 
     #[test]
