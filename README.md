@@ -1,82 +1,79 @@
 # OpenCam
 
-화면을 녹화해 GIF·WebP·APNG·MP4·WebM·AVIF로 저장하고 편집하는 Windows 프로그램입니다. (0.2.8)
-
-*Screen recorder and GIF/video editor for Windows. The UI is in Korean.*
-
-> Windows x64 녹화와 GIF 저장 성능을 확인하는 실험판입니다. **녹화는 기본 무제한**입니다. 녹화창의 **무제한**을 눌러 5분 등 원하는 시간을 고르면 이번 녹화만 자동으로 끝납니다. MP4 바로 저장 중에는 저장 공간이 부족해지면 알려 줍니다.
->
-> 새 설정에서는 MP4를 저장할 때 사용할 수 있는 GPU를 먼저 찾고, 편집용 메모리 한도는 PC에 맞춰 자동으로 정합니다. 두 항목 모두 **설정 → 녹화**에서 바꿀 수 있습니다. 파일 관리에서 큰 동영상은 첫 장면으로 미리 볼 수 있습니다.
->
-> [긴 녹화 설정과 저장 공간 경고](docs/performance.md#mp4를-1분-넘게-녹화하려면) · [GPU 가속과 녹화 설정](docs/performance.md) · [어셈블리 실험](docs/assembly.md) · [다시 조립하는 법](scripts/asm/REBUILD.md)
->
-> 아래 다운로드는 정식판입니다.
+OpenCam은 한국어로 사용할 수 있는 Windows용 화면 녹화·편집 프로그램입니다. 창이나 화면 일부를 녹화한 뒤 필요한 장면만 남기고, 글자나 화살표를 넣어 GIF나 동영상으로 저장할 수 있습니다.
 
 ## 다운로드
 
-[Releases](https://github.com/OpenCam-dot/OpenCam/releases)에서 설치판과 포터블판 중 하나만 받으세요. 두 버전 모두 녹화와 편집을 지원합니다.
+**Windows 10·11 x64**용 정식판입니다. 설치판과 포터블판 중 **하나만** 받으세요. 둘 다 녹화와 편집을 지원합니다.
 
-- `OpenCam_x.y.z_x64-setup.exe`: 설치 파일. 시작 메뉴에 등록되고 "앱 및 기능"에서 지울 수 있습니다.
-- `OpenCam_x.y.z_x64_portable.zip`: 설치 없이 압축만 풀어 실행하는 버전.
+| OpenCam v0.2.8 | 실행 방법 |
+| --- | --- |
+| **[설치판 다운로드 (.exe)](https://github.com/OpenCam-dot/OpenCam/releases/download/v0.2.8/OpenCam_0.2.8_x64-setup.exe)** | 설치 파일을 실행한 뒤 시작 메뉴에서 OpenCam을 엽니다. |
+| **[포터블판 다운로드 (.zip)](https://github.com/OpenCam-dot/OpenCam/releases/download/v0.2.8/OpenCam_0.2.8_x64_portable.zip)** | ZIP 전체를 한 폴더에 풀고 `OpenCam.exe`를 실행합니다. |
 
-**필요한 것**
+[릴리스 노트](https://github.com/OpenCam-dot/OpenCam/releases/tag/v0.2.8) · [SHA-256 확인값](https://github.com/OpenCam-dot/OpenCam/releases/download/v0.2.8/SHA256SUMS.txt) · [모든 버전](https://github.com/OpenCam-dot/OpenCam/releases)
 
-- Windows 10·11 64비트
-- Microsoft Edge WebView2 런타임: Windows 11에는 기본으로 들어 있습니다. 설치 파일은 없으면 인터넷으로 받아 함께 설치하고,
-  포터블 버전은 미리 설치되어 있어야 합니다.
+- PC에 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)이 없으면 설치판이 인터넷에서 받아 설치합니다. 포터블판을 쓸 때는 먼저 설치해 주세요.
+- 코드 서명이 없어 Windows에서 보호 안내가 표시될 수 있습니다. 실행 전에 파일 출처를 확인하고 SHA-256 값을 위 목록과 대조하세요.
 
-**처음 실행할 때 "Windows의 PC 보호" 창이 뜹니다.** 코드 서명을 하지 않은 프로그램이라서입니다.
-"추가 정보 → 실행"을 누르면 됩니다.
+> **v0.2.8에서 동영상을 열거나 MP4·WebM·AVIF로 저장하려면** [FFmpeg](https://ffmpeg.org/download.html)가 필요합니다. `ffmpeg.exe`를 `OpenCam.exe`와 같은 폴더에 두거나 `winget install Gyan.FFmpeg`로 설치한 뒤 OpenCam을 다시 여세요. GIF·WebP·APNG 저장은 바로 사용할 수 있습니다.
 
-**저장 위치**
+## 처음 녹화하기
 
-- 저장한 GIF·영상: 기본 `사진\OpenCam` 폴더 (설정에서 바꿀 수 있음)
-- 설정: `%APPDATA%\OpenCam\settings.json`. 화면 표시용 웹뷰 데이터는 `%LOCALAPPDATA%\org.opencam.app`에 생깁니다.
-- 작업 자동 저장: 편집 중인 프레임을 `%LOCALAPPDATA%\OpenCam\recovery`에 임시로 써 둡니다. 정상적으로 끄면 지우고,
-  프로그램이 갑자기 꺼졌으면 다음에 켤 때 빈 편집 화면에서 복구하거나 버릴 수 있습니다(최근 3개까지).
-  설정 → 일반의 "작업 자동 저장"을 끄면 쓰지 않습니다.
-- 포터블 버전도 설정·웹뷰 데이터·작업 자동 저장 폴더는 PC에 남으니, 완전히 지우려면 함께 지우세요.
+1. 편집 창이 열려 있으면 **새 녹화**를 누르세요. 녹화 틀을 원하는 크기로 맞춥니다. `Ctrl+Shift+D`로 영역을 드래그하거나 `Ctrl+Shift+F`로 창을 고를 수 있습니다.
+2. `F2`로 녹화를 시작하고, 멈추려면 다시 `F2`를 누릅니다. `F3`으로 잠시 멈췄다가 이어서 녹화할 수 있습니다.
+3. 저장 창에서 형식을 골라 저장합니다. 편집부터 하려면 **설정 → 녹화 → 녹화가 끝나면 저장 창 없이 바로 편집하기**를 켜 두세요.
 
-실험판과 기존 0.2.8은 설정과 작업 자동 저장 폴더를 함께 씁니다. 두 버전을 번갈아 시험할 때는 작업을 먼저 저장하고 `settings.json`을 따로 복사해 두세요. 실험판에서 설정이 저장된 뒤 기존 버전으로 돌아가면 예전 녹화 시간 제한이 60초로 돌아갈 수 있습니다.
+**PC 소리까지 녹음하려면** 녹화 전에 녹화 틀에서 **녹음**을 켜세요. **MP4 저장**도 함께 켜집니다. 소리는 녹화하면서 바로 저장한 MP4에만 들어갑니다. 편집 창으로 가져온 영상에는 소리가 없으며 마이크 녹음은 지원하지 않습니다.
 
-**업데이트**: 켤 때 GitHub 릴리스에서 새 버전이 있는지 확인하고, 있으면 알려 주며 받는 곳을 열어 줍니다.
-받기와 설치는 직접 하면 됩니다(설정은 그대로 남습니다). 설정 → 일반의 "켤 때 새 버전 확인"을 끄면 확인하지 않습니다.
-
-**개인정보**: 위의 새 버전 확인(GitHub에서 최신 버전 번호를 받아 오는 것) 말고는 인터넷에 접속하지 않으며,
-화면이나 사용 기록 등 어떤 정보도 밖으로 보내지 않습니다.
+**1분 넘게 녹화하려면** 정식판 v0.2.8의 **설정 → 녹화 → 최대 녹화 시간**에서 시간을 늘리거나 **제한 없음**을 선택하세요. 기본값은 60초입니다. 녹화 시간과 별도로 편집용 메모리와 저장 공간에 한도가 있습니다.
 
 ## 주요 기능
 
-- **녹화**: 가운데가 뚫린 녹화 틀로 영역 지정, 창 찾아 맞추기, 영역 드래그 선택, 모니터 전체 화면, FPS·커서 녹화 설정,
-  일시정지, 녹화 중 현재 화면 PNG 저장, 녹화하면서 MP4로 바로 저장(PC 소리 포함 가능)
-- **편집**: 프레임 삭제·복사·붙여넣기·순서 바꾸기(Alt+←/→), 홀수·짝수·N번째·비슷한 프레임 지우기, 구간 잘라내기, 시간·속도 조절,
-  역재생·왕복, 자르기, 크기·회전, 필터 28종, 텍스트·이미지·말풍선·스티커(등장·퇴장 효과), 그리기, 화면 전환, 줌 애니메이션,
-  영상 요약, 고품질 확대(2·3·4배)
-- **열기**: GIF·WebP·APNG·동영상·이미지 여러 장, 빈 영상, 콜라주
-- **저장**: GIF, WebP, APNG, MP4, WebM, AVIF, PNG 연속 이미지
+| 작업 | 할 수 있는 일 |
+| --- | --- |
+| 녹화 | 화면 일부, 창, 모니터 전체 녹화. 시작 카운트다운, FPS와 커서 설정, 녹화 중 PNG 캡처 |
+| 편집 | 구간 자르기, 프레임 삭제·복사·이동, 비슷한 장면 정리, 영상 요약, 재생 속도 조절, 역재생·왕복 재생 |
+| 꾸미기 | 텍스트, 이미지, 말풍선, 스티커, 그림과 도형, 필터, 화면 전환, 줌 애니메이션 |
+| 크기 조절 | 자르기, 회전, 크기 변경, 2·3·4배 확대 |
+| 열기 | GIF, WebP, APNG, 동영상, 이미지 여러 장, 빈 영상, 콜라주 |
+| 저장 | GIF, WebP, APNG, MP4, WebM, AVIF, PNG 연속 이미지 |
+
+## 저장 위치와 복구
+
+| 항목 | 위치 |
+| --- | --- |
+| 녹화·편집한 파일 | 기본 `사진\OpenCam` 폴더. **설정 → 일반**에서 변경 가능 |
+| 설정 파일 | `%APPDATA%\OpenCam\settings.json` |
+| 작업 복구 | `%LOCALAPPDATA%\OpenCam\recovery` |
+| WebView2 데이터 | `%LOCALAPPDATA%\org.opencam.app` |
+
+설치판과 포터블판은 같은 설정과 복구 폴더를 씁니다. 포터블판도 이 데이터를 PC에 남깁니다. **설정 → 일반 → 작업 자동 저장**을 켜 두면 예기치 않게 종료된 작업을 다음 실행 때 빈 편집 창에서 최대 3개까지 복구할 수 있습니다. 정상 종료하면 해당 작업의 임시 파일은 지워집니다.
+
+녹화한 화면과 소리는 PC에서 처리합니다. **설정 → 일반 → 켤 때 새 버전 확인**을 켜면 시작할 때 GitHub에서 최신 버전 번호를 확인합니다. 새 버전은 안내에 따라 직접 받아 설치합니다.
 
 ## 단축키
 
-**녹화 틀**
+### 녹화 틀
 
 | 키 | 하는 일 |
 |---|---|
 | F2 | 녹화 / 정지 (녹화 틀이 떠 있을 때, 설정에서 바꿀 수 있음) |
-| F3 | 일시정지 |
+| F3 | 일시정지 / 계속 |
 | Ctrl+S | 녹화 중 지금 화면을 PNG로 저장 |
 | Ctrl+Shift+F | 녹화할 창 찾아 맞추기 |
 | Ctrl+Shift+D | 영역 드래그로 선택 |
 | 방향키 | 녹화 틀 옮기기 (누르고 있으면 빨라짐) |
 | Ctrl+Shift+1~4 / Ctrl+1~4 | 녹화 틀 위치 저장 / 불러오기 |
 
-F2·F3는 OpenCam이 켜져 있는 동안 다른 프로그램보다 먼저 받습니다(예: 탐색기의 F2 이름 바꾸기). 불편하면 설정에서 바꾸세요.
+F2와 F3은 전역 단축키입니다. 다른 프로그램의 단축키와 겹치면 **설정 → 단축키**에서 바꾸세요.
 
-**편집 창**
+### 편집 창
 
 | 키 | 하는 일 |
 |---|---|
 | Space | 미리보기 재생 / 정지 |
-| ← / → , Home / End | 이전·다음·처음·끝 프레임 (Shift를 같이 누르면 범위 선택) |
+| ← / →, Home / End | 이전·다음·처음·끝 프레임 (Shift를 같이 누르면 범위 선택) |
 | Alt+← / Alt+→ | 선택한 프레임을 앞·뒤로 옮기기 |
 | Delete | 선택한 프레임 지우기 |
 | Ctrl+A / Esc | 모두 선택 / 선택 해제 |
@@ -91,50 +88,45 @@ F2·F3는 OpenCam이 켜져 있는 동안 다른 프로그램보다 먼저 받�
 | Q · X · R | 프레임 지우기(홀수·짝수·비슷한 프레임) · 구간만 남기기 · 크기·회전 |
 | T · S · G | 화면 전환 · 영상 요약 · 콜라주 |
 
-## 실험판의 동영상 열기와 MP4·WebM·AVIF 저장
+## 개발 중인 기능
 
-이 브랜치에서 빌드한 OpenCam은 [FFmpeg](https://ffmpeg.org)를 실행 파일에 포함합니다. MP4 녹화와 소리 합치기, 동영상 불러오기, WebM·AVIF 저장에 별도 설치나 호환 패치가 필요 없습니다.
+[PR #22](https://github.com/OpenCam-dot/OpenCam/pull/22)에서 다음 변경을 `main`에 병합했습니다. 위에서 받는 **정식판 v0.2.8에는 아직 포함되지 않았습니다**.
 
-- 영상이나 소리를 처리하는 동안 작업 관리자에 OpenCam이 여러 개 보일 수 있습니다. 작업이 끝나면 해당 프로세스도 종료됩니다.
-- 동영상은 같은 확장자라도 압축 방식에 따라 열리지 않을 수 있습니다. [지원 범위와 빌드 방법](media/README.md)을 참고하세요.
+- **FFmpeg를 내장**해 별도 설치 없이 동영상을 열고 MP4·WebM·AVIF로 저장할 수 있습니다. 녹화한 MP4에 PC 소리를 합치는 작업도 앱에서 처리합니다. 처리 중 작업 관리자에 OpenCam이 여러 개 표시될 수 있습니다. [지원 형식과 코덱](media/README.md)
+- **녹화 시간**은 기본적으로 제한이 없습니다. 녹화 틀의 **무제한**을 눌러 이번 녹화에만 타이머를 설정할 수 있습니다. MP4 바로 저장 중에는 남은 공간이 부족하면 알려 줍니다. [긴 녹화 설정](docs/performance.md#mp4를-1분-넘게-녹화하려면)
+- **설정 → 녹화**에서 MP4 저장 시 GPU 우선 사용과 편집 메모리 한도를 바꿀 수 있습니다. MP4 파일만 필요하면 편집용 프레임을 모으지 않도록 설정할 수 있습니다. [녹화 설정](docs/performance.md#opencam-녹화-설정)
+
+현재 `main`도 버전 번호가 0.2.8이며 정식판과 설정·복구 폴더를 공유합니다. 두 빌드를 번갈아 쓸 때는 작업을 먼저 저장하고 `settings.json`을 복사해 두세요. 정식판으로 돌아가면 녹화 시간 제한이 60초로 돌아갈 수 있습니다.
 
 ## 직접 빌드하기
 
-Windows x64에서 [Node.js](https://nodejs.org), [Rust](https://rustup.rs), Git for Windows, Python 3.11 이상을 사용합니다.
+Windows x64에서 Node.js 24, Rust(MSVC), Visual Studio C++ 빌드 도구, Git for Windows, Python 3.11 이상을 준비합니다. [내장 코덱 빌드 환경](media/README.md#빌드와-검사)을 먼저 확인하세요.
 
+```powershell
+npm ci
+npm run media:build
+npm run tauri build
 ```
-npm install
-npm run media:build    # 처음 한 번, 또는 내장 영상 도구의 버전이나 구성이 바뀌었을 때
-npm run tauri dev      # 개발용 실행
-npm run tauri build    # 설치 파일 만들기 (src-tauri/target/release/bundle)
-```
 
-- 화면 코드는 `npm test`와 `npm run build`로 검사합니다.
-- `cargo test`와 Windows의 `npm run asm:test`는 실제 PC에서 재생되는 소리를 잠깐 받는 검사 3개를 포함합니다. 소리 장치 없이 검사하는 명령은 [녹화·저장 검사 방법](docs/performance.md)에 있습니다.
-- 배포용 본체를 빌드한 뒤 `node scripts/package-release.mjs --portable-only`를 실행하면 새 폴더에 포터블 ZIP만 만듭니다. 압축을 풀면 `OpenCam.exe`와 `README.txt`가 있습니다.
-- 기능 목록과 동작 규칙은 [SPEC.md](SPEC.md)에 있습니다.
+- `npm run media:build`는 처음 빌드하거나 내장 코덱 구성이 바뀌었을 때 실행합니다. 개발용으로 실행하려면 `npm run tauri dev`를 사용합니다.
+- 설치판은 `src-tauri/target/release/bundle/nsis/`에 생깁니다. 포터블판만 따로 묶으려면 본체 빌드 후 `node scripts/package-release.mjs --portable-only`를 실행하세요.
+- 화면 코드는 `npm test`와 `npm run build`로 검사합니다. `cargo test`와 Windows의 `npm run asm:test`에는 실제 PC 소리를 받는 검사가 있습니다. [소리 장치 없이 검사하기](docs/performance.md#다시-빌드하고-확인하기)를 참고하세요.
 
-**릴리스 만들기** (관리자용)
+[기능 명세](SPEC.md) · [어셈블리 실험](docs/assembly.md) · [재조립 방법](scripts/asm/REBUILD.md)
 
-1. `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`의 버전을 올립니다.
-2. 빌드하고 릴리스 파일을 묶습니다.
-   ```
-   npm run media:build
-   npm run tauri build
-   npm run media:check
-   node scripts/package-release.mjs
-   ```
-3. 빌드한 커밋에 `v버전` 태그를 붙입니다. 해당 GitHub 릴리스에서 같은 버전의 앱 소스와
-   `src-tauri/target/release/publish/`의 설치 파일, 포터블 zip, 내장 영상 도구 소스 zip, `SHA256SUMS.txt`를 함께 제공합니다.
-   켜져 있는 OpenCam은 최신 릴리스의 태그 번호를 보고 새 버전을 알립니다.
+### 릴리스 만들기
+
+1. `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`의 버전을 함께 올립니다.
+2. 위 순서로 빌드한 다음 `npm run media:check`와 `node scripts/package-release.mjs`를 실행합니다.
+3. 빌드한 커밋에 `v버전` 태그를 붙입니다. GitHub 릴리스에 같은 버전의 앱 소스와 `src-tauri/target/release/publish/`의 설치판, 포터블판, 내장 코덱 소스 ZIP, `SHA256SUMS.txt`를 제공합니다.
+4. 이 문서의 다운로드 링크와 버전별 사용 안내를 새 릴리스에 맞게 갱신합니다.
 
 ## 라이선스
 
-Copyright (C) 2026 JJ
+Copyright (C) 2026 JJ · [GPL-3.0-or-later](LICENSE)
 
-이 실험판의 설치판과 포터블판은 사용 안내, 저작권 고지와 라이선스 전문을 **README.txt** 하나로 제공합니다.
-실행 파일만 옮겨도 **설정 → 정보 → 오픈소스 라이선스**에서 인터넷 연결 없이 문서 전체를 검색하고 저장할 수 있습니다.
+`main`에서 빌드한 설치판과 포터블판은 사용 안내와 라이선스 전문을 `README.txt`에 모아 제공합니다. **설정 → 정보 → 오픈소스 라이선스**에서 인터넷 연결 없이 검색하고 저장할 수 있습니다.
 
-[GPL-3.0-or-later](LICENSE). 함께 쓰는 부품과 그 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에,
-각 부품의 저작권 표시와 라이선스는 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt), [내장 영상 도구 고지](media/NOTICES.txt), [초해상도 모델 라이선스](src-tauri/models/LICENSE-ESPCN.txt)에 있습니다.
-[빌드 스크립트](scripts/readme.mjs)가 이 원문들을 모으므로 문서를 수정할 때는 저장소의 원본을 고쳐 주세요.
+[사용한 부품과 저작권 표시](THIRD_PARTY_NOTICES.md) · [라이선스 전문](THIRD_PARTY_LICENSES.txt) · [내장 코덱 고지](media/NOTICES.txt) · [초해상도 모델 라이선스](src-tauri/models/LICENSE-ESPCN.txt)
+
+[빌드 스크립트](scripts/readme.mjs)가 위 원문들을 모으므로 수정할 때는 저장소의 원본을 고쳐 주세요.
