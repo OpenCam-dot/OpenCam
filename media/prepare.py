@@ -27,19 +27,23 @@ OUT = MEDIA / "out"
 def download(item):
     label, (url, digest) = item
     output = CACHE / (url.rsplit("/", 1)[1] + (".tar.gz" if "/tar.gz/" in url else ""))
-    if not output.exists():
-        print("다운로드", label, flush=True)
-        with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as part:
-            with urllib.request.urlopen(url, timeout=100) as response:
-                shutil.copyfileobj(response, part)
-        src = Path(part.name)
+
+    def verify(path):
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+                raise ValueError(f"{label}의 SHA-256 검증에 실패했습니다. {output.name}")
+
+    if output.exists():
+        verify(output)
     else:
-        src = output
-    with src.open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != digest:
-            raise ValueError(f"{label}의 SHA-256 검증에 실패했습니다. {src}")
-    if src != output:
-        src.replace(output)
+        print("다운로드", label, flush=True)
+        # 연결이 끊기거나 검증에 실패해도 덜 받은 파일을 남기지 않는다.
+        with tempfile.TemporaryDirectory(dir=CACHE) as temp:
+            src = Path(temp) / output.name
+            with urllib.request.urlopen(url, timeout=100) as response, src.open("wb") as part:
+                shutil.copyfileobj(response, part)
+            verify(src)
+            src.replace(output)
     return label, output
 
 
@@ -134,8 +138,10 @@ def sources():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--sources"]:
         sources()
+    elif sys.argv[1:] == ["--llvm-bin"]:
+        print(LLVM / "bin")
     elif not sys.argv[1:]:
         prepare()
         combine()
     else:
-        sys.exit("사용법: python media/prepare.py [--sources]")
+        sys.exit("사용법: python media/prepare.py [--sources | --llvm-bin]")

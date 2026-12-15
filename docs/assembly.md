@@ -15,17 +15,17 @@
 
 ## 원본 프로젝트에서 실행 파일 만들기
 
-Node.js 24, Rust 2024판을 지원하는 도구 모음, MinGW-w64 x64의 GCC와 binutils, 프로젝트의 빌드 의존성이 필요하다. 이번에 사용한 조합은 Linux x86-64, rustc 1.100.1, LLVM 23.1.5, GCC 14-posix다. Windows에서는 MinGW 도구가 PATH에 있어야 한다. GCC 이름이 다르면 환경 변수 `OPENCAM_ASM_CC`에 실행 파일 이름이나 경로를 지정한다.
+Node.js 24, Rust 2024판을 지원하는 도구 모음, [내장 코덱 빌드 도구](../media/README.md)가 필요하다. Windows에서는 `media:build`가 받은 LLVM-MinGW를 자동으로 찾는다. 내장 코덱과 같은 UCRT와 예외 처리 라이브러리를 쓰기 위해 조립판은 Rust의 `gnullvm` 대상을 사용한다. 일반 앱은 기존대로 MSVC로 만든다.
 
 ```sh
 npm ci
 npm run media:build
-rustup target add x86_64-pc-windows-gnu
+rustup target add x86_64-pc-windows-gnullvm
 npm run asm:build
 npm run asm:test
 ```
 
-- `media:build`는 Windows x64에서 실행한다. 다른 운영체제에서 재조립할 경우 준비한 `src-tauri/target/media/out/libopencam_media.a`를 같은 경로로 복사한다.
+- `media:build`는 Windows x64에서 실행한다. 다른 운영체제에서는 준비한 `src-tauri/target/media/out/libopencam_media.a`를 같은 경로로 복사하고 [LLVM-MinGW 20261202 UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202)의 `bin` 폴더를 PATH에 넣는다. 직접 지정하려면 환경 변수 `OPENCAM_ASM_CC`에 `x86_64-w64-mingw32-clang`의 경로를 적는다.
 - `asm:build`는 화면을 빌드한 뒤 본체를 최적화하고 재조립한다. `src-tauri/target/asm/app-…`에 `OpenCam.exe`와 `WebView2Loader.dll`이 생긴다. 두 파일은 같은 폴더에 둔다. 실행하려면 Windows x64와 WebView2 Runtime이 필요하다.
 - `asm:test`는 테스트가 포함된 본체를 따로 조립한다. Windows에서는 `OpenCam-tests.exe`를 실행한다. `npm run asm:test -- --no-run`으로 실행을 생략할 수 있다. 다른 운영체제에서는 `tests-…` 폴더의 실행 파일을 Windows나 Wine으로 확인한다.
 - `CARGO_TARGET_DIR`를 설정했으면 그 폴더 아래의 `asm`을 쓴다. 빌드마다 새 폴더를 만들어 수정 중인 어셈블리를 보존한다.
@@ -34,11 +34,11 @@ npm run asm:test
 
 ## 생성한 어셈블리를 수정해서 다시 조립하기
 
-출력 폴더나 재조립 묶음을 푼 폴더에서 작업한다. **LLVM 23과 MinGW만 있으면** 다음 두 명령으로 본체를 다시 만들 수 있다. 테스트 폴더에서는 마지막 파일 이름을 `OpenCam-tests.exe`로 바꾼다.
+출력 폴더나 재조립 묶음을 푼 폴더에서 작업한다. **LLVM-MinGW의 `bin` 폴더를 PATH에 넣고** 다음 두 명령으로 본체를 다시 만들 수 있다. Windows에서 코덱을 준비한 뒤 저장소 루트에서 `python -X utf8 -B media/prepare.py --llvm-bin`을 실행하면 이 폴더의 경로가 나온다. 테스트 폴더에서는 마지막 파일 이름을 `OpenCam-tests.exe`로 바꾼다.
 
 ```sh
-llvm-mc --triple=x86_64-pc-windows-gnu --mcpu=x86-64 --filetype=obj -o opencam.o opencam.s
-x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
+x86_64-w64-mingw32-clang -c -march=x86-64 -o opencam.o opencam.s
+x86_64-w64-mingw32-clang "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 ```
 
 원하는 계산만 찾아 고치려면 다음 순서를 쓴다. [재조립 안내](../scripts/asm/REBUILD.md)는 빌드 결과에도 들어 있다.
@@ -46,9 +46,9 @@ x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 1. `opencam-symbols.tsv`에서 함수 이름을 찾아 `opencam.s`의 해당 줄로 간다. `symbols.tsv`에는 의존성 기호도 들어 있다. 함수가 인라인되면 호출한 쪽에 코드가 합쳐진다. 줄 번호는 처음 만들었을 때 기준이다.
 2. `opencam.s`를 복사해 둔다. 이 파일은 AT&T 문법이며 저장소의 직접 작성한 `.s`는 Intel 문법이다. 편집할 때 Windows 예외 처리에 필요한 `.seh_*` 지시문을 함께 보존한다.
 3. 한 파일이 너무 크면 원본을 고치기 전에 `node parts.mjs`로 나눈다. 이미 `parts.s`가 있으면 이 단계는 생략한다. `parts.tsv`에서 기호를 찾아 해당 파일을 고친 뒤 위 조립 명령 마지막 인자로 `parts.s`를 쓴다. 원본과 나눈 파일은 서로 독립적이다.
-4. 명령 두 개를 한 번에 실행할 때는 `node rebuild.mjs --llvm`을 쓴다. `--parts`를 덧붙이면 나눈 파일을 쓴다. 같은 폴더의 실행 파일이 새 결과로 바뀐다.
+4. 명령 두 개를 한 번에 실행할 때는 `node rebuild.mjs`를 쓴다. `--parts`를 덧붙이면 나눈 파일을 쓴다. 같은 폴더의 실행 파일이 새 결과로 바뀐다.
 
-`--llvm`을 생략하면 `rebuild.mjs`는 rustc에 포함된 LLVM 조립기로 `opencam.s`를 읽어 `build/opencam.o`를 만든다. 생성되는 `build/assemble.rs`는 텍스트를 조립기에 전달하는 역할만 한다. 링커는 `link.txt`에 적힌 순서대로 `lib/` 안의 라이브러리와 리소스를 연결한다. 일반 컴파일 결과와 재조립 결과의 코드 배치나 바이트는 달라질 수 있다.
+`rebuild.mjs`는 기본으로 Clang의 조립기를 사용한다. 별도로 설치한 `llvm-mc`를 쓰려면 `--llvm`을 붙인다. 링커는 `link.txt`에 적힌 순서대로 `lib/` 안의 라이브러리와 리소스를 연결한다. 일반 컴파일 결과와 재조립 결과의 코드 배치나 바이트는 달라질 수 있다.
 
 ## 직접 작성한 계산
 

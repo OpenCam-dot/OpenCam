@@ -2,13 +2,13 @@
 
 이 폴더에서 아래 명령을 실행한다. Git 저장소, Cargo 의존성, npm 패키지는 필요 없다. 실행 파일이 같은 이름으로 다시 만들어지므로 수정 전 원본은 따로 보관한다.
 
-## LLVM 조립기와 MinGW만 사용하는 방법
+## LLVM-MinGW로 조립하는 방법
 
-Windows x64용 LLVM 23의 `llvm-mc`와 MinGW-w64 x64 GCC가 PATH에 있어야 한다. Linux에서도 같은 명령으로 Windows 실행 파일을 만들 수 있다. 이번 검증에는 LLVM 23.1.8과 GCC 14-posix를 썼다.
+내장 코덱과 같은 [LLVM-MinGW 20261202 UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202)의 `bin` 폴더를 PATH에 넣는다. Windows에서 코덱을 준비했다면 저장소 루트에서 `python -X utf8 -B media/prepare.py --llvm-bin`으로 경로를 확인할 수 있다. Linux에서도 같은 명령으로 Windows 실행 파일을 만들 수 있다.
 
 ```sh
-llvm-mc --triple=x86_64-pc-windows-gnu --mcpu=x86-64 --filetype=obj -o opencam.o opencam.s
-x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
+x86_64-w64-mingw32-clang -c -march=x86-64 -o opencam.o opencam.s
+x86_64-w64-mingw32-clang "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 ```
 
 - 테스트 묶음은 마지막 파일 이름을 `OpenCam-tests.exe`로 바꾼다. `native.txt`가 있는 녹화기 묶음은 `OpenCam-native.exe`로 바꾼다. 녹화기는 WebView2가 필요 없다.
@@ -28,6 +28,6 @@ x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 
 ## Node.js로 두 명령을 한 번에 실행하기
 
-- `node rebuild.mjs --llvm`로 LLVM 조립기와 MinGW를 부른다. 도구 이름이 다르면 환경 변수 `OPENCAM_ASM_MC`와 `OPENCAM_ASM_CC`를 사용한다.
-- 별도 LLVM을 설치하지 않았다면 `node rebuild.mjs`로 `rustc.txt`에 적힌 Rust 도구 모음의 LLVM 조립기를 부른다. 이 경우 `rustup target add x86_64-pc-windows-gnu`로 대상을 추가한다. MinGW는 두 방법 모두 필요하다.
+- `node rebuild.mjs`로 LLVM-MinGW의 Clang을 부른다. 실행 파일의 경로는 환경 변수 `OPENCAM_ASM_CC`로도 지정할 수 있다.
+- 별도 설치한 `llvm-mc`로 조립하려면 `node rebuild.mjs --llvm`을 쓴다. 조립기 경로는 `OPENCAM_ASM_MC`로 지정할 수 있다. 이때도 연결은 LLVM-MinGW로 한다.
 - 두 명령 모두 `--parts`를 덧붙이면 나눈 파일을 쓴다. 기본 입력은 `opencam.s`다.

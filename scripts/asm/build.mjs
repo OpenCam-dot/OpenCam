@@ -1,8 +1,8 @@
 // OpenCam과 Rust 의존성을 한 묶음으로 최적화하고 텍스트 어셈블리부터 다시 조립한다.
 // 기존에 수정한 .s를 덮어쓰지 않도록 매번 새 폴더를 만든다.
 import { execFileSync } from "node:child_process";
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { indexSymbols } from "./index.mjs";
 import { distributionReadme } from "../readme.mjs";
@@ -12,20 +12,38 @@ const root = resolve(scripts, "../..");
 const tests = process.argv.includes("--tests");
 const native = process.argv.includes("--native");
 if (native && tests) throw new Error("네이티브 녹화기와 본체 검사는 따로 빌드해 주세요.");
-const target = "x86_64-pc-windows-gnu";
+// 내장 코덱과 같은 UCRT와 예외 처리 라이브러리를 쓰도록 LLVM-MinGW로 연결한다.
+const target = "x86_64-pc-windows-gnullvm";
 const base = resolve(root, process.env.CARGO_TARGET_DIR || "src-tauri/target");
 const stage = join(base, "asm");
 mkdirSync(stage, { recursive: true });
 const dir = mkdtempSync(join(stage, native ? "native-" : tests ? "tests-" : "app-"));
 const helper = join(dir, process.platform === "win32" ? "collect.exe" : "collect");
-const cc = process.env.OPENCAM_ASM_CC || "x86_64-w64-mingw32-gcc";
+const compiler = "x86_64-w64-mingw32-clang";
+function findCompiler() {
+  if (process.env.OPENCAM_ASM_CC) return process.env.OPENCAM_ASM_CC;
+  if (process.platform === "win32") {
+    const bin = execFileSync("python", ["-X", "utf8", "-B", "media/prepare.py", "--llvm-bin"], { cwd: root, encoding: "utf8" }).trim();
+    const cc = join(bin, compiler + ".exe");
+    if (existsSync(cc)) return cc;
+  }
+  return compiler;
+}
+const cc = findCompiler();
 const env = {
   ...process.env,
   OPENCAM_ASM_CC: cc,
   OPENCAM_ASM_OUT: dir,
-  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: cc,
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER: cc,
+  CC_x86_64_pc_windows_gnullvm: cc,
+  AR_x86_64_pc_windows_gnullvm: "llvm-ar",
   LIBWEBP_SYS_STATIC: "1",
 };
+// C 라이브러리와 Windows 리소스를 만들 때도 같은 도구를 먼저 찾는다.
+if (dirname(cc) !== ".") {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+  env[key] = dirname(cc) + delimiter + (env[key] || "");
+}
 const run = (name, args) => execFileSync(name, args, { cwd: root, env, stdio: "inherit" });
 
 console.log("어셈블리 출력 폴더", dir);

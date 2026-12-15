@@ -24,7 +24,7 @@ npm run media:check -- src-tauri/target/release/opencam.exe native/target/releas
 ```
 
 - [packages.json](packages.json)의 원본과 도구를 받아 SHA-256을 확인한다. 다운로드는 `src-tauri/target/media/archives`, 구성마다 다른 빌드 폴더는 `src-tauri/target/media-*`, 연결할 라이브러리는 `src-tauri/target/media/out`에 둔다. 처음 한 번과 구성 변경 또는 빌드 폴더 정리 후에 `npm run media:build`를 실행한다. 확인한 다운로드가 있으면 다시 받지 않는다.
-- MSVC용 `opencam_media.lib`는 Rust가 제공하는 rust-lld로 연결한다. GCC 방식의 어셈블리 재조립은 `libopencam_media.a`를 쓴다. 두 라이브러리는 빌드에만 필요하다. [재조립 안내](../docs/assembly.md)
+- MSVC용 `opencam_media.lib`는 Rust가 제공하는 rust-lld로 연결한다. 어셈블리 재조립은 코덱과 같은 LLVM-MinGW와 `libopencam_media.a`를 쓴다. 두 라이브러리는 빌드에만 필요하다. [재조립 안내](../docs/assembly.md)
 - `media:check`는 각 실행 파일만 한글과 공백이 있는 임시 폴더에 복사하고 실행할 때 PATH를 비운다. 0.6초짜리 합성 화면과 신호음으로 저장·합치기·다시 읽기를 확인한다. 실제 화면과 소리 장치를 쓰지 않는다. NVIDIA 장치에서 가속 저장도 확인하려면 명령 끝에 `--nvidia`를 붙인다.
 
 ## 소스와 배포

@@ -40,7 +40,7 @@ for (let start = 0; start < source.length; line++) {
 if (!definitions.length || names.size !== symbols.length) throw new Error("함수와 기호 색인을 확인해 주세요.");
 
 const modules = new Set([
-  "audio", "capture", "collage", "effects", "export", "filters", "frame", "h264", "import", "magnifier",
+  "audio", "capture", "collage", "edit_memory", "effects", "export", "filters", "frame", "h264", "import", "magnifier",
   "project", "recorder", "recovery", "settings", "simd", "storage", "superres", "window_picker", "e2e_tests",
 ]);
 function group(name) {

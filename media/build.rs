@@ -4,7 +4,7 @@ fn main() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src-tauri/target/media/out");
     let archive = match std::env::var("TARGET").unwrap().as_str() {
         "x86_64-pc-windows-msvc" => "opencam_media.lib",
-        "x86_64-pc-windows-gnu" => "libopencam_media.a",
+        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-gnullvm" => "libopencam_media.a",
         _ => panic!("이 실험판의 내장 코덱은 Windows x64용입니다."),
     };
     let lib = dir.join(archive);

@@ -6,7 +6,7 @@
 
 | 실행 파일 | 쓰임 | 필요한 것 |
 | --- | --- | --- |
-| `OpenCam.exe` | 영역·창·전체 화면 녹화, 편집, GIF와 동영상 저장 | WebView2 Runtime. GNU 조립판은 동봉한 로더도 필요 |
+| `OpenCam.exe` | 영역·창·전체 화면 녹화, 편집, GIF와 동영상 저장 | WebView2 Runtime. LLVM-MinGW 조립판은 동봉한 로더도 필요 |
 | `OpenCam-native.exe` | 모니터 하나를 골라 MP4로 바로 저장하는 Win32 실험판 | 녹화할 모니터와 저장 공간 |
 | `mp4-bench.exe` | 녹화 없이 같은 영상을 여러 번 저장해 시간과 압축 메모리를 비교하는 콘솔 도구 | 임시 파일을 만들 공간 |
 
@@ -75,16 +75,17 @@ Win32로 먼저 분리한 범위는 녹화 창이다. 편집, 효과 타임라�
 
 ## 다시 빌드하고 확인하기
 
-Windows용 Rust 도구 모음과 Node.js 24를 쓴다. 어셈블리 재조립은 [기존 실험 안내](assembly.md)의 MinGW와 LLVM 설정을 따른다.
+Windows용 Rust 도구 모음과 Node.js 24를 쓴다. 어셈블리 재조립은 [조립 안내](assembly.md)의 LLVM-MinGW 설정을 따른다.
 
 ```sh
 npm ci
 npm run media:build
 npm run build
 npm run native:build
-npm run asm:build -- --llvm
-npm run asm:native -- --llvm
-npm run asm:test -- --llvm
+rustup target add x86_64-pc-windows-gnullvm
+npm run asm:build
+npm run asm:native
+npm run asm:test
 npm run asm:check
 npm run asm:compare
 npm run perf:mp4
