@@ -31,4 +31,5 @@ x86_64-w64-mingw32-clang "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 
 - `node rebuild.mjs`로 LLVM-MinGW의 Clang을 부른다. 실행 파일의 경로는 환경 변수 `OPENCAM_ASM_CC`로도 지정할 수 있다.
 - 별도 설치한 `llvm-mc`로 조립하려면 `node rebuild.mjs --llvm`을 쓴다. 조립기 경로는 `OPENCAM_ASM_MC`로 지정할 수 있다. 이때도 연결은 LLVM-MinGW로 한다.
+- `llvm-mc --version`과 묶음의 `rustc.txt`에서 LLVM 버전을 비교한다. LLVM 23으로 만든 코드의 `.seh_startepilogue` 등을 LLVM 19가 읽지 못한다. 이 경우 LLVM 23을 쓰거나 `--llvm`만 빼고 기본 조립기로 다시 시도한다. 예외 처리 지시문은 지우지 않는다.
 - 두 명령 모두 `--parts`를 덧붙이면 나눈 파일을 쓴다. 기본 입력은 `opencam.s`다.

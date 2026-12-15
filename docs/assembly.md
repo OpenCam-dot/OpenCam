@@ -48,7 +48,7 @@ x86_64-w64-mingw32-clang "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 3. 한 파일이 너무 크면 원본을 고치기 전에 `node parts.mjs`로 나눈다. 이미 `parts.s`가 있으면 이 단계는 생략한다. `parts.tsv`에서 기호를 찾아 해당 파일을 고친 뒤 위 조립 명령 마지막 인자로 `parts.s`를 쓴다. 원본과 나눈 파일은 서로 독립적이다.
 4. 명령 두 개를 한 번에 실행할 때는 `node rebuild.mjs`를 쓴다. `--parts`를 덧붙이면 나눈 파일을 쓴다. 같은 폴더의 실행 파일이 새 결과로 바뀐다.
 
-`rebuild.mjs`는 기본으로 Clang의 조립기를 사용한다. 별도로 설치한 `llvm-mc`를 쓰려면 `--llvm`을 붙인다. 링커는 `link.txt`에 적힌 순서대로 `lib/` 안의 라이브러리와 리소스를 연결한다. 일반 컴파일 결과와 재조립 결과의 코드 배치나 바이트는 달라질 수 있다.
+`rebuild.mjs`는 기본으로 Clang의 조립기를 사용한다. 별도로 설치한 `llvm-mc`를 쓰려면 `--llvm`을 붙인다. 이때 `rustc.txt`에 적힌 LLVM과 같은 버전대를 권장한다. LLVM 19는 LLVM 23으로 만든 코드의 일부 Windows 예외 처리 지시문을 읽지 못한다. 링커는 `link.txt`에 적힌 순서대로 `lib/` 안의 라이브러리와 리소스를 연결한다. 일반 컴파일 결과와 재조립 결과의 코드 배치나 바이트는 달라질 수 있다.
 
 ## 직접 작성한 계산
 
