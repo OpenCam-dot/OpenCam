@@ -46,6 +46,7 @@ export interface Settings {
   hotkeyRecord: string;
   hotkeyPause: string;
   hotkeyCtrlPrtsc: boolean;
+  autoEditMemory: boolean;
   maxEditMemoryMb: number;
   recDirectSave: boolean;
   mp4Gpu: boolean;
@@ -421,6 +422,7 @@ export const api = {
   recoveryOpen: (id: string) => invoke<ProjectView>("recovery_open", { id }),
   recoveryDiscard: (id: string) => invoke<void>("recovery_discard", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
+  autoEditMemoryMb: () => invoke<number>("auto_edit_memory_mb"),
   setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
   projectView: () => invoke<ProjectView>("project_view"),
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),

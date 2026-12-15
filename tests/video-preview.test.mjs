@@ -1,6 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readEndFrame } from "../src/videoPreview.ts";
+import { filePreviewModes, readEndFrame } from "../src/videoPreview.ts";
+import { VIDEO_EXTS } from "../src/dropHandling.ts";
+
+test("파일 관리에서 크거나 웹뷰가 재생하지 못하는 동영상은 첫 장면만 읽는다", () => {
+  const limit = 100 * 1024 * 1024;
+  for (const ext of VIDEO_EXTS) {
+    const path = `D:\\내 영상\\화면.테스트.${ext.toUpperCase()}`;
+    assert.deepEqual(filePreviewModes(path, limit + 1), ["frame"]);
+    const first = ext === "avif" ? ["image"] : ["mp4", "webm"].includes(ext) ? ["video"] : [];
+    assert.deepEqual(filePreviewModes(path, limit), [...first, "frame"]);
+  }
+  for (const ext of ["mov", "avi", "mkv"]) {
+    assert.deepEqual(filePreviewModes(`작은.${ext}`, 512), ["frame"]);
+  }
+});
+
+test("파일 관리에서 일반 그림은 영상으로 읽지 않고 실패해도 반복하지 않는다", () => {
+  for (const ext of ["png", "gif", "apng", "webp", "jpg", "jpeg", "bmp"]) {
+    assert.deepEqual(filePreviewModes(`화면.${ext}`, 512), ["image"]);
+    assert.deepEqual(filePreviewModes(`화면.${ext}`, 101 * 1024 * 1024), []);
+  }
+});
 
 test("느린 영상과 빠른 영상 모두 구간이 끝나기 직전의 장면을 고른다", async () => {
   for (const fps of [1, 5, 10, 15, 24, 25, 30, 60, 120]) {

@@ -1602,15 +1602,55 @@ impl Drop for Mp4Stream {
     }
 }
 
+/// 영상과 같은 폴더에서 이번 녹화에 쓸 빈 파일을 먼저 확보한다.
+/// 이전 녹화의 파일이 남아 있으면 다른 이름으로 다시 시도한다.
+#[derive(Debug)]
+pub(crate) struct RecordingTemp(PathBuf);
+
+impl RecordingTemp {
+    fn reserve(video: &Path, kind: &str) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = video.parent().context("녹화 파일을 저장할 폴더가 없습니다")?;
+        std::fs::create_dir_all(dir)?;
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".opencam-{}-{seq}.{kind}.tmp", std::process::id());
+            let path = dir.join(name);
+            match std::fs::File::create_new(&path) {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("녹화용 임시 파일을 만들 수 없습니다"),
+            }
+        }
+    }
+
+    pub(crate) fn audio(video: &Path) -> Result<Self> {
+        Self::reserve(video, "audio")
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RecordingTemp {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// 16비트 스테레오 소리를 stdin으로 받아 AAC 파일로 만드는 ffmpeg를 띄운다.
 /// 녹화하는 동안 소리를 미리 바꿔 두면, 녹화가 끝났을 때 영상에 붙이기만 하면 된다.
-pub fn aac_encoder(path: &Path, rate: u32) -> Result<std::process::Child> {
+pub(crate) fn aac_encoder(audio: &RecordingTemp, rate: u32) -> Result<std::process::Child> {
     let mut cmd = ffmpeg()?;
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
         .args(["-f", "s16le", "-ar", &rate.to_string(), "-ac", "2", "-i", "pipe:0"])
         // AAC는 48000Hz까지가 무난하다
         .args(["-c:a", "aac", "-b:a", "160k", "-ar", &rate.min(48000).to_string(), "-f", "mp4"])
-        .arg(path)
+        .arg(audio.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1623,7 +1663,7 @@ pub fn aac_encoder(path: &Path, rate: u32) -> Result<std::process::Child> {
 pub fn finish_mp4(video: &Path, audio: Option<&Path>, total: std::time::Duration) -> Result<()> {
     let mut cmd = ffmpeg()?;
     // 새 파일로 만든 뒤 성공했을 때만 원래 파일과 바꾼다
-    let tmp = video.with_extension("mux.tmp");
+    let mut tmp = RecordingTemp::reserve(video, "mux")?;
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(video);
     if let Some(audio) = audio {
         cmd.arg("-i").arg(audio).args(["-map", "0:v:0", "-map", "1:a:0"]);
@@ -1631,25 +1671,24 @@ pub fn finish_mp4(video: &Path, audio: Option<&Path>, total: std::time::Duration
     cmd.args(["-c", "copy"])
         .args(["-t", &format!("{:.3}", total.as_secs_f64())])
         .args(["-movflags", "+faststart", "-f", "mp4"])
-        .arg(&tmp)
+        .arg(tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let status = cmd.status().context("ffmpeg 실행 실패")?;
     if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
         bail!("ffmpeg 종료 코드 {:?}", status.code());
     }
     // 막 만든 MP4는 백신 같은 다른 프로그램이 잠깐 잡고 있을 수 있어, 바꾸기를 몇 번 다시 해 본다
     let mut tries = 0;
-    while let Err(e) = std::fs::rename(&tmp, video) {
+    while let Err(e) = std::fs::rename(tmp.path(), video) {
         tries += 1;
         if tries >= 5 {
-            let _ = std::fs::remove_file(&tmp);
             return Err(e).context("마무리한 파일로 바꾸지 못했습니다");
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    tmp.0.clear(); // 이동을 끝냈으므로 이전 경로를 지우지 않는다.
     Ok(())
 }
 
@@ -2035,7 +2074,16 @@ mod tests {
         assert!(!probe_audio(&video).0);
         let before = std::fs::metadata(&video).unwrap().len();
         // 소리: 0.5초 무음 뒤에 0.9초 동안 440Hz 음 (영상보다 0.4초 길다)
-        let audio = dir.join("a.tmp");
+        // 예전 이름으로 남아 있는 파일은 성공·실패 어느 쪽에서도 건드리지 않는다.
+        let old_audio = video.with_extension("audio.tmp");
+        let old_mux = video.with_extension("mux.tmp");
+        std::fs::write(&old_audio, b"old audio").unwrap();
+        std::fs::write(&old_mux, b"old mux").unwrap();
+        let audio = RecordingTemp::audio(&video).unwrap();
+        let other = RecordingTemp::audio(&video).unwrap();
+        assert_ne!(audio.path(), other.path());
+        assert_eq!(audio.path().parent(), video.parent());
+        drop(other);
         let mut encoder = aac_encoder(&audio, 48000).unwrap();
         let pcm: Vec<u8> = (0..48000 * 14 / 10)
             .flat_map(|i| {
@@ -2045,12 +2093,13 @@ mod tests {
             .collect();
         encoder.stdin.take().unwrap().write_all(&pcm).unwrap();
         assert!(encoder.wait().unwrap().success());
-        finish_mp4(&video, Some(&audio), std::time::Duration::from_secs(1)).unwrap();
+        finish_mp4(&video, Some(audio.path()), std::time::Duration::from_secs(1)).unwrap();
+        drop(audio);
         let (has_audio, secs) = probe_audio(&video);
         assert!(has_audio);
         assert!((secs - 1.0).abs() < 0.1, "영상 길이에서 잘라야 한다: {secs}초");
         assert!(std::fs::metadata(&video).unwrap().len() > before);
-        assert!(!video.with_extension("mux.tmp").exists(), "임시 파일을 남기지 않는다");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         // 소리를 다시 풀어 보면 음이 0.5초에서 시작한다 (변환·붙이기를 거쳐도 화면과 어긋나지 않는다)
         let out = ffmpeg()
             .unwrap()
@@ -2065,10 +2114,13 @@ mod tests {
         let kept = std::fs::read(&video).unwrap();
         assert!(finish_mp4(&video, Some(&dir.join("none.tmp")), std::time::Duration::from_secs(1)).is_err());
         assert_eq!(std::fs::read(&video).unwrap(), kept);
-        assert!(!video.with_extension("mux.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         // 소리 없이 마무리만 해도 된다
         finish_mp4(&video, None, std::time::Duration::from_secs(1)).unwrap();
         assert!(probe_audio(&video).0, "이미 들어 있는 소리는 그대로");
+        assert_eq!(std::fs::read(&old_audio).unwrap(), b"old audio");
+        assert_eq!(std::fs::read(&old_mux).unwrap(), b"old mux");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

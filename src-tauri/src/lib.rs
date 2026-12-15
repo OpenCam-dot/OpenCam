@@ -3,6 +3,7 @@
 mod audio;
 mod capture;
 mod collage;
+mod edit_memory;
 mod effects;
 #[cfg(test)]
 mod e2e_tests;
@@ -409,7 +410,7 @@ fn start_recording(
         let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
         // PC 소리도 넣기로 했으면 소리부터 받기 시작한다. 소리 장치를 못 열면 알리고 소리 없이 녹화한다.
         let audio = if s.rec_direct_save_audio {
-            audio::AudioCapture::start(&path.with_extension("audio.tmp"))
+            audio::AudioCapture::start(&path)
                 .inspect_err(|e| audio_warning = Some(format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})")))
                 .ok()
         } else {
@@ -439,7 +440,7 @@ fn start_recording(
         direct_only: s.rec_direct_only,
         audio,
         drop_frames_after_limit: s.rec_direct_save_drop_frames,
-        max_bytes: s.max_edit_bytes(),
+        max_bytes: edit_memory::limit_bytes(&s),
         cursor: CursorOptions {
             draw: s.capture_cursor,
             highlight: s.cursor_highlight,
@@ -727,6 +728,11 @@ fn get_settings(state: State<AppState>) -> Settings {
 }
 
 #[tauri::command]
+fn auto_edit_memory_mb() -> u32 {
+    edit_memory::automatic_mb()
+}
+
+#[tauri::command]
 fn set_settings(app: AppHandle, state: State<AppState>, mut settings: Settings) -> CmdResult<()> {
     // 소리는 바로 저장하는 MP4에만 들어간다. MP4 저장을 끄면 소리 넣기도 같이 꺼 둔다
     // (나중에 MP4 저장만 켰는데 소리가 말없이 들어가는 일이 없게).
@@ -985,7 +991,7 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             EditOp::Zoom { start, zoom } => p.zoom_fx(start, &zoom),
             EditOp::Summarize { options } => p.summarize(options),
             EditOp::Upscale { factor } => {
-                let max = state.settings.lock().max_edit_bytes();
+                let max = edit_memory::limit_bytes(&state.settings.lock());
                 if let Err(e) = p.upscale(factor, max) {
                     message = Some(e);
                 }
@@ -1539,7 +1545,7 @@ async fn probe_video(path: String) -> CmdResult<import::VideoInfo> {
 // ---------- 새로 만들기·콜라주 ----------
 
 fn memory_limit(app: &AppHandle) -> usize {
-    app.state::<AppState>().settings.lock().max_edit_bytes()
+    edit_memory::limit_bytes(&app.state::<AppState>().settings.lock())
 }
 
 /// 한 색(또는 투명) 배경의 빈 영상
@@ -1900,7 +1906,7 @@ fn export_settings(path: String, mut settings: Settings) -> CmdResult<()> {
 #[tauri::command]
 fn import_settings(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<Settings> {
     let text = std::fs::read_to_string(&path).map_err(err)?;
-    let s: Settings = serde_json::from_str(&text).map_err(|e| format!("OpenCam 설정 파일이 아닙니다: {e}"))?;
+    let s = settings::from_json(&text).map_err(|e| format!("OpenCam 설정 파일이 아닙니다: {e}"))?;
     set_settings(app, state, s.clone())?;
     Ok(s)
 }
@@ -2517,6 +2523,7 @@ pub fn run() {
             show_recorder,
             quit_app,
             get_settings,
+            auto_edit_memory_mb,
             set_settings,
             project_view,
             edit,

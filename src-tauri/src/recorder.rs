@@ -229,9 +229,10 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     let direct = opts.direct.take();
     // MP4에 넣을 소리. 녹화 시간이 흐르기 시작한 때와 멈춘 때를 알려 줘 영상과 맞춘다.
     let audio = opts.audio.take();
-    let space = direct
-        .as_ref()
-        .and_then(|out| storage::Watch::start(out.path.parent()?.to_owned(), audio.as_ref().map(|_| out.path.clone())));
+    let space = direct.as_ref().and_then(|out| {
+        let files = audio.as_ref().map(|a| storage::MuxFiles { video: out.path.clone(), audio: a.path().to_owned() });
+        storage::Watch::start(out.path.parent()?.to_owned(), files)
+    });
     // MP4에 넣은 프레임 수. 녹화 시간 × FPS만큼 되도록 맞춰 넣는다.
     let mut written = 0u64;
     // 메모리 한도 뒤로는 편집용 프레임을 모으지 않는다 (바로 저장일 때)
@@ -439,7 +440,7 @@ fn finish_sound(audio: AudioCapture, saved: &Result<PathBuf, String>, total: Dur
     };
     // 영상을 저장하지 못했으면 할 일이 없다
     let path = saved.as_ref().ok()?;
-    let sound = (file.frames > 0).then_some(file.path.as_path());
+    let sound = (file.frames > 0).then_some(file.path());
     match crate::export::finish_mp4(path, sound, total) {
         Ok(()) => file.warning.take(),
         Err(e) => {
@@ -697,12 +698,13 @@ mod tests {
     fn direct_recording_with_sound_has_an_audio_track_as_long_as_the_video() {
         let dir = std::env::temp_dir().join(format!("opencam_direct_audio_{}", std::process::id()));
         let direct = Mp4Stream::start(&dir.join("d.mp4"), 4, 4, 50, 80, false).unwrap();
-        let Ok(sound) = AudioCapture::start(&dir.join("d.audio.tmp")) else {
+        let Ok(sound) = AudioCapture::start(&dir.join("d.mp4")) else {
             eprintln!("소리 장치가 없어 건너뜀");
             let _ = direct.finish();
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
+        let audio_path = sound.path().to_owned();
         let opts = RecordOptions {
             region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
@@ -735,7 +737,7 @@ mod tests {
         assert!(has_audio);
         // 일시정지 0.4초는 빠지고 약 1초
         assert!((0.8..1.3).contains(&secs), "{secs}초");
-        assert!(!dir.join("d.audio.tmp").exists(), "소리 임시 파일을 남기지 않는다");
+        assert!(!audio_path.exists(), "소리 임시 파일을 남기지 않는다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

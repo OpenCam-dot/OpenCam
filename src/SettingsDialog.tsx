@@ -33,10 +33,19 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
   const [version, setVersion] = useState("");
   const [checking, setChecking] = useState(false);
   const [licenses, setLicenses] = useState(false);
+  const [autoMb, setAutoMb] = useState<number | null>(null);
 
   useEffect(() => {
     getVersion().then(setVersion);
   }, []);
+
+  useEffect(() => {
+    if (tab !== "녹화" || !s.autoEditMemory) return;
+    let active = true;
+    setAutoMb(null);
+    api.autoEditMemoryMb().then((mb) => { if (active) setAutoMb(mb); }).catch(() => {});
+    return () => { active = false; };
+  }, [tab, s.autoEditMemory]);
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((cur) => ({ ...cur, [k]: v }));
   const num = (k: keyof Settings, lo: number, hi: number) => (v: number) =>
@@ -161,16 +170,29 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     </select>
                   </Field>
                   <Field label="편집 메모리 한도">
-                    <NumInput
-                      value={s.maxEditMemoryMb}
-                      min={64}
-                      max={65536}
-                      unit="MB"
-                      label="편집 메모리 한도"
-                      wide
-                      onChange={num("maxEditMemoryMb", 64, 65536)}
-                    />
+                    <select
+                      aria-label="편집 메모리 한도 방식"
+                      value={s.autoEditMemory ? "auto" : "manual"}
+                      onChange={(e) => set("autoEditMemory", e.target.value === "auto")}
+                    >
+                      <option value="auto">자동</option>
+                      <option value="manual">직접 입력</option>
+                    </select>
+                    {s.autoEditMemory ? (
+                      autoMb !== null && <span>현재 기준 약 {autoMb.toLocaleString("ko-KR")}MB</span>
+                    ) : (
+                      <NumInput
+                        value={s.maxEditMemoryMb}
+                        min={64}
+                        max={65536}
+                        unit="MB"
+                        label="편집 메모리 한도"
+                        wide
+                        onChange={num("maxEditMemoryMb", 64, 65536)}
+                      />
+                    )}
                   </Field>
+                  {s.autoEditMemory && <p className="hint">작업을 시작할 때 PC의 전체 메모리와 남은 메모리에 맞춰 한도를 정합니다.</p>}
                   <Check label="화면 변화 없으면 프레임 합치기" checked={s.skipSameFrame} onChange={(v) => set("skipSameFrame", v)} />
                   <Check
                     label="녹화 중 다른 창에서도 Ctrl+S로 화면 저장"
@@ -186,7 +208,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                 </Section>
                 <Section title="MP4 인코딩">
                   <Check label="녹화와 편집 저장에 GPU 우선 사용" checked={s.mp4Gpu} onChange={(v) => set("mp4Gpu", v)} />
-                  <p className="hint">시작할 때 GPU를 확인합니다. 사용할 수 없으면 CPU로 저장합니다. 화질과 파일 크기는 달라질 수 있습니다.</p>
+                  <p className="hint">MP4 저장을 시작할 때 GPU를 시험합니다. 사용할 수 없으면 CPU로 저장합니다. 화질과 파일 크기는 달라질 수 있습니다.</p>
                 </Section>
                 <Section title="MP4 바로 저장">
                   <Check

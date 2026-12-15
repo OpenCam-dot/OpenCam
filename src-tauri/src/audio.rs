@@ -9,6 +9,7 @@
 //! - 일시정지한 동안의 소리는 버린다 (녹화 스레드가 `mark`로 알려 준다)
 //! - 녹화 중 기본 출력 장치가 바뀌면(이어폰 연결 등) 새 장치로 옮겨 받는다
 
+use crate::export::RecordingTemp;
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -16,7 +17,6 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
@@ -58,16 +58,16 @@ pub fn now() -> i64 {
 /// 녹음한 소리 파일 (AAC). 다 쓰고 버리면 파일도 지운다.
 #[derive(Debug)]
 pub struct AudioFile {
-    pub path: PathBuf,
+    temp: RecordingTemp,
     /// 들어 있는 길이 (샘플 묶음 수). 0이면 넣을 소리가 없다.
     pub frames: u64,
     /// 녹음 중 생긴 문제 (소리 장치가 바뀜 등). 사용자에게 알린다.
     pub warning: Option<String>,
 }
 
-impl Drop for AudioFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+impl AudioFile {
+    pub fn path(&self) -> &Path {
+        self.temp.path()
     }
 }
 
@@ -86,29 +86,32 @@ type Captured = (u64, Option<String>);
 
 pub struct AudioCapture {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
-    done_rx: mpsc::Receiver<Result<Captured>>,
+    done_rx: mpsc::Receiver<Result<AudioFile>>,
     path: PathBuf,
 }
 
 impl AudioCapture {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// 소리 받기를 시작한다. 장치가 없거나 열 수 없으면 바로 오류를 돌려준다.
     /// `mark(시각, true)`를 부르기 전의 소리는 버린다.
-    pub fn start(path: &Path) -> Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+    pub fn start(video: &Path) -> Result<Self> {
+        let temp = RecordingTemp::audio(video)?;
+        let path = temp.path().to_owned();
         let shared =
             Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let (s, p) = (shared.clone(), path.to_path_buf());
-        let thread = std::thread::Builder::new().name("opencam-audio".into()).spawn(move || {
-            let res = capture_thread(&s, &p, tx);
+        let s = shared.clone();
+        // 녹음 스레드가 파일을 맡고, 인코더가 끝나야 영상에 붙일 수 있게 넘긴다.
+        // 취소하거나 기다리다 그만둔 경우에도 쓰기가 끝난 뒤 이 파일만 지워진다.
+        std::thread::Builder::new().name("opencam-audio".into()).spawn(move || {
+            let res = capture_thread(&s, &temp, tx).map(|(frames, warning)| AudioFile { temp, frames, warning });
             let _ = done_tx.send(res);
         })?;
-        // 여기서 오류로 나가면 Drop이 스레드를 멈추고 파일을 지운다
-        let capture = AudioCapture { shared, thread: Some(thread), done_rx, path: path.to_path_buf() };
+        let capture = AudioCapture { shared, done_rx, path };
         // 보통 0.1초 안에 열린다. 녹화 시작이 오래 멈추지 않게 2초만 기다린다.
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(capture),
@@ -128,60 +131,23 @@ impl AudioCapture {
         self.finish_within(total, Duration::from_secs(5))
     }
 
-    fn finish_within(mut self, total: Duration, timeout: Duration) -> Result<AudioFile> {
+    fn finish_within(self, total: Duration, timeout: Duration) -> Result<AudioFile> {
         *self.shared.total.lock() = Some(total);
         self.shared.stop.store(true, Ordering::SeqCst);
-        // 여기서부터 파일은 AudioFile이 맡는다 (오류로 나가도 지워진다)
-        let mut file = AudioFile { path: self.path.clone(), frames: 0, warning: None };
-        let res = match self.done_rx.recv_timeout(timeout) {
-            Ok(res) => {
-                if let Some(t) = self.thread.take() {
-                    let _ = t.join();
-                }
-                res
-            }
+        match self.done_rx.recv_timeout(timeout) {
+            Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // 소리 장치가 응답하지 않아도 녹화 마무리가 영영 멈추지 않게 정리를 다른 스레드에 넘긴다.
-                // AudioFile도 지우겠지만, 스레드가 끝나기 전까지는 파일이 잠겨 있을 수 있어 스레드 종료 뒤에도 지운다.
-                if let Some(t) = self.thread.take() {
-                    let path = self.path.clone();
-                    let _ = std::thread::Builder::new().name("opencam-audio-cleanup".into()).spawn(move || {
-                        let _ = t.join();
-                        let _ = std::fs::remove_file(&path);
-                    });
-                }
-                return Err(anyhow!("소리 장치가 응답하지 않아 소리를 마무리하지 못했습니다"));
+                Err(anyhow!("소리 장치가 응답하지 않아 소리를 마무리하지 못했습니다"))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(t) = self.thread.take() {
-                    let _ = t.join();
-                }
-                return Err(anyhow!("소리 녹음이 비정상으로 끝났습니다"));
-            }
-        }?;
-        (file.frames, file.warning) = res;
-        Ok(file)
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("소리 녹음이 비정상으로 끝났습니다")),
+        }
     }
 }
 
 impl Drop for AudioCapture {
     fn drop(&mut self) {
-        // finish 없이 버려졌으면 (녹화를 시작하지 못함) 조용히 정리한다.
-        // 소리 장치가 응답하지 않아 버려진 경우에는 스레드가 언제 끝날지 모른다. 여기서 기다리면
-        // 녹화를 시작하던 쪽(녹화 잠금을 쥐고 있음)까지 멈춰 앱 전체가 얼어붙으므로, 기다림과
-        // 파일 지우기는 다른 스레드에 맡긴다.
-        if let Some(t) = self.thread.take() {
-            self.shared.stop.store(true, Ordering::SeqCst);
-            let path = self.path.clone();
-            let cleanup = move || {
-                let _ = t.join();
-                let _ = std::fs::remove_file(&path);
-            };
-            if let Err(e) = std::thread::Builder::new().name("opencam-audio-cleanup".into()).spawn(cleanup) {
-                // 스레드를 못 만들면 기다리지 않고 놓아 둔다 (파일은 남을 수 있다)
-                eprintln!("소리 정리 스레드를 만들 수 없음: {e}");
-            }
-        }
+        // 장치가 응답하지 않아도 녹화를 멈추는 쪽은 기다리지 않는다.
+        self.shared.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -486,26 +452,26 @@ unsafe fn drain(s: &Session, mut f: impl FnMut(i64, &[u8], u32, bool)) -> window
     }
 }
 
-fn capture_thread(shared: &Shared, path: &Path, ready: mpsc::Sender<Result<()>>) -> Result<Captured> {
+fn capture_thread(shared: &Shared, temp: &RecordingTemp, ready: mpsc::Sender<Result<()>>) -> Result<Captured> {
     unsafe {
         if let Err(e) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
             let _ = ready.send(Err(anyhow!("소리 기능을 준비할 수 없습니다: {e}")));
             return Ok((0, None));
         }
-        let result = capture_loop(shared, path, ready);
+        let result = capture_loop(shared, temp, ready);
         CoUninitialize();
         result
     }
 }
 
-unsafe fn capture_loop(shared: &Shared, path: &Path, ready: mpsc::Sender<Result<()>>) -> Result<Captured> {
+unsafe fn capture_loop(shared: &Shared, temp: &RecordingTemp, ready: mpsc::Sender<Result<()>>) -> Result<Captured> {
     unsafe {
         let start = || -> Result<_> {
             let en: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("소리 장치 목록을 열 수 없습니다")?;
             let session = open(&en)?;
             // 받은 소리를 그때그때 AAC로 바꿔 줄 ffmpeg
-            let mut encoder = crate::export::aac_encoder(path, session.fmt.rate)?;
+            let mut encoder = crate::export::aac_encoder(temp, session.fmt.rate)?;
             let input = encoder.stdin.take().ok_or_else(|| anyhow!("소리 변환을 시작할 수 없습니다"))?;
             Ok((en, session, encoder, input))
         };
@@ -758,14 +724,15 @@ mod tests {
     /// 이 PC의 실제 출력 장치에서 잠깐 받아 본다. 장치가 없으면(원격 접속 등) 건너뛴다.
     #[test]
     fn real_device_gives_a_sound_file_of_the_asked_length() {
-        let path = std::env::temp_dir().join(format!("opencam_audio_{}_real.tmp", std::process::id()));
-        let cap = match AudioCapture::start(&path) {
+        let video = std::env::temp_dir().join("real.mp4");
+        let cap = match AudioCapture::start(&video) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("소리 장치가 없어 건너뜀: {e:#}");
                 return;
             }
         };
+        let path = cap.path().to_owned();
         cap.mark(now(), true);
         std::thread::sleep(Duration::from_millis(600));
         cap.mark(now(), false);
@@ -782,10 +749,11 @@ mod tests {
 
     #[test]
     fn a_capture_that_never_finished_leaves_no_file() {
-        let path = std::env::temp_dir().join(format!("opencam_audio_{}_dropped.tmp", std::process::id()));
-        let Ok(cap) = AudioCapture::start(&path) else {
+        let video = std::env::temp_dir().join("dropped.mp4");
+        let Ok(cap) = AudioCapture::start(&video) else {
             return;
         };
+        let path = cap.path().to_owned();
         drop(cap);
         // 정리는 다른 스레드가 하므로 잠깐 기다린다
         let t = Instant::now();
@@ -795,21 +763,41 @@ mod tests {
         assert!(!path.exists());
     }
 
+    // 실제 장치 대신 보내는 쪽이 소리 파일을 쥐고 완료 시점을 정한다.
+    fn pending_capture() -> (AudioCapture, mpsc::Sender<Result<AudioFile>>, AudioFile) {
+        let shared =
+            Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
+        let (tx, done_rx) = mpsc::channel();
+        let temp = RecordingTemp::audio(&std::env::temp_dir().join("test.mp4")).unwrap();
+        let path = temp.path().to_owned();
+        (AudioCapture { shared, done_rx, path }, tx, AudioFile { temp, frames: 1, warning: None })
+    }
+
+    #[test]
+    fn only_the_owner_removes_its_audio_after_use() {
+        let (cap, tx, file) = pending_capture();
+        let path = cap.path().to_owned();
+        tx.send(Ok(file)).unwrap();
+        let ready = cap.finish(Duration::ZERO).unwrap();
+        assert_eq!(ready.path(), path);
+        assert!(path.exists());
+        drop(ready);
+        assert!(!path.exists());
+    }
+
     /// 소리 장치가 응답하지 않아 버려도, 버리는 쪽은 기다리지 않는다 (녹화 시작이 멈추지 않는다)
     #[test]
     fn dropping_a_stuck_capture_does_not_wait_for_it() {
-        let shared =
-            Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
-        let (_done_tx, done_rx) = mpsc::channel();
-        // 응답 없는 장치처럼 3초 동안 끝나지 않는 스레드
-        let thread = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(3));
-        });
-        let path = std::env::temp_dir().join(format!("opencam_audio_{}_stuck.tmp", std::process::id()));
-        let cap = AudioCapture { shared, thread: Some(thread), done_rx, path };
+        let (cap, tx, file) = pending_capture();
+        let path = cap.path().to_owned();
+        let shared = cap.shared.clone();
         let t = Instant::now();
         drop(cap);
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(shared.stop.load(Ordering::SeqCst));
+        assert!(path.exists());
+        assert!(tx.send(Ok(file)).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -828,17 +816,17 @@ mod tests {
 
     #[test]
     fn finishing_a_stuck_capture_times_out_without_hanging() {
-        let shared =
-            Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
-        let (_done_tx, done_rx) = mpsc::channel();
-        let thread = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(2));
-        });
-        let path = std::env::temp_dir().join(format!("opencam_audio_{}_finish_stuck.tmp", std::process::id()));
-        let cap = AudioCapture { shared, thread: Some(thread), done_rx, path };
+        let (cap, tx, file) = pending_capture();
+        let path = cap.path().to_owned();
         let t = Instant::now();
         let err = cap.finish_within(Duration::from_millis(500), Duration::from_millis(80)).unwrap_err();
         assert!(err.to_string().contains("응답하지 않아"), "{err}");
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(path.exists());
+        let (next, _, next_file) = pending_capture();
+        assert_ne!(next.path(), path);
+        assert!(tx.send(Ok(file)).is_err());
+        assert!(!path.exists());
+        assert!(next_file.path().exists());
     }
 }

@@ -2092,6 +2092,7 @@ input[type="range"]:focus-visible {
 }
 
 .manage-preview {
+  position: relative;
   flex: 2;
   display: flex;
   align-items: center;
@@ -2106,6 +2107,17 @@ input[type="range"]:focus-visible {
 .manage-preview video {
   max-width: 100%;
   max-height: 100%;
+}
+
+.manage-preview .preview-label {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  color: white;
+  background: rgba(0, 0, 0, 0.7);
+  font-size: 12px;
 }
 
 /* 확인·입력 창은 다른 대화상자보다 위에 */

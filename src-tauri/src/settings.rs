@@ -40,10 +40,12 @@ pub struct Settings {
     pub hotkey_record: String,
     pub hotkey_pause: String,
     pub hotkey_ctrl_prtsc: bool,
+    /// 자동일 때도 마지막으로 직접 입력한 값은 보관한다.
+    pub auto_edit_memory: bool,
     pub max_edit_memory_mb: u32,
     /// 녹화 중 MP4로 바로 저장
     pub rec_direct_save: bool,
-    /// MP4 인코더는 사용자가 선택하면 GPU부터 시험한다.
+    /// MP4는 기본으로 GPU부터 시험하고 사용할 수 없으면 CPU를 쓴다.
     pub mp4_gpu: bool,
     /// 편집용 압축 프레임을 쌓지 않고 파일만 만든다.
     pub rec_direct_only: bool,
@@ -125,12 +127,9 @@ pub struct Settings {
     pub reduce_keep_speed: bool,
 }
 
-impl Settings {
-    /// 편집 메모리 한도 (바이트). 너무 작게 적어도 64MB는 쓴다.
-    pub fn max_edit_bytes(&self) -> usize {
-        self.max_edit_memory_mb.max(64) as usize * 1024 * 1024
-    }
+const OLD_EDIT_MEMORY_MB: u32 = 4096;
 
+impl Settings {
     pub fn push_recent(&mut self, path: &str) {
         let p = path.trim();
         if p.is_empty() {
@@ -187,9 +186,10 @@ impl Default for Settings {
             hotkey_record: "F2".into(),
             hotkey_pause: "F3".into(),
             hotkey_ctrl_prtsc: false,
-            max_edit_memory_mb: 4096,
+            auto_edit_memory: true,
+            max_edit_memory_mb: OLD_EDIT_MEMORY_MB,
             rec_direct_save: false,
-            mp4_gpu: false,
+            mp4_gpu: true,
             rec_direct_only: false,
             rec_direct_save_audio: false,
             rec_direct_save_quality: 90,
@@ -262,8 +262,20 @@ fn settings_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("OpenCam").join("settings.json")
 }
 
+/// 앱 시작과 설정 가져오기에서 예전 설정을 똑같이 해석한다.
+pub fn from_json(text: &str) -> serde_json::Result<Settings> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let legacy = value.get("autoEditMemory").is_none();
+    let mut s: Settings = serde_json::from_value(value)?;
+    // 이전 기본값은 자동으로 전환하고, 기본값과 다르게 저장한 한도는 직접 입력으로 유지한다.
+    if legacy {
+        s.auto_edit_memory = s.max_edit_memory_mb == OLD_EDIT_MEMORY_MB;
+    }
+    Ok(s)
+}
+
 pub fn load() -> Settings {
-    std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(settings_path()).ok().and_then(|s| from_json(&s).ok()).unwrap_or_default()
 }
 
 pub fn save(s: &Settings) -> anyhow::Result<()> {
@@ -293,6 +305,27 @@ pub fn save(s: &Settings) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_and_upgraded_settings_choose_memory_and_gpu_without_enabling_recording() {
+        for s in [Settings::default(), from_json("{}").unwrap(), from_json(r#"{"maxEditMemoryMb":4096}"#).unwrap()] {
+            assert!(s.auto_edit_memory && s.mp4_gpu);
+            assert!(!s.rec_direct_save && !s.rec_direct_save_audio && !s.rec_direct_only);
+        }
+        let old = from_json(r#"{"maxEditMemoryMb":1536,"mp4Gpu":false,"recDirectSave":true}"#).unwrap();
+        assert_eq!(old.max_edit_memory_mb, 1536);
+        assert!(!old.auto_edit_memory && !old.mp4_gpu && old.rec_direct_save);
+    }
+
+    #[test]
+    fn explicit_modes_survive_saving_and_importing_settings() {
+        for (auto, mb) in [(false, 4096), (true, 1536)] {
+            let s = Settings { auto_edit_memory: auto, max_edit_memory_mb: mb, mp4_gpu: false, ..Settings::default() };
+            let copy = from_json(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!((copy.auto_edit_memory, copy.max_edit_memory_mb), (auto, mb));
+            assert!(!copy.mp4_gpu);
+        }
+    }
 
     #[test]
     fn old_recording_limits_are_ignored_without_losing_other_settings() {

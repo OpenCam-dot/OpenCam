@@ -47,13 +47,20 @@ fn warning(free: u64, reserve: u64) -> Option<Warning> {
     Some(Warning { urgent, message })
 }
 
-fn mux_bytes(video: &Path) -> u64 {
-    let size = |p: &Path| p.metadata().map(|m| m.len()).unwrap_or(0);
-    size(video).saturating_add(size(&video.with_extension("audio.tmp")))
+pub struct MuxFiles {
+    pub video: PathBuf,
+    pub audio: PathBuf,
 }
 
-pub fn check(dir: &Path, with_audio: Option<&Path>) -> Option<Warning> {
-    warning(free_space(dir)?, with_audio.map_or(0, mux_bytes))
+impl MuxFiles {
+    fn bytes(&self) -> u64 {
+        let size = |p: &Path| p.metadata().map(|m| m.len()).unwrap_or(0);
+        size(&self.video).saturating_add(size(&self.audio))
+    }
+}
+
+pub fn check(dir: &Path, with_audio: Option<&MuxFiles>) -> Option<Warning> {
+    warning(free_space(dir)?, with_audio.map_or(0, MuxFiles::bytes))
 }
 
 /// 네트워크 드라이브의 응답이 늦어도 화면과 녹화가 기다리지 않는다.
@@ -64,7 +71,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn start(dir: PathBuf, with_audio: Option<PathBuf>) -> Option<Self> {
+    pub fn start(dir: PathBuf, with_audio: Option<MuxFiles>) -> Option<Self> {
         let (stop, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let out = latest.clone();
@@ -72,7 +79,7 @@ impl Watch {
             .name("opencam-space".into())
             .spawn(move || {
                 loop {
-                    let value = check(&dir, with_audio.as_deref());
+                    let value = check(&dir, with_audio.as_ref());
                     *out.lock() = value;
                     if rx.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout) {
                         break;
@@ -109,23 +116,25 @@ mod tests {
         use std::fs::{self, File};
         let dir = std::env::temp_dir().join(format!("opencam_mux_space_{}", std::process::id()));
         fs::create_dir(&dir)?;
-        let video = dir.join("녹화.1.mp4");
-        let audio = dir.join("녹화.1.audio.tmp");
-        let v = File::create_new(&video)?;
+        let files = MuxFiles { video: dir.join("녹화.1.mp4"), audio: dir.join(".opencam-2-3.audio.tmp") };
+        let old = files.video.with_extension("audio.tmp");
+        fs::write(&old, b"unrelated")?;
+        let v = File::create_new(&files.video)?;
         v.set_len(1024)?;
-        assert_eq!(mux_bytes(&video), 1024);
-        let a = File::create_new(&audio)?;
+        assert_eq!(files.bytes(), 1024);
+        let a = File::create_new(&files.audio)?;
         a.set_len(256)?;
         let free = 1024 * MIB + 1280;
-        assert_eq!(mux_bytes(&video), 1280);
-        assert!(warning(free, mux_bytes(&video)).is_none());
+        assert_eq!(files.bytes(), 1280);
+        assert!(warning(free, files.bytes()).is_none());
         a.set_len(512)?;
         v.set_len(2048)?;
-        assert_eq!(mux_bytes(&video), 2560);
-        assert!(warning(free, mux_bytes(&video)).is_some());
+        assert_eq!(files.bytes(), 2560);
+        assert!(warning(free, files.bytes()).is_some());
         drop((a, v));
-        fs::remove_file(audio)?;
-        fs::remove_file(video)?;
+        fs::remove_file(old)?;
+        fs::remove_file(files.audio)?;
+        fs::remove_file(files.video)?;
         fs::remove_dir(dir)
     }
 

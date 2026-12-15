@@ -6,6 +6,7 @@
 mod audio;
 mod capture;
 mod collage;
+mod edit_memory;
 mod effects;
 mod export;
 mod filters;
@@ -128,7 +129,7 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         frame::CaptureFormat::Rgb24,
     )?;
     // 소리를 선택한 경우 녹음을 시작할 수 없으면 먼저 알린다.
-    let audio = if opt.sound { Some(audio::AudioCapture::start(&path.with_extension("audio.tmp"))?) } else { None };
+    let audio = if opt.sound { Some(audio::AudioCapture::start(&path)?) } else { None };
     if control.stop.load(SeqCst) {
         return Ok("녹화 준비를 취소했습니다.".into());
     }
@@ -137,7 +138,7 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         fps: opt.fps,
         skip_same_frame: true,
         timer_ms: opt.timer_ms,
-        max_bytes: s.max_edit_bytes(),
+        max_bytes: edit_memory::limit_bytes(&s),
         direct_only: true,
         direct: Some(stream),
         audio,
