@@ -4,6 +4,15 @@
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
 (마지막 정리 2026-12-16, Codex)
 
+## PR #22 병합과 Windows x64 빌드 (2026-12-16, Codex)
+
+- [병합 커밋](https://github.com/OpenCam-dot/OpenCam/commit/804c6664cd719f3aa5ebe0ec8592a9ddba42db6d)의 부모는 기존 `main`의 `bc44b6f`와 검토한 PR의 `9636129`다. 두 번째 부모와 병합 결과의 파일 차이는 없다. 버전 0.2.8로 빌드했고 별도 태그나 릴리스는 게시하지 않았다.
+- Node.js 24의 화면 빌드와 테스트 85개가 통과했다. Rust 1.100.1과 LLVM-MinGW 20261202 UCRT로 `x86_64-pc-windows-gnullvm` 대상 일반 앱과 Win32 녹화기의 배포용 빌드를 만들었다. Tauri CLI 2.12.4와 NSIS 3.11로 설치판을 만들고 포터블판에도 `WebView2Loader.dll`을 같이 넣었다. 설치판과 포터블판의 일반 앱 본체·DLL·README는 빌드 원본과 바이트까지 같다.
+- 격리된 Wine 환경에서 설치판과 포터블판에서 꺼낸 본체, 별도 Win32 녹화기로 외부 도구 검색 경로를 비운 한글 폴더에서 합성 MP4 영상과 소리 합치기, WebM·움직이는 AVIF 저장과 다시 읽기를 확인했다. Win32 녹화기 창의 녹음 기본 꺼짐, 모니터 새로 고침, 창 닫기도 확인했다.
+- QEMU와 Wine을 사용해 설치판을 `/S /NS /UPDATE`로 실행했다. WebView2 다운로드와 바로가기를 생략한 검사다. 설치 파일의 내용과 등록된 버전, 설치된 본체의 내장 코덱을 확인했다. 제거 뒤 본체·README·DLL·제거 프로그램과 설치 등록 정보가 사라졌다. 가상 환경의 Windows 셸 관련 COM 오류가 있어 바로가기는 검증하지 못했다.
+- 앱 소스 ZIP의 206개 파일을 Git과 대조하고 내장 코덱 소스 ZIP의 23개 항목과 외부 원본 9개의 SHA-256을 확인했다. 실행 파일은 서명하지 않았다.
+- 실제 Windows의 MSVC 빌드·WebView2 편집 화면·첫 설치와 업그레이드·GPU 가속·화면과 PC 소리 녹화는 이번 빌드에서 확인하지 않았다. [실제 앱 점검](real-app-checklist.md)을 참고한다.
+
 ## PR #22 병합 전 검토와 수정 (2026-12-16, Codex)
 
 [PR #22](https://github.com/OpenCam-dot/OpenCam/pull/22)의 `main` 기준 변경 파일 133개를 검토했다. 검토 시작 때 `main`은 `bc44b6f`, 실험 브랜치는 `fde55fe`였다. [Windows에서 먼저 확인할 항목](real-app-checklist.md#pr-22-병합-전-먼저-해-볼-일)을 따로 정리했다.
