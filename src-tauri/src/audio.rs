@@ -755,12 +755,9 @@ mod tests {
         assert!(unsafe { mix_format(raw.as_ptr() as *const WAVEFORMATEX) }.is_err());
     }
 
-    /// 이 PC의 실제 출력 장치에서 잠깐 받아 본다. ffmpeg나 장치가 없으면(원격 접속 등) 건너뛴다.
+    /// 이 PC의 실제 출력 장치에서 잠깐 받아 본다. 장치가 없으면(원격 접속 등) 건너뛴다.
     #[test]
     fn real_device_gives_a_sound_file_of_the_asked_length() {
-        if crate::export::find_ffmpeg().is_none() {
-            return;
-        }
         let path = std::env::temp_dir().join(format!("opencam_audio_{}_real.tmp", std::process::id()));
         let cap = match AudioCapture::start(&path) {
             Ok(c) => c,
@@ -785,9 +782,6 @@ mod tests {
 
     #[test]
     fn a_capture_that_never_finished_leaves_no_file() {
-        if crate::export::find_ffmpeg().is_none() {
-            return;
-        }
         let path = std::env::temp_dir().join(format!("opencam_audio_{}_dropped.tmp", std::process::id()));
         let Ok(cap) = AudioCapture::start(&path) else {
             return;

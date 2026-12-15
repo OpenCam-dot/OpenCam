@@ -1164,11 +1164,6 @@ async fn estimate_size(app: AppHandle, opts: ExportOptions, fmt: SettingOverride
 }
 
 #[tauri::command]
-fn has_ffmpeg() -> bool {
-    export::find_ffmpeg().is_some()
-}
-
-#[tauri::command]
 fn reveal_file(path: String) -> CmdResult<()> {
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(err)
 }
@@ -2359,6 +2354,7 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    opencam_media::run_if_worker();
     let settings = settings::load();
     let mut project = Project::default();
     project.undo_enabled = settings.enable_undo;
@@ -2503,7 +2499,6 @@ pub fn run() {
             export_project,
             export_project_fit,
             estimate_size,
-            has_ffmpeg,
             reveal_file,
             delete_file,
             filter_preview,

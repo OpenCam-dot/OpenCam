@@ -11,7 +11,7 @@
 | 편집 화면 | 재생 시간 누적, 선택 범위 양 끝, 정렬된 선택 구간 묶기, 효과 변화 지점을 WebAssembly로 계산한다. | [timeline.wat](../src/asm/timeline.wat) |
 | 창, 메뉴와 입력 | React와 TypeScript가 WebView2에서 계속 실행된다. 화면 번들은 본체에 리소스로 들어간다. | [src](../src/) |
 
-직접 작성한 어셈블리와 컴파일러가 생성한 코드는 구분한다. 창·장치 제어, 파일 읽기, 편집 이력 등의 원본 Rust는 유지했다. 최적화하면서 사라진 함수와 개발 전용 코드까지 기계적으로 일대일 변환한 것은 아니다. 외부 코덱, Windows 시스템 라이브러리, WebView2와 FFmpeg는 각자의 구현을 쓴다.
+직접 작성한 어셈블리와 컴파일러가 생성한 코드는 구분한다. 창·장치 제어, 파일 읽기, 편집 이력 등의 원본 Rust는 유지했다. 최적화하면서 사라진 함수와 개발 전용 코드까지 기계적으로 일대일 변환한 것은 아니다. FFmpeg와 코덱은 [정적 라이브러리](../media/README.md)로 연결한다. 재조립 묶음에는 `lib/libopencam_media.a`가 들어간다.
 
 ## 원본 프로젝트에서 실행 파일 만들기
 
@@ -19,11 +19,13 @@ Node.js 24, Rust 2024판을 지원하는 도구 모음, MinGW-w64 x64의 GCC와 
 
 ```sh
 npm ci
+npm run media:build
 rustup target add x86_64-pc-windows-gnu
 npm run asm:build
 npm run asm:test
 ```
 
+- `media:build`는 Windows x64에서 실행한다. 다른 운영체제에서 재조립할 경우 준비한 `src-tauri/target/media/out/libopencam_media.a`를 같은 경로로 복사한다.
 - `asm:build`는 화면을 빌드한 뒤 본체를 최적화하고 재조립한다. `src-tauri/target/asm/app-…`에 `OpenCam.exe`와 `WebView2Loader.dll`이 생긴다. 두 파일은 같은 폴더에 둔다. 실행하려면 Windows x64와 WebView2 Runtime이 필요하다.
 - `asm:test`는 테스트가 포함된 본체를 따로 조립한다. Windows에서는 `OpenCam-tests.exe`를 실행한다. `npm run asm:test -- --no-run`으로 실행을 생략할 수 있다. 다른 운영체제에서는 `tests-…` 폴더의 실행 파일을 Windows나 Wine으로 확인한다.
 - `CARGO_TARGET_DIR`를 설정했으면 그 폴더 아래의 `asm`을 쓴다. 빌드마다 새 폴더를 만들어 수정 중인 어셈블리를 보존한다.

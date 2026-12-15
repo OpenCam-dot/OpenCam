@@ -592,9 +592,6 @@ mod tests {
 
     #[test]
     fn direct_only_writes_mp4_without_edit_buffers() {
-        if crate::export::find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_direct_only_{}", std::process::id()));
         for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
             let path = dir.join(format!("{format:?}.mp4"));
@@ -610,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "합성 화면을 실제 시간으로 62초 녹화한다. FFmpeg 필요"]
+    #[ignore = "합성 화면을 실제 시간으로 62초 녹화한다."]
     fn default_mp4_keeps_recording_past_one_minute() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("opencam_long_{}", std::process::id()));
         let path = dir.join("long.mp4");
@@ -659,9 +656,6 @@ mod tests {
 
     #[test]
     fn frames_kept_before_memory_limit_do_not_absorb_the_rest_of_direct_recording() {
-        if crate::export::find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_direct_limit_{}", std::process::id()));
         let opts = RecordOptions {
             region: Rect { x: 0, y: 0, w: 4, h: 4 },
@@ -698,12 +692,9 @@ mod tests {
     }
 
     /// 소리와 함께 바로 저장: 일시정지를 섞어도 MP4에 소리가 들어가고 길이가 영상과 같다.
-    /// ffmpeg나 소리 장치가 없으면 건너뛴다.
+    /// 소리 장치가 없으면 건너뛴다.
     #[test]
     fn direct_recording_with_sound_has_an_audio_track_as_long_as_the_video() {
-        if crate::export::find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_direct_audio_{}", std::process::id()));
         let direct = Mp4Stream::start(&dir.join("d.mp4"), 4, 4, 50, 80, false).unwrap();
         let Ok(sound) = AudioCapture::start(&dir.join("d.audio.tmp")) else {

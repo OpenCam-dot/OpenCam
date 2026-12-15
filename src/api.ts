@@ -438,7 +438,6 @@ export const api = {
   estimateSize: (opts: ExportOptions, fmt?: Partial<Settings>) => invoke<number>("estimate_size", { opts, fmt }),
   /** 진행 중인 저장을 멈춘다 */
   cancelExport: () => invoke<void>("cancel_export"),
-  hasFfmpeg: () => invoke<boolean>("has_ffmpeg"),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
   /** 필터를 적용한 미리보기 PNG */

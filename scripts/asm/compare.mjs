@@ -14,7 +14,7 @@ const source = join(root, "src-tauri");
 const cases = join(root, "scripts/asm/compare");
 const deps = readFileSync(join(source, "Cargo.toml"), "utf8")
   .split("[dependencies]")[1].split("[dependencies.windows]")[0].trim().split(/\r?\n/)
-  .filter((line) => !line.startsWith("tauri") && !line.startsWith("arboard")).join("\n");
+  .filter((line) => !/^(tauri|arboard|opencam-media)/.test(line)).join("\n");
 
 // Git에 들어 있는 바이너리와 소스를 같은 방식으로 파일에 직접 기록한다.
 function copyFromBase(file, path) {
@@ -75,7 +75,8 @@ for (const name of ["original", "trial"]) {
   writeFileSync(join(dir, "src/lib.rs"), modules.map((m) => "pub mod " + m + ";").join("\n") + "\n");
   writeFileSync(join(dir, "Cargo.toml"), [
     "[package]", 'name = "' + name + '"', 'version = "0.0.0"', 'edition = "2024"', "publish = false",
-    "[features]", "force-rust = []", "[dependencies]", deps, "",
+    "[features]", "force-rust = []", "[dependencies]", deps,
+    name === "trial" ? `opencam-media = { path = ${JSON.stringify(join(root, "media"))} }` : "",
   ].join("\n"));
 }
 copyFileSync(join(source, "Cargo.lock"), join(work, "Cargo.lock"));
@@ -87,6 +88,7 @@ writeFileSync(join(work, "Cargo.toml"), [
 ].join("\n"));
 const env = {
   ...process.env,
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: "rust-lld.exe",
   CARGO_TARGET_DIR: join(resolve(root, process.env.CARGO_TARGET_DIR || "src-tauri/target"), "asm", "compare-target"),
   RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS || "3",
   LIBWEBP_SYS_STATIC: "1",

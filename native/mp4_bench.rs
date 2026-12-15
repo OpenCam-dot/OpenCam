@@ -96,7 +96,7 @@ fn measure(
 }
 
 fn main() -> Result<()> {
-    ensure!(export::find_ffmpeg().is_some(), "실행 파일 옆이나 PATH에 ffmpeg.exe가 필요합니다");
+    opencam_media::run_if_worker();
     let input = pictures();
     let rgb: Vec<_> = input
         .iter()

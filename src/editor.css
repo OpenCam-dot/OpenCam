@@ -1161,11 +1161,6 @@ input[type="range"] {
   color: var(--accent);
 }
 
-.pane-nav small.need,
-.pane-nav button.on small.need {
-  color: var(--warn);
-}
-
 .pane-right {
   min-width: 0;
   min-height: 0;

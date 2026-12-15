@@ -1,6 +1,6 @@
 # OpenCam
 
-화면을 녹화해 GIF·WebP·APNG·MP4·WebM으로 저장하고 편집하는 Windows 프로그램입니다. (0.2.8)
+화면을 녹화해 GIF·WebP·APNG·MP4·WebM·AVIF로 저장하고 편집하는 Windows 프로그램입니다. (0.2.8)
 
 *Screen recorder and GIF/video editor for Windows. The UI is in Korean.*
 
@@ -87,19 +87,20 @@ F2·F3는 OpenCam이 켜져 있는 동안 다른 프로그램보다 먼저 받�
 | Q · X · R | 프레임 지우기(홀수·짝수·비슷한 프레임) · 구간만 남기기 · 크기·회전 |
 | T · S · G | 화면 전환 · 영상 요약 · 콜라주 |
 
-## MP4·WebM·AVIF 저장
+## 실험판의 동영상 열기와 MP4·WebM·AVIF 저장
 
-이 형식은 [ffmpeg](https://ffmpeg.org)가 있어야 저장할 수 있습니다. OpenCam에는 들어 있지 않으니 따로 설치하세요.
+이 브랜치에서 빌드한 OpenCam은 [FFmpeg](https://ffmpeg.org)를 실행 파일에 포함합니다. MP4 녹화와 소리 합치기, 동영상 불러오기, WebM·AVIF 저장에 별도 설치나 호환 패치가 필요 없습니다.
 
-- `winget install Gyan.FFmpeg` 처럼 설치해 PATH에 두거나,
-- `ffmpeg.exe`를 OpenCam 실행 파일과 같은 폴더에 두면 됩니다.
+- 영상이나 소리를 처리하는 동안 작업 관리자에 OpenCam이 여러 개 보일 수 있습니다. 작업이 끝나면 해당 프로세스도 종료됩니다.
+- 동영상은 같은 확장자라도 압축 방식에 따라 열리지 않을 수 있습니다. [지원 범위와 빌드 방법](media/README.md)을 참고하세요.
 
 ## 직접 빌드하기
 
-[Node.js](https://nodejs.org)와 [Rust](https://rustup.rs)가 필요합니다.
+Windows x64에서 [Node.js](https://nodejs.org), [Rust](https://rustup.rs), Git for Windows, Python 3.11 이상을 사용합니다.
 
 ```
 npm install
+npm run media:build    # 처음 한 번, 또는 내장 영상 도구의 버전이나 구성이 바뀌었을 때
 npm run tauri dev      # 개발용 실행
 npm run tauri build    # 설치 파일 만들기 (src-tauri/target/release/bundle)
 ```
@@ -112,15 +113,18 @@ npm run tauri build    # 설치 파일 만들기 (src-tauri/target/release/bundl
 1. `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`의 버전을 올립니다.
 2. 빌드하고 릴리스 파일을 묶습니다.
    ```
+   npm run media:build
    npm run tauri build
+   npm run media:check
    node scripts/package-release.mjs
    ```
-3. `src-tauri/target/release/publish/`의 파일 세 개(설치 파일, 포터블 zip, `SHA256SUMS.txt`)를 `v버전` 태그의
-   GitHub 릴리스에 올립니다. 켜져 있는 OpenCam은 최신 릴리스의 태그 번호를 보고 새 버전을 알립니다.
+3. 빌드한 커밋에 `v버전` 태그를 붙입니다. 해당 GitHub 릴리스에서 같은 버전의 앱 소스와
+   `src-tauri/target/release/publish/`의 설치 파일, 포터블 zip, 내장 영상 도구 소스 zip, `SHA256SUMS.txt`를 함께 제공합니다.
+   켜져 있는 OpenCam은 최신 릴리스의 태그 번호를 보고 새 버전을 알립니다.
 
 ## 라이선스
 
 Copyright (C) 2026 JJ
 
 [GPL-3.0-or-later](LICENSE). 함께 쓰는 부품과 그 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에,
-각 부품의 저작권 표시와 라이선스 전문은 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)에 있습니다.
+각 부품의 저작권 표시와 라이선스는 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)와 [내장 영상 도구 고지](media/NOTICES.txt)에 있습니다.

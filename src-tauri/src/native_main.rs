@@ -382,8 +382,6 @@ impl Panel {
             self.message,
             if self.monitors.is_empty() {
                 "연결된 모니터가 없습니다. 화면을 연결한 뒤 새로 고침을 누르세요."
-            } else if export::find_ffmpeg().is_none() {
-                "MP4 저장에는 ffmpeg.exe가 필요합니다. 실행 파일과 같은 폴더에 넣어 주세요."
             } else {
                 "녹화 시작을 누르면 선택한 모니터의 전체 화면을 녹화합니다."
             },
@@ -568,6 +566,7 @@ impl Drop for Panel {
 }
 
 fn main() {
+    opencam_media::run_if_worker();
     unsafe {
         let _ = SetProcessDPIAware();
     }

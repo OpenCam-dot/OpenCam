@@ -47,6 +47,7 @@ writeFileSync(source, body);
 indexSymbols(dir, body, cc);
 for (const [from, to] of [
   ["LICENSE", "LICENSE.txt"], ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
+  ["media/NOTICES.txt", "LICENSE-MEDIA.txt"],
   ["THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"], ["src-tauri/models/LICENSE-ESPCN.txt", "LICENSE-ESPCN.txt"],
   ["scripts/asm/rebuild.mjs", "rebuild.mjs"],
   ["scripts/asm/parts.mjs", "parts.mjs"],

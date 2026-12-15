@@ -1,4 +1,4 @@
-//! 저장: GIF(libimagequant) / WebP / APNG / MP4·WebM(ffmpeg) / PNG 연속 이미지.
+//! 저장: GIF(libimagequant) / WebP / APNG / MP4·WebM·AVIF(내장 FFmpeg) / PNG 연속 이미지.
 //! 저장 전 "파일 크기 줄이기"(FPS 제한, 비슷한 이미지 건너뛰기, 크기 %)와 진행 막대 넣기도 여기서 한다.
 
 use crate::frame::{CaptureFormat, Frame};
@@ -6,11 +6,12 @@ use crate::h264::{self, Encoder as H264};
 use crate::project::{find_similar, resize_rgba};
 use crate::settings::Settings;
 use anyhow::{Context, Result, anyhow, bail};
+use opencam_media::command as ffmpeg;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -1224,27 +1225,17 @@ fn apng(frames: &[Frame], path: &Path, s: &Settings, progress: Progress) -> Resu
     Ok(())
 }
 
-/// ffmpeg.exe 위치: 프로그램 옆 → PATH
-pub fn find_ffmpeg() -> Option<PathBuf> {
-    if let Some(beside) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe")))
-        && beside.exists()
-    {
-        return Some(beside);
+// Rust 테스트 실행 파일도 창을 띄우지 않고 같은 코덱을 검사한다.
+// 테스트에서는 main을 libtest가 만들기 때문에 인수 처리 전에 작업 모드를 나눈다.
+#[cfg(test)]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static TEST_MEDIA_WORKER: extern "C" fn() = {
+    extern "C" fn init() {
+        opencam_media::run_if_worker();
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|p| p.join("ffmpeg.exe")).find(|p| p.exists())
-}
-
-/// 검은 콘솔 창을 띄우지 않고 ffmpeg를 실행할 준비를 한다. ffmpeg를 찾지 못하면 None.
-pub(crate) fn ffmpeg() -> Option<Command> {
-    let mut cmd = Command::new(find_ffmpeg()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    Some(cmd)
-}
+    init
+};
 
 /// ffmpeg 오류 메시지는 끝부분 이만큼만 남긴다
 pub(crate) const STDERR_TAIL: usize = 8 * 1024;
@@ -1359,8 +1350,7 @@ fn encode_video(
     (fps_num, fps_den): (u64, u64),
 ) -> Result<()> {
     check_cancel()?;
-    let mut cmd = ffmpeg()
-        .ok_or_else(|| anyhow!("ffmpeg.exe를 찾을 수 없습니다. ffmpeg를 설치하거나 프로그램 폴더에 넣어 주세요."))?;
+    let mut cmd = ffmpeg()?;
     let (w, h) = (frames[0].width, frames[0].height);
     let message = if format == Format::Mp4 {
         format!("MP4 저장 중 ({})", enc.name())
@@ -1377,7 +1367,7 @@ fn encode_video(
         None => "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=black@0".into(),
     };
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
-        .args(["-s", &format!("{w}x{h}"), "-r", &format!("{fps_num}/{fps_den}"), "-i", "-"])
+        .args(["-s", &format!("{w}x{h}"), "-r", &format!("{fps_num}/{fps_den}"), "-i", "pipe:0"])
         // yuv420p는 가로·세로가 짝수여야 한다
         .args(["-vf", &pad]);
     match format {
@@ -1508,7 +1498,7 @@ impl Mp4Stream {
         enc: H264,
         format: CaptureFormat,
     ) -> Result<Self> {
-        let mut cmd = ffmpeg().ok_or_else(|| anyhow!("MP4로 바로 저장하려면 ffmpeg가 필요합니다"))?;
+        let mut cmd = ffmpeg()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -1520,7 +1510,7 @@ impl Mp4Stream {
             CaptureFormat::Rgba => "rgba",
         };
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", input])
-            .args(["-s", &format!("{w}x{h}"), "-r", &fps.clamp(1, 100).to_string(), "-i", "-"])
+            .args(["-s", &format!("{w}x{h}"), "-r", &fps.clamp(1, 100).to_string(), "-i", "pipe:0"])
             .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
         enc.configure(&mut cmd, quality, true);
         if faststart {
@@ -1615,9 +1605,9 @@ impl Drop for Mp4Stream {
 /// 16비트 스테레오 소리를 stdin으로 받아 AAC 파일로 만드는 ffmpeg를 띄운다.
 /// 녹화하는 동안 소리를 미리 바꿔 두면, 녹화가 끝났을 때 영상에 붙이기만 하면 된다.
 pub fn aac_encoder(path: &Path, rate: u32) -> Result<std::process::Child> {
-    let mut cmd = ffmpeg().ok_or_else(|| anyhow!("ffmpeg를 찾을 수 없습니다"))?;
+    let mut cmd = ffmpeg()?;
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
-        .args(["-f", "s16le", "-ar", &rate.to_string(), "-ac", "2", "-i", "-"])
+        .args(["-f", "s16le", "-ar", &rate.to_string(), "-ac", "2", "-i", "pipe:0"])
         // AAC는 48000Hz까지가 무난하다
         .args(["-c:a", "aac", "-b:a", "160k", "-ar", &rate.min(48000).to_string(), "-f", "mp4"])
         .arg(path)
@@ -1631,7 +1621,7 @@ pub fn aac_encoder(path: &Path, rate: u32) -> Result<std::process::Child> {
 /// 파일 정보를 앞쪽으로 옮긴다(faststart). 영상도 소리도 다시 만들지 않고 그대로 옮긴다.
 /// 소리가 영상보다 조금 길 수 있어 영상 길이(total)에서 자른다. 실패하면 원래 MP4는 그대로 남는다.
 pub fn finish_mp4(video: &Path, audio: Option<&Path>, total: std::time::Duration) -> Result<()> {
-    let mut cmd = ffmpeg().ok_or_else(|| anyhow!("ffmpeg를 찾을 수 없습니다"))?;
+    let mut cmd = ffmpeg()?;
     // 새 파일로 만든 뒤 성공했을 때만 원래 파일과 바꾼다
     let tmp = video.with_extension("mux.tmp");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(video);
@@ -1953,9 +1943,6 @@ mod tests {
 
     #[test]
     fn packed_direct_video_decodes_like_rgba_even_at_odd_width() -> Result<()> {
-        if find_ffmpeg().is_none() {
-            return Ok(());
-        }
         let dir = std::env::temp_dir().join(format!("opencam_rgb24_{}", std::process::id()));
         let mut decoded = Vec::new();
         for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
@@ -2005,9 +1992,6 @@ mod tests {
 
     #[test]
     fn gpu_preference_round_trips_odd_mp4_and_preserves_existing_file() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_gpu_{}", std::process::id()));
         let path = dir.join("odd.mp4");
         let s = Settings { mp4_gpu: true, ..Settings::default() };
@@ -2024,9 +2008,6 @@ mod tests {
 
     #[test]
     fn abandoned_direct_mp4_leaves_no_file() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_mp4_drop_{}", std::process::id()));
         let path = dir.join("v.mp4");
         let stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
@@ -2043,9 +2024,6 @@ mod tests {
 
     #[test]
     fn sound_is_encoded_while_recording_and_joined_to_the_video_in_sync() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_mux_{}", std::process::id()));
         // 1초짜리 영상 (10fps, 10장). 소리를 넣을 것이라 faststart는 끈다.
         let video = dir.join("v.mp4");
@@ -2888,12 +2866,8 @@ mod tests {
         }
     }
 
-    /// ffmpeg가 설치된 PC에서만 실제로 돌린다
     #[test]
-    fn encode_video_if_ffmpeg() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
+    fn encode_video_with_embedded_codecs() {
         let s = Settings::default();
         let dir = std::env::temp_dir().join(format!("opencam_vtest_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3021,10 +2995,7 @@ mod tests {
     }
 
     #[test]
-    fn avif_and_direct_mp4_if_ffmpeg() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
+    fn avif_and_direct_mp4_with_embedded_codecs() {
         let s = Settings::default();
         let dir = std::env::temp_dir().join(format!("opencam_avif_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3182,10 +3153,7 @@ mod tests {
     }
 
     #[test]
-    fn odd_transparent_webm_keeps_transparent_edge_if_ffmpeg() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
+    fn odd_transparent_webm_keeps_transparent_edge_with_embedded_codecs() {
         let dir = std::env::temp_dir().join(format!("opencam_webm_odd_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fr = vec![Frame::from_rgba(3, 3, &[0, 0, 0, 0].repeat(9), 100)];

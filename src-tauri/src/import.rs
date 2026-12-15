@@ -1,12 +1,11 @@
 //! 파일 열기: GIF·WebP·APNG(움직이는 그림), 일반 이미지 여러 장, 동영상(ffmpeg).
 
-#[cfg(test)]
-use crate::export::find_ffmpeg;
 use crate::export::{Progress, STDERR_TAIL, spawn_stderr_tail};
 use crate::frame::{Frame, MAX_FRAME_BYTES, import_rgba_len};
 use crate::project::resize_rgba;
 use anyhow::{Context, Result, anyhow, bail};
 use image::{AnimationDecoder, ImageDecoder, RgbaImage};
+use opencam_media::command as ffmpeg_command;
 use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -263,10 +262,6 @@ fn local_input(path: &str) -> Result<&str> {
         bail!("파일의 전체 경로가 아니어서 열 수 없습니다");
     }
     Ok(path)
-}
-
-fn ffmpeg_command() -> Result<Command> {
-    crate::export::ffmpeg().ok_or_else(|| anyhow!("ffmpeg.exe를 찾을 수 없습니다. 동영상을 열려면 ffmpeg가 필요합니다."))
 }
 
 /// `ffmpeg -i`가 알려 주는 정보에서 크기·길이·FPS를 읽는다 (ffprobe 없이)
@@ -1183,11 +1178,8 @@ mod tests {
     }
 
     #[test]
-    fn video_if_ffmpeg() {
+    fn video_with_embedded_codecs() {
         use crate::export::{ExportOptions, Format, export};
-        if find_ffmpeg().is_none() {
-            return;
-        }
         let s = crate::settings::Settings::default();
         let dir = std::env::temp_dir().join(format!("opencam_vimport_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1225,10 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_duration_video_if_ffmpeg() {
-        if find_ffmpeg().is_none() {
-            return;
-        }
+    fn unknown_duration_video_with_embedded_codecs() {
         let dir = std::env::temp_dir().join(format!("opencam_vduration_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("no_duration.m4v");
@@ -1262,9 +1251,6 @@ mod tests {
     #[test]
     fn corrupt_video_does_not_hang() {
         // 깨진 동영상은 ffmpeg가 stderr에 64KB 넘게 쓴다. 예전에는 stderr를 안 읽어서 파이프가 차 서로 기다리며 멈췄다
-        if find_ffmpeg().is_none() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("opencam_vcorrupt_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("bad.mp4");

@@ -6,11 +6,11 @@
 
 | 실행 파일 | 쓰임 | 필요한 것 |
 | --- | --- | --- |
-| `OpenCam.exe` | 영역·창·전체 화면 녹화, 편집, GIF와 동영상 저장 | WebView2 Runtime과 동봉한 로더. MP4 등 동영상은 FFmpeg도 필요 |
-| `OpenCam-native.exe` | 모니터 하나를 골라 MP4로 바로 저장하는 Win32 실험판 | H.264 인코더가 있는 FFmpeg |
-| `mp4-bench.exe` | 녹화 없이 같은 영상을 여러 번 저장해 시간과 압축 메모리를 비교하는 콘솔 도구 | FFmpeg, 임시 파일을 만들 공간 |
+| `OpenCam.exe` | 영역·창·전체 화면 녹화, 편집, GIF와 동영상 저장 | WebView2 Runtime. GNU 조립판은 동봉한 로더도 필요 |
+| `OpenCam-native.exe` | 모니터 하나를 골라 MP4로 바로 저장하는 Win32 실험판 | 녹화할 모니터와 저장 공간 |
+| `mp4-bench.exe` | 녹화 없이 같은 영상을 여러 번 저장해 시간과 압축 메모리를 비교하는 콘솔 도구 | 임시 파일을 만들 공간 |
 
-FFmpeg는 묶음에 들어 있지 않다. `libx264`가 있는 `ffmpeg.exe`를 실행 파일 옆이나 PATH에 둔다. 일반 앱은 정식판과 설정·복구 위치를 공유하므로 기존 작업을 먼저 저장하고 한 버전씩 실행한다. 네이티브 창은 일반 앱 설정을 읽기만 한다.
+세 실행 파일에는 각각 [FFmpeg와 코덱](../media/README.md)이 들어 있다. 일반 앱은 정식판과 설정·복구 위치를 공유하므로 기존 작업을 먼저 저장하고 한 버전씩 실행한다. 네이티브 창은 일반 앱 설정을 읽기만 한다.
 
 ### 일반 앱
 
@@ -71,6 +71,7 @@ Windows용 Rust 도구 모음과 Node.js 24를 쓴다. 어셈블리 재조립은
 
 ```sh
 npm ci
+npm run media:build
 npm run build
 npm run native:build
 npm run asm:build -- --llvm
@@ -81,7 +82,7 @@ npm run asm:compare
 npm run perf:mp4
 ```
 
-`native:build`는 기본 대상의 `native/target/release/opencam-native.exe`를 만든다. `CARGO_TARGET_DIR`를 정했으면 그 폴더를 쓴다. 어셈블리 묶음은 명령마다 출력 경로가 따로 찍힌다. `npm run perf:mp4`는 촬영과 소리 없이 1280×720 합성 화면 120장을 60 FPS로 저장하고 크기와 길이를 다시 읽어 확인한다. 예열 한 번을 빼고 순서를 바꿔 다섯 번 잰 중앙값을 출력한다. 편집용 압축을 포함하는 RGBA와 MP4만 내보내는 RGBA·RGB24를 비교한다. 입력 그림은 측정 전에 준비한다. GPU를 사용할 수 있으면 GPU에서도 두 입력 형식을 비교한다. Linux에서 이 도구만 시험할 때는 PATH에 `ffmpeg.exe` 이름으로 연결한 FFmpeg가 필요하다.
+`native:build`는 기본 대상의 `native/target/release/opencam-native.exe`를 만든다. `CARGO_TARGET_DIR`를 정했으면 그 폴더를 쓴다. 어셈블리 묶음은 명령마다 출력 경로가 따로 찍힌다. `npm run perf:mp4`는 촬영과 소리 없이 1280×720 합성 화면 120장을 60 FPS로 저장하고 크기와 길이를 다시 읽어 확인한다. 예열 한 번을 빼고 순서를 바꿔 다섯 번 잰 중앙값을 출력한다. 편집용 압축을 포함하는 RGBA와 MP4만 내보내는 RGBA·RGB24를 비교한다. 입력 그림은 측정 전에 준비한다. GPU를 사용할 수 있으면 GPU에서도 두 입력 형식을 비교한다. 이 도구도 Windows x64에서 실행한다.
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
@@ -92,7 +93,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored def
 cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --ignored native_tests --nocapture
 ```
 
-첫 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. Win32 검사는 실제 컨트롤에 가짜 녹화 작업을 붙인다. D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 FFmpeg가 있으면 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
+첫 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. Win32 검사는 실제 컨트롤에 가짜 녹화 작업을 붙인다. D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
 
 ## 이전 측정 결과
 

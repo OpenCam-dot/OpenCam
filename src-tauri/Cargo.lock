@@ -2645,6 +2645,7 @@ dependencies = [
  "image",
  "imagequant",
  "lz4_flex",
+ "opencam-media",
  "parking_lot",
  "png",
  "rayon",
@@ -2659,6 +2660,10 @@ dependencies = [
  "webp-animation",
  "windows",
 ]
+
+[[package]]
+name = "opencam-media"
+version = "0.1.0"
 
 [[package]]
 name = "option-ext"

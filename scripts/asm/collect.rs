@@ -37,6 +37,7 @@ fn main() -> io::Result<()> {
                     let path = file?.path();
                     let name = path.file_name().unwrap().to_string_lossy();
                     if (name.starts_with("libwindows.") && name.ends_with(".a"))
+                        || name == "libopencam_media.a"
                         || name == "WebView2Loader.dll.lib"
                     {
                         copy_file(&path, &dir)?;

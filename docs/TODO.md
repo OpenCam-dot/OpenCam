@@ -4,6 +4,15 @@
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
 (마지막 정리 2026-12-15, Codex)
 
+## 실험판에 FFmpeg와 영상 코덱 포함 (2026-12-15, Codex)
+
+- 사용자는 별도 파일과 호환 패치 없이 WebM·AVIF도 처음부터 쓸 수 있는 쪽을 선택했다. Windows x64 본체, Win32 녹화기, MP4 측정 도구에 FFmpeg 9.1과 코덱을 정적으로 연결했다. 영상 작업은 창을 띄우기 전에 같은 실행 파일에서 분기한다. 별도 설치 안내와 외부 FFmpeg 검색, 설치 여부에 따른 검사 생략을 없앴다.
+- [내장 영상 도구](../media/README.md)에 빌드·배포 절차를 정리했다. 설치판과 포터블판에 저작권 고지를 넣도록 하고, 릴리스에는 영상 도구 소스 zip과 검증값을 추가했다. 개발용 다운로드와 정적 라이브러리는 Git에 넣지 않는다.
+- 같은 작업 폴더의 이전 실행 파일과 비교한 크기는 일반 앱 9,259,008 → 36,133,888바이트, Win32 녹화기 611,840 → 27,539,968바이트다. 일반 앱 포터블 시험본은 13,407,190바이트다. 실행 파일 1개와 문서 6개를 확인했고 압축을 푼 본체는 원본과 같았다. 별도 소스 zip의 원본 자료 9개도 SHA-256이 일치했다.
+- Windows x64에서 새 빌드 폴더로 `npm run media:build`, `npm run build`, 두 MSVC 배포 빌드를 확인했다. `npm run media:check -- src-tauri/target/release/opencam.exe native/target/release/opencam-native.exe --nvidia`로 두 실행 파일을 각각 한글·공백 경로에 따로 놓고 PATH를 비웠다. 합성 영상과 신호음으로 H.264와 AAC 저장·합치기, WebM, 움직이는 AVIF, NVIDIA 저장을 확인했다. 다시 읽은 장면 수와 색 변화, 소리 길이와 신호를 확인했다. 두 실행 파일의 DLL 목록에 FFmpeg·코덱 DLL이 없었다.
+- 실제 소리 장치 검사 3개씩을 제외한 릴리스 자동 검사는 일반 앱 248개, Win32 210개가 통과했다. 기본 제외는 각각 6개, 7개다. 화면 검사 80개 통과. `npm run asm:compare`의 비교 결과 7,326개가 일치했고 `npm run perf:mp4`에서 CPU와 NVIDIA로 저장 후 영상 정보를 확인했다. GNU 방식 정적 라이브러리는 LLVM-MinGW로 연결해 합성 영상 3장을 H.264로 인코딩했다.
+- 이번에는 실제 녹화창을 조작하거나 PC 소리를 녹음하지 않았다. 별도 PC, Intel·AMD 장치, 전체 GNU 어셈블리 재조립, 설치 파일 생성·설치는 미확인이다. 장시간 녹화는 다시 하지 않았다. 0.2.8 정식판과 초안 PR #22는 그대로 두었다. 새 변경은 로컬 커밋까지다.
+
 ## 실험판 검토용 초안 PR #22 (2026-12-15, Codex)
 
 사용자 요청으로 기존 실험 브랜치에 검증한 커밋 7개를 올리고 [초안 PR #22](https://github.com/OpenCam-dot/OpenCam/pull/22)를 열었다. [검증한 코드](https://github.com/OpenCam-dot/OpenCam/commit/817bf1cd4dc019d47cf6291a5b228512c2846675)의 성능 비교와 [기능별 검증 결과](verification-2026-12-15.md), 남은 확인 항목을 본문에 정리했다. 생성 당시 GitHub에서 대상이 `main`이고 충돌이 없는 초안임을 확인했다. 장시간 녹화를 다시 실행하지 않았고 병합과 릴리스는 하지 않았다.

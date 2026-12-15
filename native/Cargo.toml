@@ -18,6 +18,7 @@ path = "mp4_bench.rs"
 force-rust = []
 
 [dependencies]
+opencam-media = { path = "../media" }
 gif = "0.13"
 imagequant = "4.4"
 serde = { version = "1", features = ["derive"] }

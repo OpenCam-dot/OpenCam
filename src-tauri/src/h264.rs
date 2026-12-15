@@ -63,7 +63,7 @@ pub fn choose(gpu: bool, w: u32, h: u32, fps: (u64, u64), quality: u8, live: boo
         return Encoder::Cpu;
     }
     select(|enc| {
-        let Some(mut cmd) = crate::export::ffmpeg() else { return false };
+        let Ok(mut cmd) = opencam_media::command() else { return false };
         let color = format!(
             "color=black:s={}x{}:r={}/{},format=rgba",
             w.next_multiple_of(2),
@@ -71,7 +71,7 @@ pub fn choose(gpu: bool, w: u32, h: u32, fps: (u64, u64), quality: u8, live: boo
             fps.0,
             fps.1
         );
-        cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &color, "-frames:v", "1"]);
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", &color, "-frames:v", "1"]);
         enc.configure(&mut cmd, quality, live);
         cmd.args(["-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         probe(&mut cmd, Duration::from_secs(2))
@@ -118,9 +118,10 @@ mod tests {
     fn probe_and_real_command_use_matching_quality() {
         for enc in [Encoder::Cpu, Encoder::Nvidia, Encoder::Intel, Encoder::Amd] {
             for live in [false, true] {
-                let mut cmd = Command::new("ffmpeg");
+                let mut cmd = opencam_media::command().unwrap();
+                let offset = cmd.get_args().len();
                 enc.configure(&mut cmd, 90, live);
-                let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                let args: Vec<_> = cmd.get_args().skip(offset).map(|s| s.to_str().unwrap()).collect();
                 assert_eq!(&args[..2], &["-c:v", enc.name()]);
                 assert!(args.contains(&"15"));
                 assert_eq!(args.contains(&"-crf"), enc == Encoder::Cpu);

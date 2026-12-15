@@ -11,7 +11,7 @@ Windows용 화면 녹화·GIF 편집 프로그램.
 | GIF | libimagequant로 직접 (프레임마다 팔레트, 바뀐 부분만 다시 씀, 여러 프레임 동시 처리) |
 | WebP | libwebp (`webp-animation`) |
 | APNG / PNG | `png` 크레이트 |
-| MP4 / WebM | ffmpeg (설치된 ffmpeg.exe에 파이프로 넘김) |
+| MP4 / WebM / AVIF 및 동영상 열기 | [내장 FFmpeg](media/README.md). 실행 중인 OpenCam과 같은 파일을 영상 작업 모드로 실행해 파이프로 주고받음 |
 | 프레임 저장 | 메모리 (RGBA, 프레임마다 지연시간 ms) |
 
 ## 동작 규칙

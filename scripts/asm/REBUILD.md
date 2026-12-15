@@ -14,7 +14,7 @@ x86_64-w64-mingw32-gcc "@link.txt" "-Wl,--no-insert-timestamp" -o OpenCam.exe
 - 테스트 묶음은 마지막 파일 이름을 `OpenCam-tests.exe`로 바꾼다. `native.txt`가 있는 녹화기 묶음은 `OpenCam-native.exe`로 바꾼다. 녹화기는 WebView2가 필요 없다.
 - `link.txt`에는 코드 한 묶음과 외부 라이브러리, Windows 리소스를 연결하는 순서가 들어 있다. `lib/`는 그대로 둔다.
 - Windows 10·11 x64에서 일반 본체와 본체 테스트를 실행하려면 `WebView2Loader.dll`을 실행 파일 옆에 두고 WebView2 Runtime을 설치한다. 테스트 실행 명령은 `.\OpenCam-tests.exe --test-threads=1`이다.
-- 서명하지 않은 실험 빌드다. 정식판과 설정·복구 폴더를 공유한다. 두 버전을 동시에 실행하지 말고 중요한 작업은 먼저 저장한다. FFmpeg는 포함하지 않는다.
+- 서명하지 않은 실험 빌드다. 정식판과 설정·복구 폴더를 공유한다. 두 버전을 동시에 실행하지 말고 중요한 작업은 먼저 저장한다. FFmpeg는 `lib/libopencam_media.a`를 통해 실행 파일에 포함한다.
 
 ## 기호 찾기와 나눠서 편집하기
 

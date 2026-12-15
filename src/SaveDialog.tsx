@@ -100,7 +100,6 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const [progress, setProgress] = useState<{ p: number; msg: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<ExportResult | null>(null);
-  const [ffmpeg, setFfmpeg] = useState(true);
   // 특정 색 보호 (GIF): 이 색들은 팔레트에 그대로 남긴다
   const [protect, setProtect] = useState<string[]>([]);
   const [fmt, setFmt] = useState<FormatOpts>(() => Object.fromEntries(FORMAT_KEYS.map((k) => [k, settings[k]])) as FormatOpts);
@@ -116,10 +115,6 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     onSavingChange?.(saving);
     return () => onSavingChange?.(false);
   }, [saving, onSavingChange]);
-
-  useEffect(() => {
-    api.hasFfmpeg().then(setFfmpeg);
-  }, []);
 
   // 형식이 바뀌면 확장자와 화질 기본값도 바꾼다
   useEffect(() => {
@@ -148,7 +143,6 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     setEstimate(null);
   }, [optsKey]);
 
-  const needsFfmpeg = format === "mp4" || format === "webm" || format === "avif";
   const hasQuality = format !== "apng" && format !== "png";
   const canFit = format === "gif" || format === "webp";
   const fitting = canFit && fitBySize;
@@ -403,7 +397,6 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         {/* 왼쪽: 형식 목록 (한 줄 설명으로 무엇을 고를지 돕는다) */}
         <div className="pane-nav" role="radiogroup" aria-label="저장 형식">
           {FORMATS.map(([f, label, desc]) => {
-            const noFfmpeg = (f === "mp4" || f === "webm" || f === "avif") && !ffmpeg;
             return (
               <button
                 key={f}
@@ -414,7 +407,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
                 onClick={() => setFormat(f)}
               >
                 <span>{label}</span>
-                <small className={noFfmpeg ? "need" : ""}>{noFfmpeg ? "ffmpeg가 필요해요" : desc}</small>
+                <small>{desc}</small>
               </button>
             );
           })}
@@ -423,9 +416,6 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         {/* 오른쪽: 고른 형식의 설정 (길면 이 부분만 스크롤) + 늘 보이는 결과 요약 */}
         <div className="pane-right">
           <div className="pane-body">
-            {needsFfmpeg && !ffmpeg && (
-              <p className="error save-note">ffmpeg.exe를 찾지 못했습니다. ffmpeg를 설치하거나 OpenCam 폴더에 넣어 주세요.</p>
-            )}
             {hasQuality && (
               <Section title={canFit ? "화질·용량" : "화질"}>
                 {/* 용량에 맞추기 (GIF·WebP): 목표 크기를 정하면 화질·FPS·크기를 알아서 낮춘다 */}
@@ -649,7 +639,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
               <>
                 <span className="grow" />
                 {estimate && <b>{estimate}</b>}
-                <button onClick={calc} disabled={working || (needsFfmpeg && !ffmpeg)}>
+                <button onClick={calc} disabled={working}>
                   예상 크기 계산
                 </button>
               </>
@@ -691,7 +681,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
           ) : (
             <button onClick={onClose}>취소</button>
           )}
-          <button className="primary" onClick={save} disabled={working || !path || fitImpossible || (needsFfmpeg && !ffmpeg)}>
+          <button className="primary" onClick={save} disabled={working || !path || fitImpossible}>
             {working ? "저장 중…" : fitting ? "용량에 맞춰 저장" : "저장"}
           </button>
         </div>

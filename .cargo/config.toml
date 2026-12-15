@@ -1,0 +1,3 @@
+# MSVC와 LLVM으로 만든 정적 코덱을 함께 연결한다. rustc에 포함된 링커를 사용한다.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
