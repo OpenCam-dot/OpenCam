@@ -483,6 +483,8 @@ export const api = {
     invoke<number | { prefix: string; conflicts: number }>("export_frames", { indices, dir, prefix, format, overwrite }),
   pickSaveFile: (current: string, filters: FileFilter[]) => invoke<string | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
+  readmeText: () => invoke<string>("readme_text"),
+  saveReadme: () => invoke<boolean>("save_readme"),
   /** 설정 창에서 고치고 있는 값을 파일로 내보낸다 (지금 쓰는 설정은 바꾸지 않음) */
   exportSettings: (path: string, settings: Settings) => invoke<void>("export_settings", { path, settings }),
   importSettings: (path: string) => invoke<Settings>("import_settings", { path }),

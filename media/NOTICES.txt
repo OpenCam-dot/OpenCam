@@ -1,7 +1,7 @@
 OpenCam 내장 영상 도구 저작권 및 라이선스
 ========================================================================
-OpenCam은 아래 부품을 사용합니다. GNU GPL 3판 전문은 함께 제공하는 LICENSE.txt
-(소스 저장소의 LICENSE)에 있습니다. 원본 소스, 사용한 패치와 빌드 방법은
+OpenCam은 아래 부품을 사용합니다. GNU GPL 3판 전문은 함께 제공하는 README.txt
+첫 번째 라이선스 항목(소스 저장소의 LICENSE)에 있습니다. 원본 소스, 사용한 패치와 빌드 방법은
 https://github.com/OpenCam-dot/OpenCam 의 해당 버전 소스와 릴리스에 함께
 제공하는 media-source.zip을 참고하세요. 제품 이름이나 상표는 각 소유자에게 속합니다.
 
@@ -13,7 +13,7 @@ Copyright (c) 2000-2003 Fabrice Bellard
 This software uses code of FFmpeg under the GNU GPL version 3 or later.
 OpenCam calls the FFmpeg command entry point under a different name and supplies
 UTF-8 arguments. The original files and the build instructions are provided
-separately. See LICENSE.txt for the GNU GPL and media/compile.sh for the
+separately. See section 1 of README.txt for the GNU GPL and media/compile.sh for the
 configuration used by OpenCam.
 
 x264 (https://www.videolan.org/developers/x264.html)

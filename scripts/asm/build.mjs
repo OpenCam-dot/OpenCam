@@ -5,6 +5,7 @@ import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { indexSymbols } from "./index.mjs";
+import { distributionReadme } from "../readme.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 const root = resolve(scripts, "../..");
@@ -45,10 +46,8 @@ if (!header.test(asm)) throw new Error("COFF 머리말이 바뀌었습니다. �
 const body = asm.replace(header, "");
 writeFileSync(source, body);
 indexSymbols(dir, body, cc);
+writeFileSync(join(dir, "README.txt"), distributionReadme());
 for (const [from, to] of [
-  ["LICENSE", "LICENSE.txt"], ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
-  ["media/NOTICES.txt", "LICENSE-MEDIA.txt"],
-  ["THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"], ["src-tauri/models/LICENSE-ESPCN.txt", "LICENSE-ESPCN.txt"],
   ["scripts/asm/rebuild.mjs", "rebuild.mjs"],
   ["scripts/asm/parts.mjs", "parts.mjs"],
   ["scripts/asm/REBUILD.md", "REBUILD.md"],

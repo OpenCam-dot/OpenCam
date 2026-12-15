@@ -6,6 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, bgrToHex, errText, hexToBgr, Settings } from "./api";
 import { Check, Modal } from "./dialogs";
 import { alertAsk } from "./ask";
+import LicenseDialog from "./LicenseDialog";
 import { checkForUpdate, REPO_URL } from "./updater";
 import { ColorInput, Field, NumInput, Section } from "./Panel";
 
@@ -15,7 +16,7 @@ const TABS = [
   ["녹화", "FPS · 커서 · 녹화 틀"],
   ["편집", "되돌리기 · 프레임 줄이기"],
   ["단축키", "녹화 · 일시정지"],
-  ["정보", "버전 · 새 버전 확인"],
+  ["정보", "버전 · 라이선스"],
 ] as const;
 type Tab = (typeof TABS)[number][0];
 
@@ -31,6 +32,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [version, setVersion] = useState("");
   const [checking, setChecking] = useState(false);
+  const [licenses, setLicenses] = useState(false);
 
   useEffect(() => {
     getVersion().then(setVersion);
@@ -352,7 +354,6 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
               <Section title={`OpenCam ${version}`}>
                 <p className="hint">화면 녹화·GIF 편집 프로그램</p>
                 <p className="hint">Copyright (C) 2026 JJ · GPL-3.0-or-later</p>
-                <p className="hint">함께 쓰는 부품의 라이선스는 설치 폴더의 THIRD_PARTY_LICENSES.txt에 있습니다.</p>
                 <div className="row">
                   <button
                     disabled={checking}
@@ -365,6 +366,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     {checking ? "확인하는 중…" : "새 버전 확인"}
                   </button>
                   <button onClick={() => openUrl(REPO_URL)}>GitHub 페이지</button>
+                  <button onClick={() => setLicenses(true)}>오픈소스 라이선스</button>
                 </div>
               </Section>
             )}
@@ -382,6 +384,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
           </button>
         </div>
       </div>
+      {licenses && <LicenseDialog onClose={() => setLicenses(false)} />}
     </Modal>
   );
 }

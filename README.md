@@ -106,6 +106,7 @@ npm run tauri build    # 설치 파일 만들기 (src-tauri/target/release/bundl
 ```
 
 - 테스트: `cd src-tauri && cargo test`, `npm test`, `npx tsc --noEmit`
+- 배포용 본체를 빌드한 뒤 `node scripts/package-release.mjs --portable-only`를 실행하면 새 폴더에 포터블 ZIP만 만듭니다. 압축을 풀면 `OpenCam.exe`와 `README.txt`가 있습니다.
 - 기능 목록과 동작 규칙은 [SPEC.md](SPEC.md)에 있습니다.
 
 **릴리스 만들기** (관리자용)
@@ -126,5 +127,9 @@ npm run tauri build    # 설치 파일 만들기 (src-tauri/target/release/bundl
 
 Copyright (C) 2026 JJ
 
+이 실험판의 설치판과 포터블판은 사용 안내, 저작권 고지와 라이선스 전문을 **README.txt** 하나로 제공합니다.
+실행 파일만 옮겨도 **설정 → 정보 → 오픈소스 라이선스**에서 인터넷 연결 없이 문서 전체를 검색하고 저장할 수 있습니다.
+
 [GPL-3.0-or-later](LICENSE). 함께 쓰는 부품과 그 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에,
-각 부품의 저작권 표시와 라이선스는 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)와 [내장 영상 도구 고지](media/NOTICES.txt)에 있습니다.
+각 부품의 저작권 표시와 라이선스는 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt), [내장 영상 도구 고지](media/NOTICES.txt), [초해상도 모델 라이선스](src-tauri/models/LICENSE-ESPCN.txt)에 있습니다.
+[빌드 스크립트](scripts/readme.mjs)가 이 원문들을 모으므로 문서를 수정할 때는 저장소의 원본을 고쳐 주세요.

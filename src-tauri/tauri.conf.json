@@ -62,11 +62,7 @@
     "targets": ["nsis"],
     "license": "GPL-3.0-or-later",
     "resources": {
-      "../LICENSE": "LICENSE.txt",
-      "../media/NOTICES.txt": "LICENSE-MEDIA.txt",
-      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
-      "../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt",
-      "models/LICENSE-ESPCN.txt": "LICENSE-ESPCN.txt"
+      "target/distribution/README.txt": "README.txt"
     },
     "icon": [
       "icons/32x32.png",

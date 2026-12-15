@@ -1856,6 +1856,35 @@ fn pick_file(app: AppHandle, filters: Vec<(String, Vec<String>)>) -> Option<Stri
     d.blocking_pick_file()?.into_path().ok().map(|p| p.to_string_lossy().into_owned())
 }
 
+// 외부 파일이 없어도 설정에서 배포 문서를 읽고 저장할 수 있다.
+#[tauri::command(async)]
+fn readme_text() -> CmdResult<String> {
+    use std::io::Read;
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/README.txt.gz"));
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .map_err(|e| format!("내장 문서를 읽지 못했습니다. {e}"))?;
+    Ok(text)
+}
+
+fn write_readme(path: Option<PathBuf>) -> CmdResult<bool> {
+    let Some(path) = path else { return Ok(false) };
+    std::fs::write(path, readme_text()?).map_err(|e| format!("문서를 저장하지 못했습니다. {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command(async)]
+fn save_readme(app: AppHandle) -> CmdResult<bool> {
+    let path = app.dialog().file()
+        .set_file_name("README.txt")
+        .add_filter("텍스트 문서", &["txt"])
+        .blocking_save_file()
+        .map(|p| p.into_path().map_err(err))
+        .transpose()?;
+    write_readme(path)
+}
+
 // ---------- 설정 내보내기·가져오기 ----------
 
 /// 설정 창에서 고치고 있는 값(settings)을 파일로 쓴다. 지금 쓰는 설정은 바꾸지 않는다.
@@ -2522,6 +2551,8 @@ pub fn run() {
             export_frames,
             pick_save_file,
             pick_file,
+            readme_text,
+            save_readme,
             export_settings,
             import_settings,
             summary_preview,
@@ -2537,6 +2568,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_readme_matches_distribution_and_saved_copy() {
+        let bundled = include_str!("../target/distribution/README.txt");
+        assert_eq!(readme_text().unwrap().as_bytes(), bundled.as_bytes());
+        assert!(!write_readme(None).unwrap());
+        let path = std::env::temp_dir().join(format!("OpenCam 안내 {}.txt", std::process::id()));
+        assert!(write_readme(Some(path.clone())).unwrap());
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved, bundled.as_bytes());
+    }
 
     #[test]
     fn frame_export_keeps_alpha_or_uses_white_background() {

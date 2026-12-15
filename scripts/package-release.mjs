@@ -1,12 +1,13 @@
 // `npm run tauri build`로 만든 결과를 GitHub 릴리스에 올릴 파일로 묶는다.
 //   npm run tauri build
 //   node scripts/package-release.mjs
-// 설치 파일과 포터블, 내장 영상 도구 소스, SHA256SUMS.txt를 publish 폴더에 모은다.
+// --portable-only를 붙이면 기존 릴리스와 별도 폴더에 포터블만 만든다.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { distributionReadme } from "./readme.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const version = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8")).version;
@@ -23,26 +24,31 @@ const setupName = `OpenCam_${version}_x64-setup.exe`;
 const zipName = `OpenCam_${version}_x64_portable.zip`;
 const sourceName = `OpenCam_${version}_media-source.zip`;
 const setup = join(release, "bundle", "nsis", setupName);
-if (!existsSync(setup)) throw new Error(`${setupName}이 없습니다. npm run tauri build를 먼저 하세요.`);
-
-execFileSync("python", ["-X", "utf8", "-B", "media/prepare.py", "--sources"], { cwd: root, stdio: "inherit" });
-const out = join(release, "publish");
-rmSync(out, { recursive: true, force: true });
+const portableOnly = process.argv.includes("--portable-only");
+const readme = join(release, "README.txt");
+if (!existsSync(readme) || readFileSync(readme, "utf8") !== distributionReadme()) {
+  throw new Error("배포용 README.txt가 없거나 원문이 바뀌었습니다. 앱을 다시 빌드해 주세요.");
+}
+if (!portableOnly) {
+  if (!existsSync(setup)) throw new Error(`${setupName}이 없습니다. npm run tauri build를 먼저 하세요.`);
+  execFileSync("python", ["-X", "utf8", "-B", "media/prepare.py", "--sources"], { cwd: root, stdio: "inherit" });
+}
+const out = portableOnly ? mkdtempSync(join(release, "portable-")) : join(release, "publish");
+if (!portableOnly) rmSync(out, { recursive: true, force: true });
 const stage = join(out, "stage", "OpenCam");
 mkdirSync(stage, { recursive: true });
 
-// 포터블: 실행 파일과 라이선스 문서를 OpenCam 폴더 하나에 담는다
+// 실행 파일과 설치판에서 쓰는 안내 문서만 담는다.
 copyFileSync(join(release, "opencam.exe"), join(stage, "OpenCam.exe"));
-copyFileSync(join(root, "LICENSE"), join(stage, "LICENSE.txt"));
-copyFileSync(join(root, "media", "NOTICES.txt"), join(stage, "LICENSE-MEDIA.txt"));
-copyFileSync(join(root, "THIRD_PARTY_NOTICES.md"), join(stage, "THIRD_PARTY_NOTICES.md"));
-copyFileSync(join(root, "THIRD_PARTY_LICENSES.txt"), join(stage, "THIRD_PARTY_LICENSES.txt"));
-copyFileSync(join(root, "src-tauri", "models", "LICENSE-ESPCN.txt"), join(stage, "LICENSE-ESPCN.txt"));
-writeFileSync(join(stage, "README.txt"), readFileSync(join(root, "scripts", "portable-README.txt"), "utf8").replace("{version}", version));
+copyFileSync(readme, join(stage, "README.txt"));
 // Windows에 들어 있는 bsdtar로 zip을 만든다 (Git Bash의 GNU tar는 zip을 못 만든다)
 const tar = join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
 execFileSync(tar, ["-a", "-cf", join(out, zipName), "-C", join(out, "stage"), "OpenCam"]);
 rmSync(join(out, "stage"), { recursive: true, force: true });
+if (portableOnly) {
+  console.log(join(out, zipName));
+  process.exit(0);
+}
 copyFileSync(setup, join(out, setupName));
 copyFileSync(join(release, "..", "media", "media-source.zip"), join(out, sourceName));
 

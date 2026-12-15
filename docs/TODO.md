@@ -4,6 +4,14 @@
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
 (마지막 정리 2026-12-15, Codex)
 
+## 배포용 README 하나로 라이선스 통합 (2026-12-15, Codex)
+
+- 설치판과 포터블판, 어셈블리 재조립 묶음은 [같은 스크립트](../scripts/readme.mjs)로 사용 안내와 라이선스·고지 5개를 모은다. 소스 저장소의 원문은 보존한다. 일반 앱에 압축본을 넣고 **설정 → 정보 → 오픈소스 라이선스**에서 항목 선택, 문서 전체 찾기와 다음 찾기, 전체 문서 저장을 지원한다.
+- `npm run build`, `npm test` 82개, Windows x64 릴리스 본체 빌드와 Rust 검사 249개가 통과했다. 실제 소리 검사 3개와 기본 제외 6개는 돌리지 않았다. `npm run media:check -- --nvidia`로 합성 입력 MP4·WebM·움직이는 AVIF와 NVIDIA 저장·읽기를 다시 확인했다.
+- `node scripts/package-release.mjs --portable-only`로 만든 ZIP은 13,587,153바이트다. `OpenCam.exe`와 `README.txt`만 들어 있다. 이전 버전의 설치 파일은 보존하고 별도 폴더에서 NSIS 설치판을 만들었다. 설치 스크립트에 포함된 안내 문서가 README 한 개임을 확인했다.
+- 포터블의 실행 파일 안에서 압축 문서 119,138바이트를 찾아 풀었다. 동봉한 README, 설치판의 원문과 같은 1,484,641바이트였고 원본 다섯 개의 전문이 들어 있었다. 격리한 WebView2 검사판은 실행 파일만 놓고 안내와 라이선스 6개 항목 열기, 항목 간 검색·검색 실패, 저장, Esc로 정보 탭 복귀를 확인했다. 저장 위치를 검사 폴더로 지정한 사본도 동일했다.
+- 실제 Windows 저장 대화상자 조작과 설치·업그레이드, 전체 GNU 재조립은 확인하지 않았다. 검사판 종료 때 기존 WebView2 오류 1412가 기록됐고 검사 결과와 종료 코드는 정상이다. 라이선스 통합은 로컬 변경이며 PR #22에는 아직 올리지 않았다.
+
 ## 실험판에 FFmpeg와 영상 코덱 포함 (2026-12-15, Codex)
 
 - [내장 코드 1b63d5f](https://github.com/OpenCam-dot/OpenCam/commit/1b63d5f74049e9e51df4bfb724ffba417cb45ac7)를 실험 브랜치에 푸시하고 [초안 PR #22](https://github.com/OpenCam-dot/OpenCam/pull/22)의 제목과 본문에 반영했다. 내장 전 성능·장시간 검사와 내장 후 검사를 구분했다. GitHub에서 대상 브랜치가 `main`이고 초안 상태가 유지된 것을 확인했다.

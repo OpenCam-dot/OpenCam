@@ -23,7 +23,9 @@ OpenCam은 GPL-3.0-or-later로 배포합니다 ([LICENSE](LICENSE)). 아래 부�
 그 밖의 Rust·npm 부품은 `src-tauri/Cargo.lock`, `package-lock.json`에 적힌 버전을 씁니다. MIT·Apache-2.0이 대부분이고
 BSD·Zlib·BSL-1.0·Unicode-3.0·MPL-2.0 부품도 있으며, 모두 GPL-3.0과 함께 배포할 수 있는 라이선스입니다.
 
-Rust·npm 부품의 저작권 표시와 라이선스 전문은 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)에
-모아 두었고, 설치 파일과 포터블 zip에도 함께 들어갑니다. 부품을 바꾸면 `node scripts/third-party-licenses.mjs`로 다시 만듭니다.
+설치판과 포터블판에서는 저작권 표시와 라이선스 전문을 `README.txt` 한 파일에서 읽을 수 있습니다.
+일반 앱의 **설정 → 정보 → 오픈소스 라이선스**에서도 같은 문서를 읽고 저장할 수 있습니다.
+위 표의 상대 경로는 소스 저장소 기준입니다. Rust·npm 부품을 바꾸면 `node scripts/third-party-licenses.mjs`로
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)를 다시 만듭니다.
 
-FFmpeg와 영상 코덱은 실행 파일에 정적으로 연결합니다. [영상 도구 저작권과 라이선스](media/NOTICES.txt)는 설치판과 포터블판의 `LICENSE-MEDIA.txt`에 있습니다. 사용한 소스와 빌드 방법은 같은 버전의 OpenCam 소스와 릴리스의 `media-source.zip`에서 확인할 수 있습니다. [빌드 안내](media/README.md)
+FFmpeg와 영상 코덱은 실행 파일에 정적으로 연결합니다. [영상 도구 저작권과 라이선스](media/NOTICES.txt)도 `README.txt`에 포함합니다. 사용한 소스와 빌드 방법은 같은 버전의 OpenCam 소스와 릴리스의 `media-source.zip`에서 확인할 수 있습니다. [빌드 안내](media/README.md)

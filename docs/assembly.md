@@ -29,6 +29,7 @@ npm run asm:test
 - `asm:build`는 화면을 빌드한 뒤 본체를 최적화하고 재조립한다. `src-tauri/target/asm/app-…`에 `OpenCam.exe`와 `WebView2Loader.dll`이 생긴다. 두 파일은 같은 폴더에 둔다. 실행하려면 Windows x64와 WebView2 Runtime이 필요하다.
 - `asm:test`는 테스트가 포함된 본체를 따로 조립한다. Windows에서는 `OpenCam-tests.exe`를 실행한다. `npm run asm:test -- --no-run`으로 실행을 생략할 수 있다. 다른 운영체제에서는 `tests-…` 폴더의 실행 파일을 Windows나 Wine으로 확인한다.
 - `CARGO_TARGET_DIR`를 설정했으면 그 폴더 아래의 `asm`을 쓴다. 빌드마다 새 폴더를 만들어 수정 중인 어셈블리를 보존한다.
+- 재조립 묶음의 `README.txt`에 저작권 고지와 라이선스를 모은다. 조립 방법은 `REBUILD.md`에서 확인한다.
 - `npm run asm:build -- --force-rust`와 `npm run asm:test -- --force-rust`는 직접 쓴 x64 계산을 끈다. 일반 Cargo 빌드에서도 `--features force-rust`를 쓸 수 있다. 이 설정은 웹뷰 계산과 컴파일러 자체 최적화에는 영향을 주지 않는다.
 
 ## 생성한 어셈블리를 수정해서 다시 조립하기

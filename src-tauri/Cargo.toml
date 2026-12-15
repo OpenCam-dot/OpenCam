@@ -29,6 +29,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 arboard = "3"
+flate2 = "1"
 gif = "0.13"
 imagequant = "4.4"
 serde = { version = "1", features = ["derive"] }
