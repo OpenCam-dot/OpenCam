@@ -176,7 +176,7 @@ impl Capturer {
     pub fn new(region: Rect, format: CaptureFormat) -> Result<Self> {
         let pixels = region.checked_pixels()?;
         let outputs = Self::open_outputs(region, vec![])?;
-        Ok(Capturer { region, outputs, canvas: Canvas::black(pixels, format), lost_since: None })
+        Ok(Capturer { region, outputs, canvas: Canvas::black(pixels, format)?, lost_since: None })
     }
 
     fn open_outputs(region: Rect, mut previous: Vec<Output>) -> Result<Vec<Output>> {
@@ -252,7 +252,7 @@ impl Capturer {
     pub fn set_region(&mut self, region: Rect) -> Result<()> {
         let pixels = region.checked_pixels()?;
         if region.w != self.region.w || region.h != self.region.h {
-            self.canvas = Canvas::black(pixels, self.canvas.format);
+            self.canvas = Canvas::black(pixels, self.canvas.format)?;
         } else {
             // 모니터가 없는 부분에 예전 그림이 남지 않게 한다.
             self.canvas.clear();
@@ -284,7 +284,11 @@ impl Capturer {
         {
             // 일부 모니터만 끊겼을 때도 나머지 연결을 중복해서 열지 않는다.
             match Self::open_outputs(self.region, std::mem::take(&mut self.outputs)) {
-                Ok(outputs) => self.outputs = outputs,
+                Ok(outputs) => {
+                    // 연결이 끊긴 동안 모니터가 사라지거나 작아졌으면, 이제 덮어쓰지 않는 자리가 생긴다.
+                    self.canvas.clear();
+                    self.outputs = outputs;
+                }
                 Err(e) if t.elapsed() >= RECONNECT_LIMIT => return Err(e.context("화면을 다시 잡지 못했습니다")),
                 Err(_) => {}
             }
@@ -366,12 +370,15 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn black(pixels: usize, format: CaptureFormat) -> Self {
-        let mut px = vec![0; pixels * format.bytes()];
+    fn black(pixels: usize, format: CaptureFormat) -> Result<Self> {
+        let bytes = pixels.checked_mul(format.bytes()).context("녹화 영역이 너무 큽니다")?;
+        let mut px = Vec::new();
+        px.try_reserve_exact(bytes).context("녹화 화면을 담을 메모리가 부족합니다")?;
+        px.resize(bytes, 0);
         if format == CaptureFormat::Rgba {
             clear_canvas_black(&mut px);
         }
-        Self::new(px, format)
+        Ok(Self::new(px, format))
     }
 
     fn new(px: Vec<u8>, format: CaptureFormat) -> Self {
@@ -498,6 +505,12 @@ impl Canvas {
 impl Output {
     fn open(&mut self) -> Result<()> {
         unsafe {
+            // 이미 계산한 잘라낼 위치는 이전 배치 기준이다. 배치가 바뀌었으면 모니터 목록부터 다시 얻는다.
+            // 여기서 bounds만 바꾸면 녹화 영역과 겹치지 않게 된 모니터의 마지막 장면이 계속 남는다.
+            let desc = self.output.GetDesc()?;
+            if !desc.AttachedToDesktop.as_bool() || rect_of(&desc.DesktopCoordinates) != self.bounds {
+                return Err(anyhow!("모니터 위치나 크기가 바뀌었습니다"));
+            }
             // DuplicateOutput1로 BGRA8만 요청하면 HDR 화면도 OS가 일반 색으로 바꿔 준다
             let dup = match self.output.cast::<IDXGIOutput5>() {
                 Ok(o5) => o5
@@ -514,10 +527,6 @@ impl Output {
             };
             self.readback = None;
             self.dup = Some(dup);
-            // 해상도가 바뀌었으면 모니터 자리·크기도 달라졌다
-            if let Ok(d) = self.output.GetDesc() {
-                self.bounds = rect_of(&d.DesktopCoordinates);
-            }
         }
         self.got_first = false;
         Ok(())
@@ -1049,10 +1058,10 @@ mod tests {
             assert_eq!(canvas.clean[104 * 4..], expected_rgba(63, 31));
             // 화면 끝 너머로 이동하면 겹치는 부분도 줄어든다.
             let c = Rect { x: -3, y: 11, ..a };
-            canvas.edit(true).fill(0);
+            canvas.clear();
             assert!(output.recopy(&c, &output.bounds.intersect(&c).unwrap(), &mut canvas));
             assert_eq!(canvas.clean[..4], expected_rgba(61, 1));
-            assert_eq!(canvas.clean[12..16], [0; 4]);
+            assert_eq!(canvas.clean[12..16], [0, 0, 0, 255]);
             assert_eq!(first[..4], expected_rgba(7, 3));
         }
         Ok(())
@@ -1135,6 +1144,27 @@ mod tests {
                 println!("{w}×{h} 첫 차이 {row}줄(높이와 같으면 정지), 기존 {old:.3}ms, 통합 {new:.3}ms");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn smaller_display_clears_the_old_area_and_keeps_the_last_published_frame() -> Result<()> {
+        let region = Rect { x: -2, y: 0, w: 4, h: 1 };
+        let part = Rect { w: 2, ..region };
+        let tex = Texture { px: &[1, 2, 3, 0, 4, 5, 6, 0], pitch: 8, w: 2, h: 1, bpp: 4, hdr: false };
+        for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
+            let old = vec![123; 4 * format.bytes()];
+            let mut canvas = Canvas::new(old.clone(), format);
+            let frame = canvas.publish(region, None);
+            canvas.clear();
+            canvas.copy_texture(&tex, 0, part, region, part)?;
+            let rgba = format.snapshot(canvas.publish(region, None));
+            assert_eq!(rgba[..8], [3, 2, 1, 255, 6, 5, 4, 255]);
+            assert_eq!(rgba[8..], [0, 0, 0, 255].repeat(2));
+            assert_eq!(*frame, old);
+        }
+        assert!(Canvas::black(usize::MAX, CaptureFormat::Rgba).is_err());
+        assert!(Canvas::black(usize::MAX / 4, CaptureFormat::Rgb24).is_err());
         Ok(())
     }
 
