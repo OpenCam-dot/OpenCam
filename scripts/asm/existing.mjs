@@ -66,9 +66,10 @@ const build = (name) => {
   const id = name + "-" + digest.digest("hex").slice(0, 16);
   writeFileSync(join(folder, "Cargo.toml"), [
     "[package]", 'name = "' + id + '"', 'version = "0.0.0"', 'edition = "2024"', "publish = false",
-    "[features]", "force-rust = []", "[dependencies]", ...deps, "[profile.release]", "codegen-units = 1", 'panic = "abort"', "",
+    "[features]", "force-rust = []", "after = []", "[dependencies]", ...deps, "[profile.release]", "codegen-units = 1", 'panic = "abort"', "",
   ].join("\n"));
   const flags = forceRust ? ["--features", "force-rust"] : [];
+  if (name === "after") flags.push("--features", "after");
   execFileSync("cargo", ["build", "--release", "--offline", ...flags], { cwd: folder, env, stdio: "inherit" });
   const exe = id + (process.platform === "win32" ? ".exe" : "");
   copyFileSync(join(target, "release", exe), join(dir, exe));

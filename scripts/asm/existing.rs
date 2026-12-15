@@ -8,7 +8,7 @@ mod simd;
 mod superres;
 mod canvas {
     use crate::{effects::Rgb, frame::Frame};
-    use anyhow::Result;
+    use anyhow::{Result, bail};
     use serde::Deserialize;
     include!("collage.rs");
 
@@ -27,7 +27,11 @@ mod canvas {
             border_color: [22, 30, 211],
             play: PlayMode::Hold,
         };
-        base_canvas(&o, &cells(&o), image)
+        let pixels = base_canvas(&o, &cells(&o), image);
+        // 새 버전에서는 배경 크기가 맞지 않으면 오류를 돌려준다.
+        #[cfg(feature = "after")]
+        let pixels = pixels.unwrap();
+        pixels
     }
 }
 mod export {

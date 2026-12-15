@@ -1665,7 +1665,11 @@ async fn make_collage(
         }
         let bg = match background_image {
             Some(p) => {
-                let img = image::open(&p)?.to_rgba8();
+                let img = image::open(&p)?;
+                if frame::import_rgba_len(img.width(), img.height()).is_none() {
+                    anyhow::bail!("배경 그림이 너무 커서 불러올 수 없습니다 ({}×{})", img.width(), img.height());
+                }
+                let img = img.into_rgba8();
                 Some((img.width(), img.height(), img.into_raw()))
             }
             None => None,
