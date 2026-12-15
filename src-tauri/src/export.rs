@@ -1500,31 +1500,14 @@ fn encode_video(
         }
     }
     cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
-    // 여기부터는 어느 길로 나가든 ffmpeg를 기다리고 stderr 스레드를 join한다.
-    // stderr를 따로 읽지 않으면 ffmpeg가 오류를 많이 쓸 때 서로 기다리며 멈춘다
-    let err_tail = match spawn_stderr_tail(child.stderr.take().unwrap(), STDERR_TAIL) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(anyhow::Error::new(e).context("ffmpeg 실행 실패"));
-        }
-    };
-    // 저장을 취소해서 도중에 멈췄나
-    let mut stopped = false;
-    let mut write_failed = false;
-    let mut px = Vec::new();
-    let mut decoded = None;
-    {
-        let mut stdin = BufWriter::new(child.stdin.take().unwrap());
+    let child = cmd.spawn().context("ffmpeg 실행 실패")?;
+    send_video(child, cancelled, |stdin| {
+        let mut px = Vec::new();
+        let mut decoded = None;
         let mut written = 0u64; // 지금까지 넣은 출력 프레임 수
         let mut t = 0u64;
-        'outer: for (i, f) in frames.iter().enumerate() {
-            if cancelled() {
-                stopped = true;
-                break 'outer;
-            }
+        for (i, f) in frames.iter().enumerate() {
+            check_cancel()?;
             t += f.delay_ms as u64;
             let mut until = output_frames_until(t, fps_num, fps_den, written);
             if i + 1 == frames.len() && until == 0 {
@@ -1543,38 +1526,69 @@ fn encode_video(
                 decoded = Some(f.pixels_id());
             }
             for _ in written..until {
-                if cancelled() {
-                    stopped = true;
-                    break 'outer;
-                }
-                if stdin.write_all(&px).is_err() {
-                    write_failed = true;
-                    break 'outer; // ffmpeg가 먼저 끝났다 → 아래에서 오류 메시지를 읽는다
-                }
+                check_cancel()?;
+                stdin.write_all(&px)?;
             }
             written = until;
             progress((i + 1) as f32 / frames.len() as f32 * 0.95, &message);
         }
-        write_failed |= stdin.flush().is_err();
-        // 여기서 stdin이 닫혀야 ffmpeg가 끝난다
-    }
-    if stopped {
-        let _ = child.kill();
-    }
-    let status = child.wait();
-    if status.is_err() {
+        Ok(())
+    })
+}
+
+fn send_video(
+    mut child: std::process::Child,
+    stop: impl Fn() -> bool,
+    send: impl FnOnce(&mut dyn Write) -> Result<()> + Send,
+) -> Result<()> {
+    let abort = |child: &mut std::process::Child| {
         let _ = child.kill();
         let _ = child.wait();
-    }
+    };
+    let err_tail = spawn_stderr_tail(child.stderr.take().unwrap(), STDERR_TAIL)
+        .inspect_err(|_| abort(&mut child))
+        .context("ffmpeg 실행 실패")?;
+    let input = child.stdin.take().unwrap();
+    // 인코더가 입력을 받지 않으면 한 장을 쓰는 중에도 멈출 수 있다.
+    // 쓰기와 종료 대기를 나눠 두 단계 모두 취소할 수 있게 한다.
+    let result = std::thread::scope(|scope| -> Result<_> {
+        let writer = std::thread::Builder::new()
+            .name("opencam-video".into())
+            .spawn_scoped(scope, move || -> Result<()> {
+                let mut input = BufWriter::new(input);
+                send(&mut input)?;
+                input.flush()?;
+                Ok(())
+            })
+            .inspect_err(|_| abort(&mut child))
+            .context("동영상 기록을 시작하지 못했습니다")?;
+        let status = loop {
+            if stop() {
+                break Err(anyhow!(CANCEL_MESSAGE));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => break Err(e.into()),
+            }
+        };
+        // 먼저 인코더를 닫아야 가득 찬 파이프에서 기다리던 쓰기도 끝난다.
+        if status.is_err() {
+            abort(&mut child);
+        }
+        let sent = writer.join().map_err(|_| anyhow!("동영상 전송이 중단됐습니다"))?;
+        Ok((status?, sent))
+    });
     // ffmpeg가 끝나 stderr가 닫히면 스레드도 끝난다
     let err = err_tail.join().unwrap_or_default();
-    if stopped {
+    if stop() {
         bail!(CANCEL_MESSAGE);
     }
-    if !status?.success() || write_failed {
+    let (status, sent) = result?;
+    if !status.success() {
         bail!("ffmpeg 오류: {err}");
     }
-    Ok(())
+    sent
 }
 
 /// 대기열에는 최대 64 MiB 또는 한 장까지 둔다. 대기열이 차면 건너뛰지 않고 기다린다.
@@ -2312,6 +2326,34 @@ mod tests {
         assert!(Mp4Stream::start(&path, 321, 181, 10, 90, true).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelling_a_video_releases_a_full_pipe_and_a_pending_finish() -> Result<()> {
+        use std::time::{Duration, Instant};
+        for blocked in [true, false] {
+            // 인코더가 표준 입력을 받지 않고 따로 일하는 동안 저장을 취소한다.
+            let child = ffmpeg()?
+                .args(["-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=16x16:r=10", "-t", "6", "-f", "null", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let start = Instant::now();
+            let result = send_video(
+                child,
+                || start.elapsed() >= Duration::from_millis(150),
+                |out| {
+                    if blocked {
+                        out.write_all(&vec![0; 2 * 1024 * 1024])?;
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().to_string(), CANCEL_MESSAGE);
+            assert!(start.elapsed() < Duration::from_secs(3), "취소했는데도 인코더가 끝날 때까지 기다렸습니다");
+        }
+        Ok(())
     }
 
     #[test]
