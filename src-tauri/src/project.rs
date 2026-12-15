@@ -1500,7 +1500,7 @@ mod tests {
         let px = [72, 89, 185, 255].repeat(16_384);
         let out = resize_rgba(16_384, 1, &px, 32, 16_384, true);
         assert_eq!(out.len(), 32 * 16_384 * 4);
-        assert!(out.chunks_exact(4).all(|p| p == [72, 89, 185, 255]));
+        assert!(out.as_chunks::<4>().0.iter().all(|&p| p == [72, 89, 185, 255]));
     }
 
     #[test]

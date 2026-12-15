@@ -427,7 +427,7 @@ mod tests {
             src[4090 * 4..4102 * 4].copy_from_slice(&[90, 60, 30, 255].repeat(12));
             let out = fit_cover(w, h, &src, 256, 256).unwrap();
             assert_eq!(out.len(), 256 * 256 * 4);
-            assert!(out.chunks_exact(4).all(|p| p == [90, 60, 30, 255]));
+            assert!(out.as_chunks::<4>().0.iter().all(|&p| p == [90, 60, 30, 255]));
         }
     }
 
