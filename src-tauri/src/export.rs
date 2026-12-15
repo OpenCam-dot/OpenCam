@@ -13,8 +13,8 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-/// 저장 창에서 덮어쓰기를 확인한 실제 파일 이름. 연속 이미지의 번호까지 포함한다.
-pub type Overwrites = std::collections::HashSet<PathBuf>;
+/// 덮어쓰기를 물어본 파일의 실제 이름과 그때의 상태. 연속 이미지의 번호까지 포함한다.
+pub type Overwrites = std::collections::HashMap<PathBuf, String>;
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -231,7 +231,7 @@ pub fn export_fit(
         bail!("저장할 프레임이 없습니다");
     }
     // 여러 번 저장해 보는 동안에도 사용자가 고른 원본은 바뀔 수 있다.
-    let before = file_state(path)?.as_ref().map(FileState::of);
+    let before = original(path, confirmed)?;
     // 무손실 WebP의 "화질"은 압축에 들이는 수고라서 100이 가장 작다. 낮추면 오히려 커지므로 화질은 건드리지 않는다.
     let lossless = opt.format == Format::Webp && s.webp_lossless;
     let fit = &FitOptions { allow_quality: fit.allow_quality && !lossless, ..fit.clone() };
@@ -1945,12 +1945,16 @@ fn planned_paths(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Setting
     Ok(png_sequence_paths(path, prepare(frames, &opt, s)?.len()))
 }
 
-pub fn conflicts(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings) -> Result<Vec<PathBuf>> {
-    let mut existing = Vec::new();
-    for name in planned_paths(frames, path, opt, s)? {
-        check_cancel()?;
-        if name.try_exists().with_context(|| format!("파일을 확인하지 못했습니다: {}", name.display()))? {
-            existing.push(name);
+pub fn conflicts(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings) -> Result<Overwrites> {
+    existing_files(&planned_paths(frames, path, opt, s)?, check_cancel)
+}
+
+pub fn existing_files(paths: &[PathBuf], check: impl Fn() -> Result<()>) -> Result<Overwrites> {
+    let mut existing = Overwrites::new();
+    for name in paths {
+        check()?;
+        if let Some(version) = file_version(name)? {
+            existing.insert(name.clone(), version);
         }
     }
     Ok(existing)
@@ -2002,13 +2006,7 @@ pub(crate) fn write_files(
     let Some(first) = paths.first() else { return Ok(()) };
     let dir = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    // 직접 고른 파일과 내부 작업은 쓰기 시작할 때 있던 파일만 교체할 수 있다.
-    // 사용자가 확인한 목록이 있으면 그 밖의 이름은 무조건 새 파일로만 만든다.
-    let mut originals = Vec::with_capacity(paths.len());
-    for path in paths {
-        let replace = confirmed.is_none_or(|names| names.contains(path));
-        originals.push(if replace { file_state(path)?.map(|m| FileState::of(&m)) } else { None });
-    }
+    let originals = paths.iter().map(|path| original(path, confirmed)).collect::<Result<Vec<_>>>()?;
     let stage = create_temp_dir(dir, ".opencam_saving")?;
     let mut keep = false;
     let result = (|| {
@@ -2080,6 +2078,31 @@ impl FileState {
     fn of(m: &std::fs::Metadata) -> Self {
         Self { len: m.len(), modified: m.modified().ok(), created: m.created().ok() }
     }
+
+    // 웹뷰의 숫자로 왕복하면 나노초 단위의 차이가 사라지므로 문자열로 보낸다.
+    fn version(self) -> String {
+        let nanos = |time: Option<std::time::SystemTime>| {
+            time.map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            })
+        };
+        format!("{}:{:?}:{:?}", self.len, nanos(self.created), nanos(self.modified))
+    }
+}
+
+pub fn file_version(path: &Path) -> Result<Option<String>> {
+    Ok(file_state(path)?.as_ref().map(|m| FileState::of(m).version()))
+}
+
+fn original(path: &Path, confirmed: Option<&Overwrites>) -> Result<Option<FileState>> {
+    let current = file_state(path)?.as_ref().map(FileState::of);
+    if let Some(known) = confirmed
+        && current.map(FileState::version).as_ref() != known.get(path)
+    {
+        bail!("덮어쓰기를 확인하는 동안 파일이 바뀌었습니다. 확인 후 다시 저장해 주세요 ({})", path.display());
+    }
+    Ok(current)
 }
 
 fn file_state(path: &Path) -> Result<Option<std::fs::Metadata>> {
@@ -2913,7 +2936,9 @@ mod tests {
             assert!(conflicts(&input, &path, &opt, &s).unwrap().is_empty(), "{case}");
             let actual = export(&input, &path, &opt, &s, &|_, _| {}).unwrap();
             assert_eq!(actual, expected, "{case}");
-            assert_eq!(conflicts(&input, &path, &opt, &s).unwrap(), actual, "{case}");
+            let existing = conflicts(&input, &path, &opt, &s).unwrap();
+            assert_eq!(existing.len(), actual.len());
+            assert!(actual.iter().all(|p| existing.contains_key(p)), "{case}");
             let mut on_disk: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
             on_disk.sort();
             assert_eq!(actual, on_disk, "{case}");
@@ -3735,16 +3760,41 @@ mod tests {
         let paths = png_sequence_paths(&path, 2);
         std::fs::write(&paths[0], b"first")?;
         std::fs::write(&paths[1], b"second")?;
-        let mut allowed = Overwrites::from([paths[0].clone()]);
+        let mut allowed = existing_files(&paths[..1], || Ok(()))?;
         let save = |confirmed: &Overwrites| {
             export_checked(&input, &path, &opts(Format::Png), &s, Some(confirmed), &|_, _| {})
         };
         assert!(save(&allowed).is_err());
         assert_eq!(std::fs::read(&paths[0])?, b"first");
         assert_eq!(std::fs::read(&paths[1])?, b"second");
-        allowed.insert(paths[1].clone());
+        allowed.extend(existing_files(&paths[1..], || Ok(()))?);
+        std::fs::write(&paths[1], b"changed")?;
+        assert!(save(&allowed).is_err());
+        assert_eq!(std::fs::read(&paths[0])?, b"first");
+        assert_eq!(std::fs::read(&paths[1])?, b"changed");
+        let allowed = existing_files(&paths, || Ok(()))?;
         assert_eq!(save(&allowed)?, paths);
         assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_while_waiting_for_overwrite_confirmation_is_preserved() -> Result<()> {
+        let dir = image_test_dir("waiting_for_confirmation");
+        let path = dir.join("작업.gif");
+        let input = frames(2, 100);
+        let gif = opts(Format::Gif);
+        let s = Settings::default();
+        std::fs::write(&path, b"before")?;
+        let confirmed = conflicts(&input, &path, &gif, &s)?;
+        let confirmed: Overwrites = serde_json::from_str(&serde_json::to_string(&confirmed)?)?;
+        std::fs::write(&path, b"updated before clicking OK")?;
+        assert!(export_checked(&input, &path, &gif, &s, Some(&confirmed), &|_, _| {}).is_err());
+        assert!(export_fit(&input, &path, &gif, &fit(1_000_000), &s, Some(&confirmed), &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path)?, b"updated before clicking OK");
+        let confirmed = conflicts(&input, &path, &gif, &s)?;
+        assert!(export_checked(&input, &path, &gif, &s, Some(&confirmed), &|_, _| {}).is_ok());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -3756,7 +3806,7 @@ mod tests {
         std::fs::write(&path, b"old")?;
         let result = write_files(
             std::slice::from_ref(&path),
-            Some(&Overwrites::from([path.clone()])),
+            Some(&existing_files(std::slice::from_ref(&path), || Ok(()))?),
             || Ok(()),
             |_, temp| {
                 std::fs::write(temp, b"new")?;
@@ -3772,7 +3822,7 @@ mod tests {
             &opts(Format::Webp),
             &fit(1_000_000),
             &Settings::default(),
-            Some(&Overwrites::from([path.clone()])),
+            Some(&existing_files(std::slice::from_ref(&path), || Ok(()))?),
             &|_, _| std::fs::write(&path, b"also changed during fitting").unwrap(),
         );
         assert!(result.is_err());

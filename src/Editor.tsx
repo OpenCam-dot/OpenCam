@@ -588,14 +588,14 @@ export default function Editor() {
     else if (v === "saveImage")
       (async () => {
         const name = `frame_${String(current + 1).padStart(4, "0")}.png`;
-        const path = await api.pickSaveFile(`${settings?.outputDir ?? ""}\\${name}`, [
+        const chosen = await api.pickSaveFile(`${settings?.outputDir ?? ""}\\${name}`, [
           ["PNG", ["png"]],
           ["JPG", ["jpg"]],
           ["WebP", ["webp"]],
           ["BMP", ["bmp"]],
         ]);
-        if (!path) return;
-        await api.saveFrameImage(current, path);
+        if (!chosen) return;
+        await api.saveFrameImage(current, chosen);
         showToast("이미지로 저장했습니다");
       })().catch((e) => showToast(errText(e)));
   };
@@ -1299,7 +1299,8 @@ export default function Editor() {
             try {
               let n = await api.exportFrames(target, dir, prefix, format);
               if (typeof n !== "number") {
-                if (!(await confirmAsk(`같은 이름의 파일이 ${n.conflicts.length}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
+                const count = Object.keys(n.conflicts).length;
+                if (!(await confirmAsk(`같은 이름의 파일이 ${count}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
                 n = await api.exportFrames(target, dir, n.prefix, format, n.conflicts);
               }
               if (typeof n !== "number") return;

@@ -391,6 +391,10 @@ export type EditOp =
   | { op: "summarize"; options: SummaryOptions }
   | { op: "upscale"; factor: number };
 
+/** 덮어쓰기를 확인한 파일의 경로와 상태. 상태 값은 Rust에 그대로 돌려준다. */
+export type Overwrites = Record<string, string>;
+type SaveChoice = [path: string, version: string | null];
+
 export const api = {
   /** 녹화 틀 창에 구멍을 뚫는다. keep: 창에서 남길 부분(툴바·틀) */
   setHole: (r: Rect, keep: Rect[], above: Rect[] = []) => invoke<void>("set_hole", { ...r, keep, above }),
@@ -428,14 +432,14 @@ export const api = {
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),
   trimBounds: () => invoke<[number, number, number, number] | null>("trim_bounds"),
   defaultSavePath: (ext: string) => invoke<string>("default_save_path", { ext }),
-  pickSavePath: (current: string, ext: string) => invoke<[path: string, existed: boolean] | null>("pick_save_path", { current, ext }),
+  pickSavePath: (current: string, ext: string) => invoke<SaveChoice | null>("pick_save_path", { current, ext }),
   pickFolder: (current: string) => invoke<string | null>("pick_folder", { current }),
   // fmt: 이번 저장에만 쓰는 설정 값(저장 창의 형식별 옵션). 설정 파일은 바꾸지 않는다.
   exportConflicts: (opts: ExportOptions, path: string, fmt: Partial<Settings>, jobId: number) =>
-    invoke<string[]>("export_conflicts", { opts, path, fmt, jobId }),
-  exportProject: (opts: ExportOptions, path: string, fmt: Partial<Settings>, confirmed: string[], jobId: number) =>
+    invoke<Overwrites>("export_conflicts", { opts, path, fmt, jobId }),
+  exportProject: (opts: ExportOptions, path: string, fmt: Partial<Settings>, confirmed: Overwrites, jobId: number) =>
     invoke<ExportResult>("export_project", { opts, path, fmt, confirmed, jobId }),
-  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt: Partial<Settings>, confirmed: string[], jobId: number) =>
+  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt: Partial<Settings>, confirmed: Overwrites, jobId: number) =>
     invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt, confirmed, jobId }),
   estimateSize: (opts: ExportOptions, fmt: Partial<Settings>, jobId: number) => invoke<number>("estimate_size", { opts, fmt, jobId }),
   /** 이 번호로 시작한 예상 크기 계산이나 저장만 멈춘다 */
@@ -480,15 +484,15 @@ export const api = {
   fileBytes: (path: string) => invoke<ArrayBuffer>("file_bytes", { path }),
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
-  saveFrameImage: (index: number, path: string) => invoke<void>("save_frame_image", { index, path }),
-  exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: string[]) =>
-    invoke<number | { prefix: string; conflicts: string[] }>("export_frames", { indices, dir, prefix, format, confirmed }),
-  pickSaveFile: (current: string, filters: FileFilter[]) => invoke<string | null>("pick_save_file", { current, filters }),
+  saveFrameImage: (index: number, [path, version]: SaveChoice) => invoke<void>("save_frame_image", { index, path, version }),
+  exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: Overwrites) =>
+    invoke<number | { prefix: string; conflicts: Overwrites }>("export_frames", { indices, dir, prefix, format, confirmed }),
+  pickSaveFile: (current: string, filters: FileFilter[]) => invoke<SaveChoice | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
   readmeText: () => invoke<string>("readme_text"),
   saveReadme: () => invoke<boolean>("save_readme"),
   /** 설정 창에서 고치고 있는 값을 파일로 내보낸다 (지금 쓰는 설정은 바꾸지 않음) */
-  exportSettings: (path: string, settings: Settings) => invoke<void>("export_settings", { path, settings }),
+  exportSettings: ([path, version]: SaveChoice, settings: Settings) => invoke<void>("export_settings", { path, version, settings }),
   importSettings: (path: string) => invoke<Settings>("import_settings", { path }),
   /** 그림(RGBA 픽셀)을 프레임들에 덧씌운다. 픽셀은 JSON이 아니라 그대로 보낸다. */
   applyOverlay: (rgba: Uint8Array, meta: OverlayMeta) => invoke<ProjectView>("apply_overlay", overlayBody(meta, [rgba])),

@@ -1089,17 +1089,8 @@ fn default_save_path(state: State<AppState>, ext: String) -> String {
 }
 
 #[tauri::command(async)]
-fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<(String, bool)> {
-    let cur = PathBuf::from(&current);
-    let mut d = app.dialog().file().add_filter(ext.to_uppercase(), &[&ext]);
-    if let Some(dir) = cur.parent() {
-        d = d.set_directory(dir);
-    }
-    if let Some(name) = cur.file_name() {
-        d = d.set_file_name(name.to_string_lossy());
-    }
-    let path = d.blocking_save_file()?.into_path().ok()?;
-    Some((path.to_string_lossy().into_owned(), path.is_file()))
+fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<(String, Option<String>)> {
+    pick_save_file(app, current, vec![(ext.to_uppercase(), vec![ext])])
 }
 
 #[tauri::command(async)]
@@ -1176,7 +1167,7 @@ async fn export_conflicts(
     path: String,
     fmt: SettingOverrides,
     job_id: u64,
-) -> CmdResult<Vec<PathBuf>> {
+) -> CmdResult<export::Overwrites> {
     let job = export::Job::begin(job_id).map_err(err)?;
     let (frames, s, _) = snapshot(&app, fmt);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1862,10 +1853,10 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
 }
 
 #[tauri::command]
-fn save_frame_image(state: State<AppState>, index: usize, path: String) -> CmdResult<()> {
+fn save_frame_image(state: State<AppState>, index: usize, path: String, version: Option<String>) -> CmdResult<()> {
     let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
     let q = state.settings.lock().jpg_export_quality;
-    export::write_files(&[PathBuf::from(path)], None, || Ok(()), |_, p| write_image(p, f.width, f.height, &f.rgba(), q))
+    write_chosen(path.into(), version, |p| write_image(p, f.width, f.height, &f.rgba(), q))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -1873,7 +1864,7 @@ fn save_frame_image(state: State<AppState>, index: usize, path: String) -> CmdRe
 #[serde(untagged)]
 enum FrameExport {
     Saved(usize),
-    Confirm { prefix: String, conflicts: Vec<PathBuf> },
+    Confirm { prefix: String, conflicts: export::Overwrites },
 }
 
 /// 고른 프레임들을 이미지로 저장한다. 같은 이름이 있으면 실제 이름과 겹치는 파일 수를 먼저 알린다.
@@ -1905,7 +1896,7 @@ async fn export_frames(
         let dir = PathBuf::from(dir);
         let paths: Vec<_> = (1..=frames.len()).map(|n| dir.join(format!("{prefix}_{n:04}.{ext}"))).collect();
         if confirmed.is_none() {
-            let conflicts: Vec<_> = paths.iter().filter(|p| p.exists()).cloned().collect();
+            let conflicts = export::existing_files(&paths, || Ok(()))?;
             if !conflicts.is_empty() {
                 return Ok(FrameExport::Confirm { prefix, conflicts });
             }
@@ -1929,7 +1920,7 @@ async fn export_frames(
 
 /// 저장 대화상자 (형식 목록을 받아서)
 #[tauri::command(async)]
-fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<String>)>) -> Option<String> {
+fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<String>)>) -> Option<(String, Option<String>)> {
     let cur = PathBuf::from(&current);
     let mut d = app.dialog().file();
     for (name, exts) in &filters {
@@ -1942,7 +1933,18 @@ fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<Str
     if let Some(name) = cur.file_name() {
         d = d.set_file_name(name.to_string_lossy());
     }
-    d.blocking_save_file()?.into_path().ok().map(|p| p.to_string_lossy().into_owned())
+    let path = d.blocking_save_file()?.into_path().ok()?;
+    // 파일 정보를 읽을 수 없으면 기존 파일의 덮어쓰기를 허용하지 않는다.
+    Some((path.to_string_lossy().into_owned(), export::file_version(&path).ok().flatten()))
+}
+
+/// 저장 창에서 고른 파일이 그 사이에 바뀌지 않았을 때만 교체한다.
+fn write_chosen(path: PathBuf, version: Option<String>, write: impl Fn(&Path) -> anyhow::Result<()> + Sync) -> anyhow::Result<()> {
+    let mut confirmed = export::Overwrites::new();
+    if let Some(v) = version {
+        confirmed.insert(path.clone(), v);
+    }
+    export::write_files(&[path], Some(&confirmed), || Ok(()), |_, tmp| write(tmp))
 }
 
 /// 파일 하나 고르기
@@ -1970,8 +1972,9 @@ fn readme_text() -> CmdResult<String> {
 
 fn write_readme(path: Option<PathBuf>) -> CmdResult<bool> {
     let Some(path) = path else { return Ok(false) };
+    let version = export::file_version(&path).map_err(err)?;
     let text = readme_text()?;
-    export::write_files(&[path], None, || Ok(()), |_, tmp| Ok(std::fs::write(tmp, &text)?))
+    write_chosen(path, version, |tmp| Ok(std::fs::write(tmp, &text)?))
         .map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
     Ok(true)
 }
@@ -1991,11 +1994,12 @@ fn save_readme(app: AppHandle) -> CmdResult<bool> {
 
 /// 설정 창에서 고치고 있는 값(settings)을 파일로 쓴다. 지금 쓰는 설정은 바꾸지 않는다.
 #[tauri::command]
-fn export_settings(path: String, mut settings: Settings) -> CmdResult<()> {
+fn export_settings(path: String, version: Option<String>, mut settings: Settings) -> CmdResult<()> {
     // 최근 파일 경로는 내 PC에만 의미가 있고 남에게 줄 파일에 들어가면 안 된다
     settings.recent_files.clear();
-    std::fs::write(&path, serde_json::to_string_pretty(&settings).map_err(err)?)
-        .map_err(|e| format!("설정 정보를 내보내지 못했습니다!: {e}"))
+    let text = serde_json::to_string_pretty(&settings).map_err(err)?;
+    write_chosen(path.into(), version, |tmp| Ok(std::fs::write(tmp, &text)?))
+        .map_err(|e| format!("설정 정보를 내보내지 못했습니다. {e:#}"))
 }
 
 /// 설정 파일을 읽어 지금 설정으로 쓴다. 없는 항목은 기본값.
@@ -3003,7 +3007,12 @@ mod tests {
         // 설정 창에서 저장하지 않고 고친 값을 내보낸다 (지금 쓰는 설정을 거치지 않는다)
         let path = std::env::temp_dir().join(format!("opencam_export_settings_{}.json", std::process::id()));
         let s = Settings { fps: 23, recent_files: vec![r"C:\me\a.gif".into()], ..Settings::default() };
-        export_settings(path.to_string_lossy().into_owned(), s).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        let before = export::file_version(&path).unwrap();
+        std::fs::write(&path, b"other change").unwrap();
+        assert!(export_settings(path.to_string_lossy().into_owned(), before, s.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other change");
+        export_settings(path.to_string_lossy().into_owned(), export::file_version(&path).unwrap(), s).unwrap();
         let back: Settings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(back.fps, 23);

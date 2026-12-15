@@ -15,6 +15,7 @@ import {
   FrameInfo,
   hexToBgr,
   hexToRgb,
+  Overwrites,
   Settings,
 } from "./api";
 import { IconArrowBack, IconCheck, IconCircleDot, IconCopy, IconFolderOpen, IconTrash, IconX } from "@tabler/icons-react";
@@ -116,7 +117,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
   // "찾아보기"에서 덮어쓰기를 이미 확인한 경로 (같은 것을 두 번 묻지 않는다)
-  const confirmedPath = useRef("");
+  const confirmedPath = useRef<{ path: string; version: string } | null>(null);
 
   useEffect(() => {
     onSavingChange?.(saving);
@@ -247,15 +248,17 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       }
       const o = { ...opts(), gifFit50fps: fit50 };
       // 연속 PNG는 "찾아보기"에서 고른 이름에 번호가 붙으므로 실제 파일을 따로 확인한다.
-      let confirmed = [target];
-      if (format === "png" || target !== confirmedPath.current) {
+      let confirmed: Overwrites;
+      if (format !== "png" && target === confirmedPath.current?.path) {
+        confirmed = { [target]: confirmedPath.current.version };
+      } else {
         job.running = true;
         confirmed = await api.exportConflicts(o, target, fmt, job.id);
         job.running = false;
         if (job.cancelled) return;
-        if (confirmed.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) return;
+        if (Object.keys(confirmed).length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) return;
       }
-      confirmedPath.current = "";
+      confirmedPath.current = null;
       un = await listen<{ progress: number; message: string }>("export-progress", (e) => {
         if (!job.cancelled && saveJob.current === job) setProgress({ p: e.payload.progress, msg: e.payload.message });
       });
@@ -722,7 +725,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         {error && <p className="error">{error}</p>}
         <div className="pane-foot-row">
           <input className="path" aria-label="저장할 파일" value={path} onChange={(e) => {
-            confirmedPath.current = "";
+            confirmedPath.current = null;
             setPath(e.target.value);
           }} disabled={working} />
           <button
@@ -730,8 +733,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             onClick={async () => {
               const chosen = await api.pickSavePath(path, FORMAT_EXT[format]);
               if (chosen) {
-                const [p, existed] = chosen;
-                confirmedPath.current = existed ? p : "";
+                const [p, version] = chosen;
+                confirmedPath.current = version ? { path: p, version } : null;
                 setPath(p);
               }
             }}
