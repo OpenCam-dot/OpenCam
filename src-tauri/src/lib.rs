@@ -1164,19 +1164,27 @@ fn mark_saved(app: &AppHandle, revision: u64) {
 
 /// 진행 중인 저장을 멈춘다 (저장 창의 "취소")
 #[tauri::command]
-fn cancel_export() {
-    export::set_cancel(true);
+fn cancel_export(job_id: u64) {
+    export::Job::stop(job_id);
 }
 
 /// 이번 저장으로 덮어쓰게 될 파일을 찾는다.
 #[tauri::command]
-async fn export_conflicts(app: AppHandle, opts: ExportOptions, path: String, fmt: SettingOverrides) -> CmdResult<Vec<PathBuf>> {
+async fn export_conflicts(
+    app: AppHandle,
+    opts: ExportOptions,
+    path: String,
+    fmt: SettingOverrides,
+    job_id: u64,
+) -> CmdResult<Vec<PathBuf>> {
+    let job = export::Job::begin(job_id).map_err(err)?;
     let (frames, s, _) = snapshot(&app, fmt);
     tauri::async_runtime::spawn_blocking(move || {
-        export::planned_paths(&frames, Path::new(&path), &opts, &s).into_iter().filter(|p| p.exists()).collect()
+        let _job = job;
+        export::conflicts(&frames, Path::new(&path), &opts, &s).map_err(|e| format!("{e:#}"))
     })
     .await
-    .map_err(err)
+    .map_err(err)?
 }
 
 /// 저장한 파일 목록과 전체 크기를 돌려준다.
@@ -1187,17 +1195,18 @@ async fn export_project(
     path: String,
     fmt: SettingOverrides,
     confirmed: export::Overwrites,
+    job_id: u64,
 ) -> CmdResult<ExportResult> {
+    let job = export::Job::begin(job_id).map_err(err)?;
     let (frames, s, revision) = snapshot(&app, fmt);
     let h = app.clone();
-    export::set_cancel(false);
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _job = job;
         export::export_checked(&frames, Path::new(&path), &opts, &s, Some(&confirmed), &|progress, msg| {
             let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
         })
     })
     .await;
-    export::set_cancel(false);
     let paths = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
     if let Some(first) = paths.first() {
@@ -1215,17 +1224,18 @@ async fn export_project_fit(
     path: String,
     fmt: SettingOverrides,
     confirmed: export::Overwrites,
+    job_id: u64,
 ) -> CmdResult<ExportResult> {
+    let job = export::Job::begin(job_id).map_err(err)?;
     let (frames, s, revision) = snapshot(&app, fmt);
     let h = app.clone();
-    export::set_cancel(false);
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _job = job;
         export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, Some(&confirmed), &|progress, msg| {
             let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
         })
     })
     .await;
-    export::set_cancel(false);
     let (paths, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
     if let Some(first) = paths.first() {
@@ -1236,12 +1246,16 @@ async fn export_project_fit(
 }
 
 #[tauri::command]
-async fn estimate_size(app: AppHandle, opts: ExportOptions, fmt: SettingOverrides) -> CmdResult<u64> {
+async fn estimate_size(app: AppHandle, opts: ExportOptions, fmt: SettingOverrides, job_id: u64) -> CmdResult<u64> {
+    let job = export::Job::begin(job_id).map_err(err)?;
     let (frames, s, _) = snapshot(&app, fmt);
-    tauri::async_runtime::spawn_blocking(move || export::estimate_size(&frames, &opts, &s))
-        .await
-        .map_err(err)?
-        .map_err(|e| format!("{e:#}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let _job = job;
+        export::estimate_size(&frames, &opts, &s)
+    })
+    .await
+    .map_err(err)?
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

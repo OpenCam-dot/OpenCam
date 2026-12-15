@@ -431,15 +431,15 @@ export const api = {
   pickSavePath: (current: string, ext: string) => invoke<[path: string, existed: boolean] | null>("pick_save_path", { current, ext }),
   pickFolder: (current: string) => invoke<string | null>("pick_folder", { current }),
   // fmt: 이번 저장에만 쓰는 설정 값(저장 창의 형식별 옵션). 설정 파일은 바꾸지 않는다.
-  exportConflicts: (opts: ExportOptions, path: string, fmt?: Partial<Settings>) =>
-    invoke<string[]>("export_conflicts", { opts, path, fmt }),
-  exportProject: (opts: ExportOptions, path: string, fmt: Partial<Settings>, confirmed: string[]) =>
-    invoke<ExportResult>("export_project", { opts, path, fmt, confirmed }),
-  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt: Partial<Settings>, confirmed: string[]) =>
-    invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt, confirmed }),
-  estimateSize: (opts: ExportOptions, fmt?: Partial<Settings>) => invoke<number>("estimate_size", { opts, fmt }),
-  /** 진행 중인 저장을 멈춘다 */
-  cancelExport: () => invoke<void>("cancel_export"),
+  exportConflicts: (opts: ExportOptions, path: string, fmt: Partial<Settings>, jobId: number) =>
+    invoke<string[]>("export_conflicts", { opts, path, fmt, jobId }),
+  exportProject: (opts: ExportOptions, path: string, fmt: Partial<Settings>, confirmed: string[], jobId: number) =>
+    invoke<ExportResult>("export_project", { opts, path, fmt, confirmed, jobId }),
+  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt: Partial<Settings>, confirmed: string[], jobId: number) =>
+    invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt, confirmed, jobId }),
+  estimateSize: (opts: ExportOptions, fmt: Partial<Settings>, jobId: number) => invoke<number>("estimate_size", { opts, fmt, jobId }),
+  /** 이 번호로 시작한 예상 크기 계산이나 저장만 멈춘다 */
+  cancelExport: (jobId: number) => invoke<void>("cancel_export", { jobId }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
   /** 필터를 적용한 미리보기 PNG */

@@ -22,6 +22,9 @@ import { Check, Modal } from "./dialogs";
 import { ColorInput, Field, NumInput, Section, Segmented, Slider } from "./Panel";
 import { chooseAsk, confirmAsk } from "./ask";
 
+// 저장 창을 닫고 다시 열어도 바로 앞 작업과 번호가 겹치지 않게 한다.
+let nextJobId = Date.now();
+
 /** [형식, 이름, 한 줄 설명] */
 const FORMATS: [Format, string, string][] = [
   ["webp", "WebP", "작고 선명해요 · 웹·메신저"],
@@ -106,8 +109,10 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const setF = <K extends keyof FormatOpts>(k: K, v: FormatOpts[K]) => setFmt((c) => ({ ...c, [k]: v }));
   // 저장하는 중인가. 오류 글과 따로 둔다: 저장 도중 예상 크기 계산이 실패해 오류가 떠도 저장 중 잠금이 풀리지 않게.
   const [saving, setSaving] = useState(false);
-  // 파일 확인을 기다리는 중에는 아직 취소할 인코더가 없다. 이때 누른 취소도 기억한다.
-  const saveJob = useRef<{ cancelled: boolean; encoding: boolean } | null>(null);
+  // 확인 창을 기다리는 동안 누른 취소도 기억한다.
+  const saveJob = useRef<{ id: number; cancelled: boolean; running: boolean } | null>(null);
+  const estimateJob = useRef<{ id: number; cancelled: boolean; size: Promise<number> } | null>(null);
+  const [calculating, setCalculating] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
   // "찾아보기"에서 덮어쓰기를 이미 확인한 경로 (같은 것을 두 번 묻지 않는다)
@@ -145,14 +150,6 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     protectColors: format === "gif" ? protect.map(hexToRgb) : [],
   });
 
-  // 옵션이 바뀌면 예상 크기는 더 이상 맞지 않으니 지우고, 계산 중이던 결과도 버린다
-  const optsKey = JSON.stringify([opts(), fmt]);
-  const estimateRun = useRef(0);
-  useEffect(() => {
-    estimateRun.current++;
-    setEstimate(null);
-  }, [optsKey]);
-
   const hasQuality = format !== "apng" && format !== "png";
   const canFit = format === "gif" || format === "webp";
   const fitting = canFit && fitBySize;
@@ -163,18 +160,45 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const tooFast = format === "gif" && (autoFps || !limitFps) && frames.some((f) => f.delayMs < 20);
   const working = saving;
 
+  // 예상 크기도 임시 파일을 끝까지 인코딩한다. 계산을 멈추고 파일을 정리한 뒤에 저장한다.
+  const stopEstimate = async () => {
+    const job = estimateJob.current;
+    if (!job) return;
+    if (!job.cancelled) {
+      job.cancelled = true;
+      await api.cancelExport(job.id).catch((e) => {
+        if (estimateJob.current !== job) return;
+        job.cancelled = false;
+        setError(errText(e));
+      });
+    }
+    await job.size.catch(() => {});
+  };
+
+  const optsKey = JSON.stringify([opts(), fmt, fitting]);
+  useEffect(() => {
+    setEstimate(null);
+    // 옵션 변경이나 창 닫기로 더 이상 쓸 수 없는 계산은 남겨 두지 않는다.
+    return () => { void stopEstimate(); };
+  }, [optsKey]);
+
   const calc = async () => {
-    const run = ++estimateRun.current;
+    if (estimateJob.current || saveJob.current) return;
+    const id = nextJobId++;
+    const job = { id, cancelled: false, size: api.estimateSize(opts(), fmt, id) };
+    estimateJob.current = job;
+    setCalculating(true);
+    setError(null);
     setEstimate("계산 중…");
     try {
-      // 형식별 옵션은 이번 계산에만 넘긴다 (계산만 했는데 설정에 저장되지 않게)
-      const size = await api.estimateSize(opts(), fmt);
-      if (run === estimateRun.current) setEstimate(formatBytes(size));
+      const size = await job.size;
+      setEstimate(job.cancelled ? null : formatBytes(size));
     } catch (e) {
-      if (run !== estimateRun.current) return;
       setEstimate(null);
-      // 저장하는 중이면 저장 쪽 결과가 곧 나오므로 계산 오류로 덮지 않는다
-      if (!saveJob.current) setError(errText(e));
+      if (!job.cancelled && !saveJob.current) setError(errText(e));
+    } finally {
+      estimateJob.current = null;
+      setCalculating(false);
     }
   };
 
@@ -183,8 +207,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     if (!job || job.cancelled) return;
     job.cancelled = true;
     setProgress((old) => old && { ...old, msg: "취소 중" });
-    if (job.encoding) {
-      api.cancelExport().catch((e) => {
+    if (job.running) {
+      api.cancelExport(job.id).catch((e) => {
         if (saveJob.current !== job) return;
         job.cancelled = false;
         setError(errText(e));
@@ -198,9 +222,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     const ext = FORMAT_EXT[format];
     const target = extOf(path) === ext ? path : path.replace(/\.[^.\\/]+$/, "") + "." + ext;
     if (target !== path) setPath(target);
-    const job = { cancelled: false, encoding: false };
+    const job = { id: nextJobId++, cancelled: false, running: false };
     saveJob.current = job;
-    estimateRun.current++;
     setEstimate(null);
     setError(null);
     setSaving(true);
@@ -208,6 +231,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     setProgress({ p: 0, msg: "준비 중" });
     let un: (() => void) | undefined;
     try {
+      await stopEstimate();
+      if (job.cancelled) return;
       // GIF는 프레임 시간을 20ms보다 짧게 쓸 수 없다. 이번 저장에만 50 FPS로 다시 뽑을지 고른다.
       let fit50 = false;
       if (tooFast && !settings.doNotAskGif50fps) {
@@ -224,7 +249,9 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       // 연속 PNG는 "찾아보기"에서 고른 이름에 번호가 붙으므로 실제 파일을 따로 확인한다.
       let confirmed = [target];
       if (format === "png" || target !== confirmedPath.current) {
-        confirmed = await api.exportConflicts(o, target, fmt);
+        job.running = true;
+        confirmed = await api.exportConflicts(o, target, fmt, job.id);
+        job.running = false;
         if (job.cancelled) return;
         if (confirmed.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) return;
       }
@@ -237,11 +264,11 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       // 최소값은 1~100 (비우면 기본값)
       const pct = (v: number, def: number) => Math.max(1, Math.min(100, Math.round(v) || def));
       const mins = { minQuality: pct(minQuality, 25), minFps: pct(minFps, 10), minResize: pct(minResize, 25) };
-      job.encoding = true;
+      job.running = true;
       const result = fitting
-        ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed)
-        : await api.exportProject(o, target, fmt, confirmed);
-      job.encoding = false;
+        ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed, job.id)
+        : await api.exportProject(o, target, fmt, confirmed, job.id);
+      job.running = false;
       setDone(result);
       onSaved();
       // 이번에 고른 옵션을 다음 저장의 기본값으로
@@ -672,8 +699,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
               <>
                 <span className="grow" />
                 {estimate && <b>{estimate}</b>}
-                <button onClick={calc} disabled={working}>
-                  예상 크기 계산
+                <button onClick={calculating ? stopEstimate : calc} disabled={working}>
+                  {calculating ? "계산 취소" : "예상 크기 계산"}
                 </button>
               </>
             )}

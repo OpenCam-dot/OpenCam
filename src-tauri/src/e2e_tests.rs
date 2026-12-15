@@ -403,7 +403,7 @@ fn export_and_check(dir: &TempDir, project: &Project) {
     for format in [Format::Gif, Format::Webp, Format::Apng, Format::Mp4, Format::Webm, Format::Avif, Format::Png] {
         let opt = options(format);
         // 가공을 끈 옵션으로 장수·시간·픽셀이 모두 유지되는지 먼저 확인한다.
-        assert_frames(&export::prepare(&project.frames, &opt, &settings), &project.frames, 0, true);
+        assert_frames(&export::prepare(&project.frames, &opt, &settings).unwrap(), &project.frames, 0, true);
         let path = dir.path(&format!("saved_{format:?}.{}", format.ext()));
         let paths = export::export(&project.frames, &path, &opt, &settings, &quiet).unwrap();
         if format != Format::Png {

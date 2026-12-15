@@ -3,7 +3,7 @@
 
 use crate::frame::{CaptureFormat, Frame};
 use crate::h264::{self, Encoder as H264};
-use crate::project::{find_similar, resize_rgba};
+use crate::project::{find_similar_until, resize_rgba};
 use crate::settings::Settings;
 use anyhow::{Context, Result, anyhow, bail};
 use opencam_media::command as ffmpeg;
@@ -382,19 +382,65 @@ pub fn export_fit(
 
 pub type Progress<'a> = &'a (dyn Fn(f32, &str) + Sync);
 
-/// 저장 취소 표시. 저장 창의 "취소"가 켜고, 인코더들이 프레임마다 확인해 멈춘다.
-static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const CANCEL_MESSAGE: &str = "저장을 취소했습니다";
 
-/// 진행 중인 저장을 멈추게 한다 (`on = false`는 새 저장을 시작하기 전·끝난 뒤에 표시를 지울 때)
-pub fn set_cancel(on: bool) {
-    CANCEL.store(on, std::sync::atomic::Ordering::SeqCst);
+/// 예상 크기도 실제 파일을 만들어 잰다. 한 번에 한 작업만 허용하고
+/// 앞선 계산의 취소가 늦게 도착해도 새 저장은 멈추지 않도록 번호로 구별한다.
+#[derive(Default)]
+struct Jobs {
+    active: Option<u64>,
+    stopped: Option<u64>,
+}
+
+impl Jobs {
+    fn begin(&mut self, id: u64) -> Result<()> {
+        if self.active.is_some() {
+            bail!("이전 계산이나 저장을 마무리하고 있습니다. 잠시 뒤 다시 시도해 주세요");
+        }
+        if self.stopped == Some(id) {
+            bail!(CANCEL_MESSAGE);
+        }
+        self.active = Some(id);
+        Ok(())
+    }
+
+    fn stop(&mut self, id: u64) {
+        // 명령을 보낸 직후 취소하면 시작보다 취소 요청이 먼저 올 수도 있다.
+        if self.active.is_none() || self.active == Some(id) {
+            self.stopped = Some(id);
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.active.is_some() && self.active == self.stopped
+    }
+}
+
+static JOBS: std::sync::Mutex<Jobs> = std::sync::Mutex::new(Jobs { active: None, stopped: None });
+
+#[must_use]
+pub struct Job(());
+
+impl Job {
+    pub fn begin(id: u64) -> Result<Self> {
+        JOBS.lock().unwrap().begin(id)?;
+        Ok(Self(()))
+    }
+
+    pub fn stop(id: u64) {
+        JOBS.lock().unwrap().stop(id);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        JOBS.lock().unwrap().active = None;
+    }
 }
 
 fn cancelled() -> bool {
-    CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+    JOBS.lock().unwrap().cancelled()
 }
-
-const CANCEL_MESSAGE: &str = "저장을 취소했습니다";
 
 fn check_cancel() -> Result<()> {
     if cancelled() {
@@ -423,7 +469,8 @@ fn check_export_size(w: u32, h: u32, opt: &ExportOptions) -> Result<()> {
 }
 
 /// 저장 전 가공. 원본 프로젝트는 건드리지 않는다.
-pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame> {
+pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Result<Vec<Frame>> {
+    check_cancel()?;
     let mut out: Vec<Frame> = frames.to_vec();
 
     if opt.format == Format::Gif && opt.gif_fit_50fps {
@@ -448,7 +495,8 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
     // 비슷한 이미지 건너뛰기 (속도는 유지)
     if let Some(pct) = opt.skip_similar {
         let all: Vec<usize> = (0..out.len()).collect();
-        let drop = find_similar(&out, &all, pct, s.reduce_tolerance, opt.skip_similar_time_limit_ms);
+        let drop = find_similar_until(&out, &all, pct, s.reduce_tolerance, opt.skip_similar_time_limit_ms, cancelled)
+            .context(CANCEL_MESSAGE)?;
         let mut gone = vec![false; out.len()];
         for i in drop {
             gone[i] = true;
@@ -484,13 +532,14 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
                 .par_iter()
                 .with_min_len(crate::frame::min_chunk_len(reps.len(), bytes))
                 .map(|&(key, f)| {
+                    check_cancel()?;
                     let nf = f.map_pixels(|w, h, px| {
                         let (nw, nh) = scaled_size(w, h, scale);
                         (nw, nh, resize_rgba(w, h, &px, nw, nh, true))
                     });
-                    (key, nf)
+                    Ok((key, nf))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             out = out.iter().map(|f| f.share_pixels_from(&resized[&f.packed_key()])).collect();
         } else {
             let starts: Vec<u64> = out
@@ -506,7 +555,8 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
                 .zip(starts.par_iter())
                 .with_min_len(crate::frame::min_chunk_len(out.len(), bytes))
                 .map(|(f, &start)| {
-                    f.map_pixels(|w, h, px| {
+                    check_cancel()?;
+                    Ok(f.map_pixels(|w, h, px| {
                         let (mut w, mut h, mut px) = (w, h, px);
                         if scale != 100 {
                             let (nw, nh) = scaled_size(w, h, scale);
@@ -518,12 +568,13 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
                             draw_progress(&mut px, w, h, pos, s);
                         }
                         (w, h, px)
-                    })
+                    }))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
         }
     }
-    out
+    check_cancel()?;
+    Ok(out)
 }
 
 fn bgr(c: u32) -> [u8; 3] {
@@ -565,12 +616,12 @@ pub fn export_checked(
     }
     progress(0.0, "준비 중");
     if opt.format == Format::Png {
-        let frames = prepare(frames, opt, s);
+        let frames = prepare(frames, opt, s)?;
         return png_sequence(&frames, path, confirmed, progress, check_cancel);
     }
     let paths = vec![path.to_path_buf()];
     write_files(&paths, confirmed, check_cancel, |_, tmp| {
-        let frames = prepare(frames, opt, s);
+        let frames = prepare(frames, opt, s)?;
         match opt.format {
             Format::Gif => gif_direct(&frames, tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress),
             Format::Webp => webp(&frames, tmp, opt.quality, s, progress),
@@ -1883,15 +1934,26 @@ pub fn png_sequence_paths(path: &Path, count: usize) -> Vec<PathBuf> {
     (1..=count).map(|i| dir.join(format!("{stem}_{i:04}.png"))).collect()
 }
 
-pub fn planned_paths(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings) -> Vec<PathBuf> {
+fn planned_paths(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings) -> Result<Vec<PathBuf>> {
     if opt.format != Format::Png {
-        return vec![path.to_path_buf()];
+        return Ok(vec![path.to_path_buf()]);
     }
     // 장수만 필요하므로 크기 조절과 진행 막대 그리기는 건너뛴다.
     let mut opt = opt.clone();
     opt.resize_percent = 100;
     opt.embed_progress = false;
-    png_sequence_paths(path, prepare(frames, &opt, s).len())
+    Ok(png_sequence_paths(path, prepare(frames, &opt, s)?.len()))
+}
+
+pub fn conflicts(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings) -> Result<Vec<PathBuf>> {
+    let mut existing = Vec::new();
+    for name in planned_paths(frames, path, opt, s)? {
+        check_cancel()?;
+        if name.try_exists().with_context(|| format!("파일을 확인하지 못했습니다: {}", name.display()))? {
+            existing.push(name);
+        }
+    }
+    Ok(existing)
 }
 
 fn png_sequence(
@@ -2329,6 +2391,25 @@ mod tests {
     }
 
     #[test]
+    fn only_one_export_runs_and_a_late_stop_cannot_cancel_the_next_one() {
+        let mut jobs = Jobs::default();
+        jobs.stop(1);
+        assert!(jobs.begin(1).is_err());
+        assert!(!jobs.cancelled());
+        jobs.begin(2).unwrap();
+        assert!(jobs.begin(3).is_err());
+        jobs.stop(1);
+        assert!(!jobs.cancelled());
+        jobs.stop(2);
+        jobs.stop(1);
+        assert!(jobs.cancelled());
+        jobs.active = None;
+        jobs.begin(3).unwrap();
+        jobs.stop(2);
+        assert!(!jobs.cancelled());
+    }
+
+    #[test]
     fn cancelling_a_video_releases_a_full_pipe_and_a_pending_finish() -> Result<()> {
         use std::time::{Duration, Instant};
         for blocked in [true, false] {
@@ -2521,7 +2602,7 @@ mod tests {
             for n in 2..=4 {
                 let mut o = opts(Format::Webp);
                 o.limit_fps = Some(limit_for_merge(d, n));
-                assert_eq!(prepare(&input, &o, &s).len(), 60usize.div_ceil(n as usize), "프레임 {d}ms, {n}장씩");
+                assert_eq!(prepare(&input, &o, &s).unwrap().len(), 60usize.div_ceil(n as usize), "프레임 {d}ms, {n}장씩");
                 assert_eq!(actual_fps(d, limit_for_merge(d, n)), (1000.0 / f64::from(d * n)).round() as u32);
             }
         }
@@ -2828,9 +2909,11 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             let path = folder.join("영상.part.png");
             let expected: Vec<PathBuf> = (1..=count).map(|i| folder.join(format!("영상.part_{i:04}.png"))).collect();
-            assert_eq!(planned_paths(&input, &path, &opt, &s), expected, "{case}");
+            assert_eq!(planned_paths(&input, &path, &opt, &s).unwrap(), expected, "{case}");
+            assert!(conflicts(&input, &path, &opt, &s).unwrap().is_empty(), "{case}");
             let actual = export(&input, &path, &opt, &s, &|_, _| {}).unwrap();
             assert_eq!(actual, expected, "{case}");
+            assert_eq!(conflicts(&input, &path, &opt, &s).unwrap(), actual, "{case}");
             let mut on_disk: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
             on_disk.sort();
             assert_eq!(actual, on_disk, "{case}");
@@ -2869,12 +2952,12 @@ mod tests {
         let s = Settings::default();
         let mut o = opts(Format::Gif);
         o.limit_fps = Some(20); // 50ms 이상
-        let out = prepare(&frames(6, 20), &o, &s);
+        let out = prepare(&frames(6, 20), &o, &s).unwrap();
         let total: u32 = out.iter().map(|f| f.delay_ms).sum();
         assert_eq!(total, 120);
         assert!(out.iter().all(|f| f.delay_ms >= 40));
         let big = [out[0].with_delay(10), out[0].with_delay(u32::MAX)];
-        let total: u64 = prepare(&big, &o, &s).iter().map(|f| u64::from(f.delay_ms)).sum();
+        let total: u64 = prepare(&big, &o, &s).unwrap().iter().map(|f| u64::from(f.delay_ms)).sum();
         assert_eq!(total, u64::from(u32::MAX) + 10);
     }
 
@@ -2885,7 +2968,7 @@ mod tests {
         let mut o = opts(Format::Gif);
         o.resize_percent = 200;
         o.embed_progress = true;
-        let out = prepare(&frames(2, 100), &o, &s);
+        let out = prepare(&frames(2, 100), &o, &s).unwrap();
         assert_eq!((out[0].width, out[0].height), (8, 8));
         // 마지막 프레임은 막대가 끝까지 찬다(빨강 0x0000ff BGR → RGB 255,0,0)
         let px = out[1].rgba();
@@ -3315,14 +3398,14 @@ mod tests {
         // 60 FPS 1초 (16·17·17ms 반복 = 50ms마다 3장)
         let delays: Vec<u32> = (0..60).map(|i| [16, 17, 17][i % 3]).collect();
         let input: Vec<Frame> = delays.iter().map(|&d| Frame::from_rgba(1, 1, &[0, 0, 0, 255], d)).collect();
-        let out = prepare(&input, &o, &s);
+        let out = prepare(&input, &o, &s).unwrap();
         assert_eq!(out.len(), 50);
         assert!(out.iter().all(|f| f.delay_ms == 20));
         assert_eq!(out.last().unwrap().id, input.last().unwrap().id, "끝 화면 유지");
         // GIF가 아니면 그대로
         let mut webp = opts(Format::Webp);
         webp.gif_fit_50fps = true;
-        assert_eq!(prepare(&input, &webp, &s).len(), 60);
+        assert_eq!(prepare(&input, &webp, &s).unwrap().len(), 60);
     }
 
     #[test]
@@ -3461,14 +3544,14 @@ mod tests {
         // 진행 막대: 첫 장은 거의 비어 있고(배경색) 마지막 장은 꽉 찬다(막대 색)
         let mut o = opts(Format::Gif);
         o.embed_progress = true;
-        let out = prepare(&input, &o, &s);
+        let out = prepare(&input, &o, &s).unwrap();
         assert_eq!(out.len(), 7200);
         assert_eq!(&out[0].rgba()[..3], &bgr(s.embed_progress_bg_color));
         assert_eq!(&out[7199].rgba()[..3], &bgr(s.embed_progress_color));
         // 비슷한 이미지 건너뛰기: 한 프레임 시간(u32)에 다 담을 수 없으면 두 장으로 나눠 전체 시간을 지킨다
         let mut o = opts(Format::Gif);
         o.skip_similar = Some(0);
-        let out = prepare(&input, &o, &s);
+        let out = prepare(&input, &o, &s).unwrap();
         let delays: Vec<u32> = out.iter().map(|f| f.delay_ms).collect();
         assert_eq!(delays, vec![7158 * 600_000, 42 * 600_000]);
         assert_eq!(delays.iter().map(|&d| u64::from(d)).sum::<u64>(), 7200 * 600_000);

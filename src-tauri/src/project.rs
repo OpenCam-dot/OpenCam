@@ -922,17 +922,32 @@ pub fn find_similar(
     tolerance: u32,
     time_limit_ms: Option<u32>,
 ) -> Vec<usize> {
+    find_similar_until(frames, sel, similarity_pct, tolerance, time_limit_ms, || false).unwrap()
+}
+
+/// 저장 준비 중 취소하면 그때까지 비교한 결과도 쓰지 않는다.
+pub fn find_similar_until(
+    frames: &[Frame],
+    sel: &[usize],
+    similarity_pct: u32,
+    tolerance: u32,
+    time_limit_ms: Option<u32>,
+    stop: impl Fn() -> bool,
+) -> Option<Vec<usize>> {
     let ratio = similarity_pct.min(50) as f32 / 100.0;
     let t = tolerance.min(30) as i32;
     let mut drop = vec![];
     let Some(&first) = sel.first() else {
-        return drop;
+        return Some(drop);
     };
     let mut anchor = frames[first].rgba();
     let mut anchor_size = (frames[first].width, frames[first].height);
     // 합친 시간은 u32를 넘을 수 있어 u64로 센다
     let mut merged = u64::from(frames[first].delay_ms);
     for &i in &sel[1..] {
+        if stop() {
+            return None;
+        }
         let f = &frames[i];
         let px = f.rgba();
         let similar = (f.width, f.height) == anchor_size && is_similar(&anchor, &px, f.width, f.height, ratio, t);
@@ -946,7 +961,7 @@ pub fn find_similar(
             merged = u64::from(f.delay_ms);
         }
     }
-    drop
+    Some(drop)
 }
 
 pub fn resize_rgba(sw: u32, sh: u32, px: &[u8], w: u32, h: u32, smooth: bool) -> Vec<u8> {
@@ -1151,6 +1166,20 @@ mod tests {
         p.merge(&all);
         assert_eq!(p.frames.len(), 1);
         assert_eq!(p.frames[0].delay_ms, u32::MAX);
+    }
+
+    #[test]
+    fn cancelling_similar_frames_discards_partial_results() {
+        let frames = vec![solid(2, 2, 7, 60); 10];
+        let sel: Vec<usize> = (0..frames.len()).collect();
+        let checked = std::cell::Cell::new(0);
+        let result = find_similar_until(&frames, &sel, 0, 0, None, || {
+            checked.set(checked.get() + 1);
+            checked.get() == 3
+        });
+        assert!(result.is_none());
+        assert_eq!(checked.get(), 3);
+        assert_eq!(find_similar(&frames, &sel, 0, 0, None), sel[1..]);
     }
 
     #[test]
