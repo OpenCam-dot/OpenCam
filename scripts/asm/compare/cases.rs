@@ -394,6 +394,7 @@ pub fn overlay_case(
         outro_ms: 150,
     };
     let enlarge = case == "확대";
+    let transparent = case == "투명";
     move || {
         let begin = Instant::now();
         if enlarge {
@@ -403,7 +404,8 @@ pub fn overlay_case(
         }
         let time = begin.elapsed().as_secs_f64() * 1000.;
         let out = project.frames.clone();
-        assert!(project.undo());
+        // 예전 버전은 완전히 투명한 그림도 되돌리기 기록에 넣었다.
+        assert!(project.undo() || transparent);
         (time, out)
     }
 }

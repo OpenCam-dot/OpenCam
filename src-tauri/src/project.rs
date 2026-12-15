@@ -708,10 +708,10 @@ impl Project {
             return;
         }
         let layers: Vec<_> = ovs.iter().map(Overlay::prepare).filter(|layer| layer.visible()).collect();
-        self.checkpoint();
         if layers.is_empty() {
             return;
         }
+        self.checkpoint();
         let draw = |px: &mut [u8], w, h, tm, total| {
             for ov in &layers {
                 ov.draw(px, w, h, tm, total);
@@ -1286,6 +1286,11 @@ mod tests {
         assert_eq!(&p.frames[1].rgba()[96..100], &[127, 0, 128, 255]);
         assert!(p.undo() && !p.can_undo());
         assert!(p.frames.iter().all(|f| f.pixels_id() == frame.pixels_id()));
+        let revision = p.revision;
+        // 지우개로 모두 지운 그림을 적용해도 방금 되돌린 편집을 다시 실행할 수 있어야 한다.
+        p.overlays(&[], &[layer([255, 212, 5, 0])], tag::DRAW);
+        assert_eq!(p.revision, revision);
+        assert!(!p.can_undo() && p.can_redo());
         assert!(p.redo());
         let ids: Vec<_> = p.frames.iter().map(|f| f.id).collect();
         p.overlays(&[], &[layer([255, 212, 5, 0])], tag::DRAW);
