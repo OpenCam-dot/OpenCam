@@ -85,16 +85,19 @@ npm run native:build
 rustup target add x86_64-pc-windows-gnullvm
 npm run asm:build
 npm run asm:native
-npm run asm:test
+npm run asm:test -- --no-run
 npm run asm:check
 npm run asm:compare
 npm run perf:mp4
 ```
 
-`native:build`는 기본 대상의 `native/target/release/opencam-native.exe`를 만든다. `CARGO_TARGET_DIR`를 정했으면 그 폴더를 쓴다. 어셈블리 묶음은 명령마다 출력 경로가 따로 찍힌다. `npm run perf:mp4`는 촬영과 소리 없이 1280×720 합성 화면 120장을 60 FPS로 저장하고 크기와 길이를 다시 읽어 확인한다. 예열 한 번을 빼고 순서를 바꿔 다섯 번 잰 중앙값을 출력한다. 편집용 압축을 포함하는 RGBA와 MP4만 내보내는 RGBA·RGB24를 비교한다. 입력 그림은 측정 전에 준비한다. GPU를 사용할 수 있으면 GPU에서도 두 입력 형식을 비교한다. 이 도구도 Windows x64에서 실행한다.
+`native:build`는 기본 대상의 `native/target/release/opencam-native.exe`를 만든다. `CARGO_TARGET_DIR`를 정했으면 그 폴더를 쓴다. 어셈블리 묶음은 명령마다 출력 경로가 따로 찍힌다. `asm:test`의 `--no-run`은 검사 파일만 만든다. Windows에서 이 옵션을 빼면 PC 소리를 받는 검사도 실행된다.
+
+`npm run perf:mp4`는 촬영과 소리 없이 1280×720 합성 화면 120장을 60 FPS로 저장하고 크기와 길이를 다시 읽어 확인한다. 예열 한 번을 빼고 순서를 바꿔 다섯 번 잰 중앙값을 출력한다. 편집용 압축을 포함하는 RGBA와 MP4만 내보내는 RGBA·RGB24를 비교한다. 입력 그림은 측정 전에 준비한다. GPU를 사용할 수 있으면 GPU에서도 두 입력 형식을 비교한다. 이 도구도 Windows x64에서 실행한다.
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
+cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored d3d_crop --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored bench_static_frame_sharing --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored bench_capture_comparison --nocapture
@@ -102,7 +105,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored def
 cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --ignored native_tests --nocapture
 ```
 
-첫 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. Win32 검사는 실제 컨트롤에 가짜 녹화 작업을 붙인다. D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
+처음 두 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. 조립한 검사 파일도 출력 폴더에서 `.\OpenCam-tests.exe --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1`로 실행하면 같은 검사를 뺀다.
+
+Win32 검사는 실제 컨트롤에 가짜 녹화 작업을 붙인다. D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
 
 ## 이전 측정 결과
 

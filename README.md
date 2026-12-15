@@ -37,6 +37,8 @@
   설정 → 일반의 "작업 자동 저장"을 끄면 쓰지 않습니다.
 - 포터블 버전도 설정·웹뷰 데이터·작업 자동 저장 폴더는 PC에 남으니, 완전히 지우려면 함께 지우세요.
 
+실험판과 기존 0.2.8은 설정과 작업 자동 저장 폴더를 함께 씁니다. 두 버전을 번갈아 시험할 때는 작업을 먼저 저장하고 `settings.json`을 따로 복사해 두세요. 실험판에서 설정이 저장된 뒤 기존 버전으로 돌아가면 예전 녹화 시간 제한이 60초로 돌아갈 수 있습니다.
+
 **업데이트**: 켤 때 GitHub 릴리스에서 새 버전이 있는지 확인하고, 있으면 알려 주며 받는 곳을 열어 줍니다.
 받기와 설치는 직접 하면 됩니다(설정은 그대로 남습니다). 설정 → 일반의 "켤 때 새 버전 확인"을 끄면 확인하지 않습니다.
 
@@ -107,7 +109,8 @@ npm run tauri dev      # 개발용 실행
 npm run tauri build    # 설치 파일 만들기 (src-tauri/target/release/bundle)
 ```
 
-- 테스트: `cd src-tauri && cargo test`, `npm test`, `npx tsc --noEmit`
+- 화면 코드는 `npm test`와 `npm run build`로 검사합니다.
+- `cargo test`와 Windows의 `npm run asm:test`는 실제 PC에서 재생되는 소리를 잠깐 받는 검사 3개를 포함합니다. 소리 장치 없이 검사하는 명령은 [녹화·저장 검사 방법](docs/performance.md)에 있습니다.
 - 배포용 본체를 빌드한 뒤 `node scripts/package-release.mjs --portable-only`를 실행하면 새 폴더에 포터블 ZIP만 만듭니다. 압축을 풀면 `OpenCam.exe`와 `README.txt`가 있습니다.
 - 기능 목록과 동작 규칙은 [SPEC.md](SPEC.md)에 있습니다.
 
