@@ -1,6 +1,8 @@
 // 도구 화면의 적용 범위 띠: 썸네일 줄 위에 "어디부터 어디까지 적용되는지"를 그리고, 끌어서 바꾼다.
 // 여기는 계산만 한다 (노드 테스트에서 바로 부른다). 그리는 것은 FrameStrip.tsx.
 
+import { effectSpans, limits, sortedRuns, starts } from "./asm/timeline.ts";
+
 /** 프레임 번호 구간 (처음·끝 모두 포함) */
 export interface Span {
   start: number;
@@ -31,6 +33,8 @@ export type BandEdge = "start" | "end" | "move";
 /** 프레임 번호들의 처음·끝. 한 번 훑어서 찾는다 (Math.min(...목록)은 수만 장이면 멈출 수 있어서). 비었으면 null */
 export function bounds(indexes: number[]): Span | null {
   if (indexes.length === 0) return null;
+  const span = limits(indexes);
+  if (span) return span;
   let start = indexes[0];
   let end = indexes[0];
   for (const i of indexes) {
@@ -92,6 +96,8 @@ function extend(out: Span[], i: number) {
 
 /** 고른 프레임 번호들을 이어진 구간으로 묶는다 (축소 보기에서 선택을 칠할 때). 이미 차례대로면 정렬하지 않는다 */
 export function runs(indexes: number[]): Span[] {
+  const spans = sortedRuns(indexes);
+  if (spans) return spans;
   let sorted = true;
   for (let k = 1; k < indexes.length && sorted; k++) sorted = indexes[k - 1] <= indexes[k];
   const out: Span[] = [];
@@ -104,6 +110,11 @@ export function prefixMs(delays: number[]): number[] {
   const at = [0];
   for (const d of delays) at.push(at[at.length - 1] + d);
   return at;
+}
+
+/** 편집 창과 썸네일에서 번호로만 읽는 재생 시간 표 */
+export function frameStarts(delays: number[]): ArrayLike<number> {
+  return starts(delays) ?? prefixMs(delays);
 }
 
 // ---------- 효과 기록 ----------
@@ -128,6 +139,11 @@ export interface EffectRow {
 
 /** 프레임마다 붙은 효과 이름표로 효과 종류마다 한 줄을 만든다 (한 번 훑기). 한 번도 안 쓴 종류는 줄을 만들지 않는다. */
 export function effectRows(tags: number[]): EffectRow[] {
+  const spans = effectSpans(tags, EFFECT_TAGS) ?? collectSpans(tags);
+  return EFFECT_TAGS.flatMap((e, k) => (spans[k].length ? [{ key: e.key, label: e.label, spans: spans[k] }] : []));
+}
+
+function collectSpans(tags: number[]): Span[][] {
   const spans: Span[][] = EFFECT_TAGS.map(() => []);
   tags.forEach((t, i) => {
     if (!t) return;
@@ -135,7 +151,7 @@ export function effectRows(tags: number[]): EffectRow[] {
       if (t & e.bit) extend(spans[k], i);
     });
   });
-  return EFFECT_TAGS.flatMap((e, k) => (spans[k].length ? [{ key: e.key, label: e.label, spans: spans[k] }] : []));
+  return spans;
 }
 
 /** 띠 이름 뒤에 붙는 말: "5~20번 · 1.60초" (ms는 구간 길이) */

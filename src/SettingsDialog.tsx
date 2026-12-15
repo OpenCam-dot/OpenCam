@@ -6,6 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, bgrToHex, errText, hexToBgr, Settings } from "./api";
 import { Check, Modal } from "./dialogs";
 import { alertAsk } from "./ask";
+import LicenseDialog from "./LicenseDialog";
 import { checkForUpdate, REPO_URL } from "./updater";
 import { ColorInput, Field, NumInput, Section } from "./Panel";
 
@@ -15,7 +16,7 @@ const TABS = [
   ["녹화", "FPS · 커서 · 녹화 틀"],
   ["편집", "되돌리기 · 프레임 줄이기"],
   ["단축키", "녹화 · 일시정지"],
-  ["정보", "버전 · 새 버전 확인"],
+  ["정보", "버전 · 라이선스"],
 ] as const;
 type Tab = (typeof TABS)[number][0];
 
@@ -31,10 +32,20 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [version, setVersion] = useState("");
   const [checking, setChecking] = useState(false);
+  const [licenses, setLicenses] = useState(false);
+  const [autoMb, setAutoMb] = useState<number | null>(null);
 
   useEffect(() => {
     getVersion().then(setVersion);
   }, []);
+
+  useEffect(() => {
+    if (tab !== "녹화" || !s.autoEditMemory) return;
+    let active = true;
+    setAutoMb(null);
+    api.autoEditMemoryMb().then((mb) => { if (active) setAutoMb(mb); }).catch(() => {});
+    return () => { active = false; };
+  }, [tab, s.autoEditMemory]);
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((cur) => ({ ...cur, [k]: v }));
   const num = (k: keyof Settings, lo: number, hi: number) => (v: number) =>
@@ -158,29 +169,30 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                       <option value={5}>5초</option>
                     </select>
                   </Field>
-                  <Field label="최대 녹화 시간">
-                    <NumInput
-                      value={s.maxRecSec}
-                      min={1}
-                      max={3600}
-                      unit="초"
-                      label="최대 녹화 시간"
-                      disabled={s.recNoTimeLimit}
-                      onChange={num("maxRecSec", 1, 3600)}
-                    />
-                    <Check label="제한 없음" checked={s.recNoTimeLimit} onChange={(v) => set("recNoTimeLimit", v)} />
-                  </Field>
                   <Field label="편집 메모리 한도">
-                    <NumInput
-                      value={s.maxEditMemoryMb}
-                      min={64}
-                      max={65536}
-                      unit="MB"
-                      label="편집 메모리 한도"
-                      wide
-                      onChange={num("maxEditMemoryMb", 64, 65536)}
-                    />
+                    <select
+                      aria-label="편집 메모리 한도 방식"
+                      value={s.autoEditMemory ? "auto" : "manual"}
+                      onChange={(e) => set("autoEditMemory", e.target.value === "auto")}
+                    >
+                      <option value="auto">자동</option>
+                      <option value="manual">직접 입력</option>
+                    </select>
+                    {s.autoEditMemory ? (
+                      autoMb !== null && <span>현재 기준 약 {autoMb.toLocaleString("ko-KR")}MB</span>
+                    ) : (
+                      <NumInput
+                        value={s.maxEditMemoryMb}
+                        min={64}
+                        max={65536}
+                        unit="MB"
+                        label="편집 메모리 한도"
+                        wide
+                        onChange={num("maxEditMemoryMb", 64, 65536)}
+                      />
+                    )}
                   </Field>
+                  {s.autoEditMemory && <p className="hint">작업을 시작할 때 PC의 전체 메모리와 남은 메모리에 맞춰 한도를 정합니다.</p>}
                   <Check label="화면 변화 없으면 프레임 합치기" checked={s.skipSameFrame} onChange={(v) => set("skipSameFrame", v)} />
                   <Check
                     label="녹화 중 다른 창에서도 Ctrl+S로 화면 저장"
@@ -193,6 +205,10 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     checked={s.gotoEditAfterRecording}
                     onChange={(v) => set("gotoEditAfterRecording", v)}
                   />
+                </Section>
+                <Section title="MP4 인코딩">
+                  <Check label="녹화와 편집 저장에 GPU 우선 사용" checked={s.mp4Gpu} onChange={(v) => set("mp4Gpu", v)} />
+                  <p className="hint">MP4 저장을 시작할 때 GPU를 시험합니다. 사용할 수 없으면 CPU로 저장합니다. 화질과 파일 크기는 달라질 수 있습니다.</p>
                 </Section>
                 <Section title="MP4 바로 저장">
                   <Check
@@ -224,17 +240,27 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     onChange={(v) => set("recDirectSaveOpenFolder", v)}
                   />
                   <Check
-                    label="메모리 허용량을 모두 쓰면 편집용 프레임은 버리고 계속 녹화 (성능 향상)"
-                    checked={s.recDirectSaveDropFrames}
+                    label="MP4만 저장하고 편집용 프레임은 모으지 않기"
+                    checked={s.recDirectOnly}
                     disabled={!s.recDirectSave}
+                    onChange={(v) => set("recDirectOnly", v)}
+                  />
+                  {s.recDirectSave && s.recDirectOnly && (
+                    <p className="hint">긴 녹화의 메모리 사용이 줄어듭니다. 저장에 실패해도 편집 창에서 복구할 수 없습니다.</p>
+                  )}
+                  <Check
+                    label="편집 메모리 한도에 닿으면 그때부터 MP4만 계속 저장하기"
+                    checked={s.recDirectSaveDropFrames}
+                    disabled={!s.recDirectSave || s.recDirectOnly}
                     onChange={(v) => set("recDirectSaveDropFrames", v)}
                   />
-                  <Check
-                    label="바로 저장할 때는 녹화 시간 제한 없음"
-                    checked={s.recDirectSaveNoTimeLimit}
-                    disabled={!s.recDirectSave}
-                    onChange={(v) => set("recDirectSaveNoTimeLimit", v)}
-                  />
+                  {s.recDirectSave && (
+                    <p className="hint">
+                      {!s.recDirectOnly && !s.recDirectSaveDropFrames && "편집 메모리 한도에 닿으면 녹화가 멈춥니다. "}
+                      남은 저장 공간이 1GB 미만이면 경고하고, 256MB 미만이면 다시 알려 드립니다.
+                      {s.recDirectSaveAudio && " 소리를 합칠 때는 완성 파일을 하나 더 만들 공간이 필요합니다."}
+                    </p>
+                  )}
                 </Section>
                 <Section title="마우스 커서">
                   <Check label="커서 녹화" checked={s.captureCursor} onChange={(v) => set("captureCursor", v)} />
@@ -350,7 +376,6 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
               <Section title={`OpenCam ${version}`}>
                 <p className="hint">화면 녹화·GIF 편집 프로그램</p>
                 <p className="hint">Copyright (C) 2026 JJ · GPL-3.0-or-later</p>
-                <p className="hint">함께 쓰는 부품의 라이선스는 설치 폴더의 THIRD_PARTY_LICENSES.txt에 있습니다.</p>
                 <div className="row">
                   <button
                     disabled={checking}
@@ -363,6 +388,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                     {checking ? "확인하는 중…" : "새 버전 확인"}
                   </button>
                   <button onClick={() => openUrl(REPO_URL)}>GitHub 페이지</button>
+                  <button onClick={() => setLicenses(true)}>오픈소스 라이선스</button>
                 </div>
               </Section>
             )}
@@ -380,6 +406,7 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
           </button>
         </div>
       </div>
+      {licenses && <LicenseDialog onClose={() => setLicenses(false)} />}
     </Modal>
   );
 }

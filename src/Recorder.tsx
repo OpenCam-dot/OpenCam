@@ -6,10 +6,12 @@ import { getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/ap
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
+  IconAlertTriangleFilled,
   IconArrowBackUp,
   IconCamera,
   IconCheck,
   IconChevronDown,
+  IconClock,
   IconFolderOpen,
   IconGauge,
   IconGripVertical,
@@ -24,7 +26,8 @@ import {
   IconVolume,
   IconX,
 } from "@tabler/icons-react";
-import { api, errText, formatMs, CaptureWindow, RecStatus, Rect, Settings } from "./api";
+import { api, errText, CaptureWindow, RecStatus, Rect, Settings, SpaceWarning } from "./api";
+import { TIMER_PRESETS, recordingTime, remainingTime, timerFields, timerLabel, timerSeconds } from "./recorderTime";
 import "./recorder.css";
 
 const TOOLBAR = 40; // CSS px
@@ -80,6 +83,8 @@ export default function Recorder() {
   const [status, setStatus] = useState<RecStatus | null>(null);
   const [fullMonitor, setFullMonitor] = useState<Rect | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [idleWarning, setIdleWarning] = useState<SpaceWarning | null>(null);
+  const [spaceBanner, setSpaceBanner] = useState(false);
   const [resizing, setResizing] = useState(false);
   const [sizeDraft, setSizeDraft] = useState<{ w: string; h: string } | null>(null);
   // FPS 직접 입력 중이면 숫자 칸을 보여준다 (녹화 틀은 작아서 대화상자를 띄울 수 없다)
@@ -96,6 +101,12 @@ export default function Recorder() {
   const [barOpen, setBarOpen] = useState(true);
   const barRef = useRef<HTMLDivElement>(null);
   const hover = useRef(false);
+  const [preparing, setPreparing] = useState(false);
+  const startPending = useRef(false);
+  const [timerSec, setTimerSec] = useState<number | null>(null);
+  const [timerDraft, setTimerDraft] = useState<ReturnType<typeof timerFields> | null>(null);
+  const selectedSec = timerDraft ? timerSeconds(timerDraft) : timerSec;
+  const invalidTimer = timerDraft !== null && selectedSec === null;
   const [countdown, setCountdown] = useState<number | null>(null);
   const countdownTimer = useRef<number | null>(null);
   const toggleRecordRef = useRef<() => Promise<void>>(async () => {});
@@ -108,9 +119,12 @@ export default function Recorder() {
   fullRef.current = fullMonitor;
   const bottom = settings?.recToolbarBottom ?? false;
   const recording = status?.recording ?? false;
+  const warning = recording ? status?.spaceWarning : settings?.recDirectSave ? idleWarning : null;
+  const spaceMessage = spaceBanner && warning ? warning.message : null;
   // 알림·입력칸·창 고르기가 떠 있으면 전체 화면에서도 툴바를 내려 둔다
   // 카운트다운 중에도 툴바를 띄워 둔다 (남은 초는 녹화 단추에만 보인다)
-  const pinned = notice !== null || sizeDraft !== null || fpsDraft !== null || windowChoices !== null || countdown !== null;
+  const choosingAreaOrFps = sizeDraft !== null || fpsDraft !== null || windowChoices !== null;
+  const pinned = notice !== null || spaceMessage !== null || choosingAreaOrFps || timerDraft !== null || countdown !== null || preparing;
   const barVisible = !fullMonitor || barOpen || pinned;
 
   const showNotice = useCallback((m: string) => {
@@ -118,6 +132,48 @@ export default function Recorder() {
     // 긴 알림(오류 내용 등)은 읽을 시간을 더 준다
     window.setTimeout(() => setNotice((cur) => (cur === m ? null : cur)), Math.max(5000, m.length * 90));
   }, []);
+
+  // 녹화 전에는 선택한 폴더를, 녹화 중에는 실제 녹화 파일이 있는 드라이브를 확인한다.
+  useEffect(() => {
+    setIdleWarning(null);
+    if (!settings?.recDirectSave || recording) return;
+    let disposed = false;
+    let checking = false;
+    let timer = 0;
+    const check = async () => {
+      if (disposed || checking) return;
+      checking = true;
+      window.clearTimeout(timer);
+      try {
+        const value = (await win.isVisible()) ? await api.recSpaceWarning() : null;
+        if (!disposed) setIdleWarning(value);
+      } catch {
+        // 드라이브를 확인할 수 없어도 녹화 버튼은 쓸 수 있다.
+      } finally {
+        checking = false;
+        if (!disposed) timer = window.setTimeout(check, 10_000);
+      }
+    };
+    void check();
+    // 편집 창에서 녹화 틀로 돌아오면 다음 주기까지 기다리지 않는다.
+    const unlisten = win.onFocusChanged(({ payload }) => { if (payload) void check(); });
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      void unlisten.then((off) => off());
+    };
+  }, [recording, settings?.recDirectSave, settings?.outputDir]);
+
+  // 남은 MB가 바뀔 때마다 툴바를 열지 않는다. 알림을 닫아도 녹화 버튼에는 경고를 남긴다.
+  const level = warning ? (warning.urgent ? 2 : 1) : 0;
+  useEffect(() => {
+    setSpaceBanner(level > 0);
+  }, [level, recording]);
+  useEffect(() => {
+    if (!spaceBanner || notice) return;
+    const timer = window.setTimeout(() => setSpaceBanner(false), 8000);
+    return () => window.clearTimeout(timer);
+  }, [spaceBanner, level, notice]);
 
   const relayoutRun = useRef(0);
   // 창 크기에서 구멍 위치를 계산해 Rust에 알린다.
@@ -169,17 +225,26 @@ export default function Recorder() {
 
   useEffect(() => {
     api.getSettings().then(setSettings);
-    api.recStatus().then(setStatus);
     api.getFullCapture().then(setFullMonitor);
+    // 처음 요청한 상태가 늦게 도착해서 더 최근 녹화 알림을 덮지 않게 한다.
+    let updated = false;
+    const statusEvents = listen<RecStatus>("rec-status", (e) => {
+      updated = true;
+      setStatus(e.payload);
+    });
+    void statusEvents.then(() => api.recStatus()).then((s) => { if (!updated) setStatus(s); });
     const un = [
-      listen<RecStatus>("rec-status", (e) => setStatus(e.payload)),
+      statusEvents,
       listen("rec-start-request", () => void toggleRecordRef.current()),
       listen<string>("notice", (e) => {
         void win.isVisible().then((v) => v && showNotice(e.payload));
       }),
       listen("settings-changed", () => api.getSettings().then(setSettings)),
     ];
-    return () => un.forEach((p) => p.then((f) => f()));
+    return () => {
+      updated = true;
+      un.forEach((p) => p.then((f) => f()));
+    };
   }, [showNotice]);
 
   useEffect(() => {
@@ -305,22 +370,44 @@ export default function Recorder() {
     setCountdown(null);
   }, []);
 
-  useEffect(() => () => cancelCountdown(), [cancelCountdown]);
-  // 다른 길(단축키 등)로 녹화가 시작되면 세던 것은 버린다. 남아 있으면 정지 뒤에 녹화를 또 시작했다.
   useEffect(() => {
-    if (recording) cancelCountdown();
+    // 창의 닫기 단추 외에 Alt+F4로 편집 창에 돌아가는 경우도 있다.
+    const un = listen("rec-cancel-countdown", cancelCountdown);
+    return () => {
+      cancelCountdown();
+      void un.then((f) => f());
+    };
+  }, [cancelCountdown]);
+  // 시작 카운트다운을 취소하거나 준비에 실패하면 고른 시간을 그대로 둔다.
+  useEffect(() => {
+    if (recording) {
+      cancelCountdown();
+      setTimerSec(null);
+    }
   }, [recording, cancelCountdown]);
 
+  const applyTimer = useCallback(() => {
+    if (!timerDraft || invalidTimer) return;
+    setTimerSec(selectedSec);
+    setTimerDraft(null);
+  }, [timerDraft, invalidTimer, selectedSec]);
+
   const beginRecord = useCallback(async () => {
+    if (startPending.current) return;
+    startPending.current = true;
     try {
-      await api.recStart();
+      setPreparing(true);
+      await api.recStart(selectedSec);
     } catch (e) {
       showNotice(errText(e));
+    } finally {
+      startPending.current = false;
+      setPreparing(false);
     }
-  }, [showNotice]);
+  }, [selectedSec, showNotice]);
 
   const toggleRecord = useCallback(async () => {
-    if (recording) {
+    if (recording || startPending.current) {
       cancelCountdown();
       try {
         await api.recStop();
@@ -333,6 +420,8 @@ export default function Recorder() {
       cancelCountdown();
       return;
     }
+    if (invalidTimer) return;
+    applyTimer();
     const sec = Math.max(0, Math.min(5, settings?.recCountdownSec ?? 0));
     if (sec <= 0) {
       await beginRecord();
@@ -344,14 +433,13 @@ export default function Recorder() {
       left -= 1;
       if (left <= 0) {
         cancelCountdown();
-        // 세는 동안 틀을 닫거나 영역 고르기로 틀이 숨었으면 시작하지 않는다
-        // (숨은 채 녹화가 시작되면 정지 단추가 화면에 없다).
-        void win.isVisible().then((v) => (v ? beginRecord() : undefined));
+        // 녹화 틀이 보이는지 준비 전후에 Rust 쪽에서 확인한다.
+        void beginRecord();
       } else {
         setCountdown(left);
       }
     }, 1000);
-  }, [recording, settings?.recCountdownSec, cancelCountdown, beginRecord, showNotice]);
+  }, [recording, invalidTimer, applyTimer, settings?.recCountdownSec, cancelCountdown, beginRecord, showNotice]);
   toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
@@ -526,9 +614,10 @@ export default function Recorder() {
 
   const chooseArea = useCallback(async () => {
     if (recording) return;
+    cancelCountdown();
     try { await api.beginAreaSelection(); }
     catch (e) { showNotice(errText(e)); }
-  }, [recording, showNotice]);
+  }, [recording, cancelCountdown, showNotice]);
 
   useEffect(() => {
     const un = listen<Rect>("area-selected", (e) => { void fitRect(e.payload); });
@@ -539,6 +628,7 @@ export default function Recorder() {
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
       if (!settings || !layout) return;
+      if (startPending.current) return;
       // 입력칸·목록에서 누른 키는 그 칸의 것이다 (목록에서 방향키로 고르는데 창이 움직이지 않게)
       if (e.key === "Escape" && countdownTimer.current !== null) {
         e.preventDefault();
@@ -648,7 +738,7 @@ export default function Recorder() {
     : undefined;
   const barStyle = { left: css(layout.bar.x), top: css(layout.bar.y), width: css(layout.bar.w), height: css(t) };
   const grip = (dir: ResizeDir) => (e: React.MouseEvent) => {
-    if (e.button !== 0 || recording || mode !== "normal") return;
+    if (e.button !== 0 || recording || preparing || mode !== "normal") return;
     e.preventDefault();
     setChanged(null);
     if (settings.useSemiTransparency) setResizing(true);
@@ -663,12 +753,17 @@ export default function Recorder() {
   const wide = barW >= 1120;
   const withHotkey = barW >= 820;
   const small = barW >= 620;
+  const timerText = barW >= 520;
   // 되돌리기 단추 글자는 조금 더 좁을 때까지 보여 준다 (작게 드래그한 영역에서도 알아보게)
   const restoreText = barW >= 480;
   const captureSize = fullMonitor ?? hole;
   const presetValue = settings.sizePresets.findIndex(([w, h]) => w === captureSize.w && h === captureSize.h);
   // 녹음(PC 소리)은 바로 저장하는 MP4에만 들어간다: 녹음을 켜면 MP4 저장도 켜고, MP4 저장을 끄면 녹음도 끈다
   const soundOn = settings.recDirectSave && settings.recDirectSaveAudio;
+  const timerMs = status?.timerMs ?? null;
+  const elapsed = status?.elapsedMs ?? 0;
+  const duration = timerLabel(recording ? (timerMs === null ? null : timerMs / 1000) : selectedSec);
+  const timerTitle = invalidTimer ? "1초 이상 입력해 주세요. 분과 초는 각각 59까지입니다." : `녹화 타이머 · ${duration} (이번 녹화만)`;
   const setDirect = (on: boolean) => saveSettings({ ...settings, recDirectSave: on, recDirectSaveAudio: on && soundOn });
   const setSound = (on: boolean) =>
     saveSettings(on ? { ...settings, recDirectSave: true, recDirectSaveAudio: true } : { ...settings, recDirectSaveAudio: false });
@@ -781,6 +876,29 @@ export default function Recorder() {
       </>
     );
 
+  // 녹화 틀의 가운데는 실제로 뚫려 있어 영역·FPS와 같은 기본 목록을 쓴다.
+  const timerPicker = (
+    <label className={`rec-duration ${timerText ? "rec-dd" : "rec-btn icon"}${timerSec === null ? "" : " timed"}`} title={timerTitle}>
+      {(small || !timerText) && <IconClock size={16} />}
+      {timerText && <>{duration}<IconChevronDown size={14} className="chev" /></>}
+      <select
+        aria-label="녹화 타이머"
+        value={timerSec ?? ""}
+        disabled={preparing || countdown !== null}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v === "custom") setTimerDraft(timerFields(timerSec ?? 0));
+          else setTimerSec(v === "" ? null : Number(v));
+        }}
+      >
+        <option value="">무제한</option>
+        {TIMER_PRESETS.map((sec) => <option key={sec} value={sec}>{timerLabel(sec)}</option>)}
+        {timerSec !== null && !TIMER_PRESETS.includes(timerSec) && <option value={timerSec}>{timerLabel(timerSec)}</option>}
+        <option value="custom">직접 입력…</option>
+      </select>
+    </label>
+  );
+
   const commitSize = () => {
     if (!sizeDraft) return;
     const w = parseInt(sizeDraft.w, 10);
@@ -794,7 +912,7 @@ export default function Recorder() {
     <div className={`rec ${state} ${resizing ? "resizing" : ""}`}>
       <div
         ref={barRef}
-        className={`rec-toolbar ${mode === "normal" ? (bottom ? "bottom" : "") : mode === "full" ? "float top" : "float"}`}
+        className={`rec-toolbar ${small ? "" : "compact"} ${timerDraft ? "edit-time" : ""} ${mode === "normal" ? (bottom ? "bottom" : "") : mode === "full" ? "float top" : "float"}`}
         style={barStyle}
         data-tauri-drag-region={drag}
         onChange={(e) => {
@@ -825,11 +943,13 @@ export default function Recorder() {
         )}
         <button
           className={`rec-btn record ${recording ? "on" : ""}`}
+          disabled={!recording && !preparing && invalidTimer}
           onClick={toggleRecord}
-          title={`${recording ? "정지" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord})`}
+          title={`${recording ? "정지" : preparing ? "녹화 준비 취소" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord}) · ${timerTitle}${warning ? " · " + warning.message : ""}`}
         >
-          {recording || countdown !== null ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
-          {recording ? "정지" : countdown !== null ? `${countdown}초…` : "녹화"}
+          {warning ? <IconAlertTriangleFilled size={16} color="#fde68a" aria-label={warning.message} /> :
+            recording || preparing || countdown !== null ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
+          {recording ? "정지" : preparing ? "준비 취소" : countdown !== null ? `${countdown}초…` : "녹화"}
           {withHotkey && countdown === null && <small>{settings.hotkeyRecord}</small>}
         </button>
         <button
@@ -846,29 +966,59 @@ export default function Recorder() {
             <IconCamera size={18} />
           </button>
         )}
-        {/* 어느 영역에서든 늘 보인다 (녹화 중에만 숨김) */}
-        {!recording && (
-          <button className={`rec-btn restore ${restoreText ? "" : "icon"}`} onClick={resetFrame} title="녹화 틀을 기본 크기로 화면 가운데에 되돌리기">
+        {!recording && (small || (!choosingAreaOrFps && !timerDraft)) && (
+          <button className={`rec-btn restore ${restoreText ? "" : "icon"}`} disabled={preparing} onClick={resetFrame} title="녹화 틀을 기본 크기로 화면 가운데에 되돌리기">
             <IconArrowBackUp size={16} />
             {restoreText && "되돌리기"}
           </button>
         )}
         {/* 가운데 칸: 자리가 모자라면 여기만 잘려서 오른쪽 닫기 버튼은 늘 보인다 */}
-        <div className="rec-mid" data-tauri-drag-region={drag}>
-          {/* 쉬는 중에 아주 좁으면 시간(0:00)은 빼고 영역·FPS 버튼을 남긴다 */}
-          {(recording || small) && (
-            <span className="rec-timer" data-tauri-drag-region={drag}>
-              {formatMs(status?.elapsedMs ?? 0)}
-            </span>
-          )}
-
+        <div className="rec-mid" data-tauri-drag-region={drag} inert={preparing}>
           {recording ? (
-            <span className="rec-info" data-tauri-drag-region={drag}>
-              {status?.frames ?? 0}장 · {status?.memoryMb ?? 0}MB
+            <>
+              <span className="rec-timer" title={`${timerTitle} · 녹화한 시간 ${recordingTime(elapsed)}`} data-tauri-drag-region={drag}>
+                {timerMs === null ? recordingTime(elapsed) : `남은 ${remainingTime(timerMs - elapsed)}`}
+              </span>
+              <span className={`rec-info${warning ? " space-low" : ""}`} title={warning?.message} data-tauri-drag-region={drag}>
+                {warning?.message ?? (settings.recDirectSave && settings.recDirectOnly ? "MP4만 저장" : `${status?.frames ?? 0}장 · ${status?.memoryMb ?? 0}MB`)}
+              </span>
+            </>
+          ) : timerDraft ? (
+            <span className="rec-size rec-time-edit" title={invalidTimer ? timerTitle : "녹화 타이머 (Enter로 적용, Esc로 취소)"}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setTimerDraft(null);
+                if (e.key === "Enter" && e.target instanceof HTMLInputElement) applyTimer();
+              }}
+            >
+              {small && <IconClock size={16} />}
+              {([["hours", "시간"], ["minutes", "분"], ["seconds", "초"]] as const).map(([key, unit]) => (
+                <label key={key}>
+                  <input
+                    aria-label={`녹화 타이머 ${unit}`}
+                    aria-invalid={key !== "hours" && Number(timerDraft[key]) > 59}
+                    autoFocus={key === "minutes"}
+                    inputMode="numeric"
+                    maxLength={2}
+                    placeholder="0"
+                    value={timerDraft[key]}
+                    onFocus={(e) => e.target.select()}
+                    onChange={(e) => {
+                      if (/^\d{0,2}$/.test(e.target.value)) setTimerDraft({ ...timerDraft, [key]: e.target.value });
+                    }}
+                  /> {unit}
+                </label>
+              ))}
+              <button className="rec-btn icon small" disabled={invalidTimer} onClick={applyTimer} title="타이머 적용 (Enter)">
+                <IconCheck size={15} />
+              </button>
+              <button className="rec-btn icon small" onClick={() => setTimerDraft(null)} title="타이머 취소 (Esc)">
+                <IconX size={15} />
+              </button>
             </span>
           ) : (
             <>
-              {small && !sizeDraft && <span className="rec-sep" />}
+              {!choosingAreaOrFps && timerPicker}
+              {small && !choosingAreaOrFps && <span className="rec-sep" />}
               {!sizeDraft &&
                 pick(
                   <IconMarquee2 size={16} />,
@@ -945,7 +1095,7 @@ export default function Recorder() {
 
         </div>
         {/* 빈칸(끌어서 옮기는 자리). 쉬는 중에는 여기에 스위치를 놓는다 (자리가 모자라면 줄어든다, 위 reveal). */}
-        <span className="rec-spacer" data-tauri-drag-region={drag}>
+        <span className="rec-spacer" data-tauri-drag-region={drag} inert={preparing}>
           {!recording &&
             reveal([
               toggle(<IconMovie size={16} />, "MP4 저장", "녹화하면서 MP4 파일로 바로 저장", settings.recDirectSave, setDirect),
@@ -953,7 +1103,7 @@ export default function Recorder() {
               toggle(<IconPointer size={16} />, "커서", "마우스 커서 녹화", settings.captureCursor, setCursor),
             ])}
         </span>
-        {windowChoices && !recording && (
+        {windowChoices && !recording && !preparing && (
           <select
             className="rec-select"
             autoFocus
@@ -973,19 +1123,19 @@ export default function Recorder() {
         )}
         {wide && (
           <>
-            <button className="rec-btn icon ghost" disabled={recording} onClick={openFiles} title="파일 열기 (GIF·동영상·이미지)">
+            <button className="rec-btn icon ghost" disabled={recording || preparing} onClick={openFiles} title="파일 열기 (GIF·동영상·이미지)">
               <IconFolderOpen size={18} />
             </button>
-            <button className="rec-btn icon ghost" disabled={recording} onClick={openSettings} title="설정">
+            <button className="rec-btn icon ghost" disabled={recording || preparing} onClick={openSettings} title="설정">
               <IconSettings size={18} />
             </button>
           </>
         )}
-        <label className={`rec-btn icon ghost menu ${recording ? "disabled" : ""}`} title="메뉴">
+        <label className={`rec-btn icon ghost menu ${recording || preparing ? "disabled" : ""}`} title="메뉴">
           <IconMenu2 size={18} />
           <select
             value=""
-            disabled={recording}
+            disabled={recording || preparing}
             onChange={(e) => {
               const v = e.target.value;
               if (v === "open") openFiles();
@@ -1022,14 +1172,15 @@ export default function Recorder() {
           <IconX size={18} />
         </button>
         {/* 틀이 좁으면 툴바 가운데에 자리가 없어서, 알림은 녹화·일시정지 버튼 오른쪽을 덮어 띄운다. 누르면 닫힌다. */}
-        {notice && (
+        {(notice || spaceMessage) && (
           <div
-            className="rec-notice"
-            title={notice}
-            onClick={() => setNotice(null)}
+            className={`rec-notice${notice ? "" : " space-banner"}${!notice && warning?.urgent ? " urgent" : ""}`}
+            role="alert"
+            title={notice ?? spaceMessage ?? ""}
+            onClick={() => notice ? setNotice(null) : setSpaceBanner(false)}
             style={{ left: pauseBtn.current ? pauseBtn.current.offsetLeft + pauseBtn.current.offsetWidth + 6 : 84 }}
           >
-            {notice}
+            {notice ?? spaceMessage}
           </div>
         )}
       </div>

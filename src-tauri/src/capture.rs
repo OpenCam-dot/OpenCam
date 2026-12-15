@@ -3,11 +3,16 @@
 //! 캡처 방식:
 //! - 모니터마다 Duplication을 따로 연다
 //! - AcquireNextFrame(timeout 0): 기다리지 않고 새 화면만 받는다
-//! - GPU 텍스처를 STAGING 텍스처로 복사해서 읽는다 (STAGING은 한 번 만들고 재사용)
+//! - 작은 영역은 GPU에서 먼저 잘라 CPU 읽기용 텍스처로 복사한다
 //! - 녹화 영역과 겹치는 부분만 잘라 붙인다
 //! - HDR(R16G16B16A16_FLOAT)이면 일반 색으로 바꾼다
 
+mod bgra;
+
+use crate::frame::CaptureFormat;
 use anyhow::{Context, Result, anyhow};
+use bgra::bgra_row_to_rgba;
+use std::sync::Arc;
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -27,6 +32,15 @@ pub struct Rect {
 }
 
 impl Rect {
+    fn checked_pixels(self) -> Result<usize> {
+        if self.w <= 0 || self.h <= 0 || self.x.checked_add(self.w).is_none() || self.y.checked_add(self.h).is_none() {
+            return Err(anyhow!("녹화 영역이 잘못됐습니다"));
+        }
+        crate::frame::packable_len(self.w as u32, self.h as u32)
+            .map(|n| n / 4)
+            .ok_or_else(|| anyhow!("녹화 영역이 너무 큽니다"))
+    }
+
     fn intersect(&self, o: &Rect) -> Option<Rect> {
         let x0 = self.x.max(o.x);
         let y0 = self.y.max(o.y);
@@ -42,8 +56,7 @@ struct Output {
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
-    staging: Option<ID3D11Texture2D>,
-    staging_desc: Option<(u32, u32, DXGI_FORMAT)>,
+    readback: Option<Readback>,
     got_first: bool,
     /// 녹화 영역이 옮겨져서, 받아 둔 화면에서 새 자리를 다시 떠 와야 한다
     stale: bool,
@@ -51,6 +64,55 @@ struct Output {
     quarter: u8,
 }
 
+/// 작은 영역은 GPU에서 잘라서 CPU로 보낸다. 녹화 틀을 옮길 때 화면이 멈춰 있어도
+/// 바로 새 자리를 읽도록 마지막 원본 한 장은 GPU 안에 남긴다.
+struct Readback {
+    source: (u32, u32, DXGI_FORMAT),
+    size: (u32, u32),
+    staging: ID3D11Texture2D,
+    snapshot: Option<ID3D11Texture2D>,
+    crop_failed: bool,
+}
+
+fn crop_box(bounds: Rect, part: Rect, quarter: u8, size: (u32, u32)) -> Option<D3D11_BOX> {
+    // 회전한 화면, 크기가 다른 화면은 검증과 회전을 맡는 기존 경로를 쓴다.
+    if quarter != 0
+        || (bounds.w as u32, bounds.h as u32) != size
+        || bounds.intersect(&part) != Some(part)
+        || i64::from(part.w) * i64::from(part.h) * 2 > i64::from(bounds.w) * i64::from(bounds.h)
+    {
+        return None;
+    }
+    let (left, top) = ((part.x - bounds.x) as u32, (part.y - bounds.y) as u32);
+    Some(D3D11_BOX { left, top, front: 0, right: left + part.w as u32, bottom: top + part.h as u32, back: 1 })
+}
+
+impl Readback {
+    fn create(device: &ID3D11Device, source: (u32, u32, DXGI_FORMAT), crop: Option<&D3D11_BOX>) -> Result<Self> {
+        let (w, h, format) = source;
+        let texture = |(width, height), cpu: bool| -> Result<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: if cpu { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
+                CPUAccessFlags: if cpu { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
+                ..Default::default()
+            };
+            let mut tex = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+            tex.ok_or_else(|| anyhow!("화면을 담을 메모리를 만들 수 없습니다"))
+        };
+        let size = crop.map_or((w, h), |r| (r.right - r.left, r.bottom - r.top));
+        let snapshot = if crop.is_some() { Some(texture((w, h), false)?) } else { None };
+        Ok(Self { source, size, staging: texture(size, true)?, snapshot, crop_failed: false })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CursorOptions {
     pub draw: bool,
     pub highlight: bool,
@@ -60,11 +122,23 @@ pub struct CursorOptions {
     pub right_color: u32,
 }
 
+impl CursorOptions {
+    fn draws(&self) -> bool {
+        self.draw || self.highlight || self.click_fx
+    }
+}
+
+pub struct Captured {
+    pub pixels: Arc<Vec<u8>>,
+    /// 캡처 중 직전 화면과 다른 픽셀을 이미 찾았다.
+    pub different: bool,
+}
+
 pub struct Capturer {
     region: Rect,
     outputs: Vec<Output>,
-    /// 녹화 영역 크기의 BGRA 캔버스. 바뀐 모니터 부분만 덮어쓴다.
-    canvas: Vec<u8>,
+    /// 녹화 영역 크기의 캔버스. 바뀐 모니터 부분만 덮어쓴다.
+    canvas: Canvas,
     /// 화면 연결을 잃고(해상도 변경, 관리자 권한 창 등) 아직 다시 잡지 못한 때부터의 시각
     lost_since: Option<std::time::Instant>,
 }
@@ -98,7 +172,13 @@ fn rect_of(r: &RECT) -> Rect {
 }
 
 impl Capturer {
-    pub fn new(region: Rect) -> Result<Self> {
+    pub fn new(region: Rect, format: CaptureFormat) -> Result<Self> {
+        let pixels = region.checked_pixels()?;
+        let outputs = Self::open_outputs(region, vec![])?;
+        Ok(Capturer { region, outputs, canvas: Canvas::black(pixels, format)?, lost_since: None })
+    }
+
+    fn open_outputs(region: Rect, mut previous: Vec<Output>) -> Result<Vec<Output>> {
         let mut outputs = vec![];
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -114,6 +194,17 @@ impl Capturer {
                     }
                     let bounds = rect_of(&desc.DesktopCoordinates);
                     if bounds.intersect(&region).is_none() {
+                        continue;
+                    }
+                    // 한 모니터를 두 번 열면 DXGI가 거부한다. 경계로 옮길 때 기존 연결과 원본을 이어 쓴다.
+                    if let Some(i) = previous.iter().position(|o| {
+                        o.bounds == bounds
+                            && o.dup.is_some()
+                            && o.output.GetDesc().is_ok_and(|d| d.Monitor == desc.Monitor)
+                    }) {
+                        let mut o = previous.swap_remove(i);
+                        o.stale = true;
+                        outputs.push(o);
                         continue;
                     }
                     let mut device = None;
@@ -136,8 +227,7 @@ impl Capturer {
                         context: context.ok_or_else(|| anyhow!("no d3d context"))?,
                         output: output.cast()?,
                         dup: None,
-                        staging: None,
-                        staging_desc: None,
+                        readback: None,
                         got_first: false,
                         stale: false,
                         quarter: 0,
@@ -150,63 +240,63 @@ impl Capturer {
         if outputs.is_empty() {
             return Err(anyhow!("녹화 영역이 어떤 모니터와도 겹치지 않습니다"));
         }
-        let mut canvas = vec![0u8; (region.w * region.h * 4) as usize];
-        clear_canvas_black(&mut canvas);
-        Ok(Capturer { region, outputs, canvas, lost_since: None })
+        Ok(outputs)
     }
 
     pub fn region(&self) -> Rect {
         self.region
     }
 
-    /// 영역만 옮길 때(크기 그대로) 쓰는 빠른 경로. 모니터 구성이 바뀌면 새로 만든다.
+    /// 이미 연결된 모니터는 받아 둔 화면에서 새 위치를 바로 읽고, 새로 걸친 모니터만 연다.
     pub fn set_region(&mut self, region: Rect) -> Result<()> {
+        let pixels = region.checked_pixels()?;
         if region.w != self.region.w || region.h != self.region.h {
-            *self = Capturer::new(region)?;
-            return Ok(());
-        }
-        let covered = self.outputs.iter().filter(|o| o.bounds.intersect(&region).is_some()).count();
-        let needed = monitors()?.iter().filter(|m| m.intersect(&region).is_some()).count();
-        if covered != needed {
-            if let Ok(fresh) = Capturer::new(region) {
-                *self = fresh;
-                return Ok(());
-            }
-            // 모니터 구성 변경 직후 등 일시적으로 못 열면 grab()의 10초 재연결에 맡긴다.
-            self.region = region;
-            self.canvas.resize((region.w * region.h * 4) as usize, 0);
-            clear_canvas_black(&mut self.canvas);
-            self.outputs.clear();
-            self.lost_since = Some(std::time::Instant::now());
+            self.canvas = Canvas::black(pixels, self.canvas.format)?;
         } else {
-            self.region = region;
-            // 새 자리의 그림은 이미 받아 둔 화면에서 다시 떠 온다. 예전에는 새 화면이 올 때까지 기다리게 해서,
-            // 화면이 멈춰 있으면 틀을 옮길 때마다 1초씩 끊겼다. 모니터가 없는 자리에 옛 그림이 남지 않게 캔버스도 비운다.
-            clear_canvas_black(&mut self.canvas);
-            for o in &mut self.outputs {
-                o.stale = true;
+            // 모니터가 없는 부분에 예전 그림이 남지 않게 한다.
+            self.canvas.clear();
+        }
+        self.region = region;
+        match Self::open_outputs(region, std::mem::take(&mut self.outputs)) {
+            Ok(outputs) => {
+                self.outputs = outputs;
+                self.lost_since = None;
+            }
+            Err(_) => {
+                // 모니터 구성이 바뀌는 중이면 grab()에서 다시 연결한다.
+                self.lost_since.get_or_insert_with(std::time::Instant::now);
             }
         }
         Ok(())
     }
 
-    /// 현재 화면을 캔버스에 갱신하고 RGBA로 돌려준다.
-    pub fn grab(&mut self, cursor: &CursorOptions) -> Result<Vec<u8>> {
+    /// 현재 화면을 녹화 시작 때 정한 픽셀 형식으로 돌려준다.
+    pub fn grab(
+        &mut self,
+        cursor: &CursorOptions,
+        spare: &mut Vec<u8>,
+        previous: Option<&Arc<Vec<u8>>>,
+    ) -> Result<Captured> {
         // 화면 연결을 잃은 채 1초가 지나면 모니터 목록부터 새로 만든다 (해상도·회전이 바뀌면 옛 연결로는 다시 열리지 않는다)
         if let Some(t) = self.lost_since
             && t.elapsed() >= std::time::Duration::from_secs(1)
         {
-            match Capturer::new(self.region) {
-                Ok(mut fresh) => {
-                    // 새 화면이 오기 전까지는 마지막 그림을 그대로 보여 준다
-                    std::mem::swap(&mut fresh.canvas, &mut self.canvas);
-                    *self = fresh;
+            // 일부 모니터만 끊겼을 때도 나머지 연결을 중복해서 열지 않는다.
+            match Self::open_outputs(self.region, std::mem::take(&mut self.outputs)) {
+                Ok(outputs) => {
+                    // 연결이 끊긴 동안 모니터가 사라지거나 작아졌으면, 이제 덮어쓰지 않는 자리가 생긴다.
+                    self.canvas.clear();
+                    self.outputs = outputs;
                 }
                 Err(e) if t.elapsed() >= RECONNECT_LIMIT => return Err(e.context("화면을 다시 잡지 못했습니다")),
                 Err(_) => {}
             }
         }
+        self.canvas.spare = std::mem::take(spare);
         let region = self.region;
+        // 한 모니터에서 한 번만 덮어쓸 때만 직전 원본과 비교한다.
+        // 영역 이동, 여러 모니터 조합, 커서 효과는 완성된 화면끼리 비교해야 한다.
+        self.canvas.begin_comparison(previous, !cursor.draws() && self.outputs.len() == 1 && !self.outputs[0].stale);
         // set_region에서 새 모니터를 못 열어 목록을 비워 둔 경우도 연결을 잃은 것으로 친다.
         // 아니면 재연결 시각이 매번 지워져 검은 화면만 끝없이 녹화됐다.
         let mut lost = self.outputs.is_empty();
@@ -254,17 +344,172 @@ impl Capturer {
             }
         }
         self.lost_since = if lost { self.lost_since.or(Some(std::time::Instant::now())) } else { None };
-        let mut rgba = self.canvas.clone();
-        if cursor.draw || cursor.highlight || cursor.click_fx {
-            draw_cursor(&mut rgba, region, cursor);
+        let frame = self.canvas.publish(region, pointer(cursor));
+        *spare = std::mem::take(&mut self.canvas.spare);
+        Ok(Captured { pixels: frame, different: self.canvas.comparison == Comparison::Different })
+    }
+}
+
+#[derive(PartialEq, Eq, Default)]
+enum Comparison {
+    #[default]
+    Skip,
+    Ready,
+    Different,
+}
+
+/// 깨끗한 원본과 커서를 그린 화면을 구분한다. 저장·화면 복사가 읽고 있는 프레임은 건드리지 않는다.
+struct Canvas {
+    clean: Arc<Vec<u8>>,
+    format: CaptureFormat,
+    overlay: Option<(Pointer, Arc<Vec<u8>>)>,
+    spare: Vec<u8>,
+    converted: Vec<u8>,
+    comparison: Comparison,
+}
+
+impl Canvas {
+    fn black(pixels: usize, format: CaptureFormat) -> Result<Self> {
+        let bytes = pixels.checked_mul(format.bytes()).context("녹화 영역이 너무 큽니다")?;
+        let mut px = Vec::new();
+        px.try_reserve_exact(bytes).context("녹화 화면을 담을 메모리가 부족합니다")?;
+        px.resize(bytes, 0);
+        if format == CaptureFormat::Rgba {
+            clear_canvas_black(&mut px);
         }
-        Ok(rgba)
+        Ok(Self::new(px, format))
+    }
+
+    fn new(px: Vec<u8>, format: CaptureFormat) -> Self {
+        Self {
+            clean: Arc::new(px),
+            format,
+            overlay: None,
+            spare: Vec::new(),
+            converted: Vec::new(),
+            comparison: Comparison::Skip,
+        }
+    }
+
+    fn begin_comparison(&mut self, previous: Option<&Arc<Vec<u8>>>, single: bool) {
+        self.comparison =
+            if single && self.format == CaptureFormat::Rgba && previous.is_some_and(|p| Arc::ptr_eq(&self.clean, p)) {
+                Comparison::Ready
+            } else {
+                Comparison::Skip
+            };
+    }
+
+    fn clear(&mut self) {
+        match self.format {
+            CaptureFormat::Rgba => clear_canvas_black(self.edit(true)),
+            CaptureFormat::Rgb24 => self.edit(true).fill(0),
+        }
+    }
+
+    fn copy_texture(&mut self, tex: &Texture, quarter: u8, bounds: Rect, region: Rect, part: Rect) -> Result<()> {
+        if region.checked_pixels()? * self.format.bytes() != self.clean.len() || region.intersect(&part) != Some(part) {
+            return Err(anyhow!("녹화 영역이 캔버스와 맞지 않습니다"));
+        }
+        let monitor = (bounds.w as usize, bounds.h as usize);
+        let from = ((part.x - bounds.x) as usize, (part.y - bounds.y) as usize);
+        let (w, h) = (part.w as usize, part.h as usize);
+        let (tx, ty) = ((part.x - region.x) as usize, (part.y - region.y) as usize);
+        let width = region.w as usize;
+        let compare = std::mem::take(&mut self.comparison) == Comparison::Ready;
+        if compare && region == part && quarter == 0 && !tex.hdr {
+            tex.checked_rotation(quarter, monitor, from, (w, h))?;
+            let src_row = |y: usize| &tex.px[(from.1 + y) * tex.pitch + from.0 * 4..][..w * 4];
+            let first = self
+                .clean
+                .chunks_exact(w * 4)
+                .enumerate()
+                .position(|(y, row)| !crate::simd::same_bgra(src_row(y), row));
+            let Some(first) = first else {
+                // 이전 그림을 그대로 쓴다. 새 버퍼를 만들거나 픽셀을 다시 쓰지 않는다.
+                return Ok(());
+            };
+            self.comparison = Comparison::Different;
+            let previous = self.clean.clone();
+            let dst = self.edit(true);
+            let start = first * w * 4;
+            dst[..start].copy_from_slice(&previous[..start]);
+            for y in first..h {
+                bgra_row_to_rgba(src_row(y), &mut dst[y * w * 4..][..w * 4]);
+            }
+            return Ok(());
+        }
+        if self.format == CaptureFormat::Rgba {
+            return copy_part(tex, quarter, monitor, from, (w, h), self.edit(region == part), width, (tx, ty));
+        }
+
+        let rotation = tex.checked_rotation(quarter, monitor, from, (w, h))?;
+        let mut converted = std::mem::take(&mut self.converted);
+        let dst = &mut self.edit(region == part)[(ty * width + tx) * 3..];
+        if rotation == 0 && !tex.hdr {
+            // 보통 화면은 캡처와 동시에 알파를 버린다. 모니터 사이의 빈 부분은 검은색으로 남긴다.
+            for row in 0..h {
+                let src = &tex.px[(from.1 + row) * tex.pitch + from.0 * 4..][..w * 4];
+                crate::simd::pack_rgb(src, &mut dst[row * width * 3..][..w * 3], true);
+            }
+        } else {
+            // 회전·HDR 변환은 편집용과 공유하되 임시 그림은 최대 64줄만 둔다.
+            converted.resize(w * h.min(64) * 4, 0);
+            for start in (0..h).step_by(64) {
+                let rows = (h - start).min(64);
+                copy_part(tex, rotation, monitor, (from.0, from.1 + start), (w, rows), &mut converted, w, (0, 0))?;
+                for row in 0..rows {
+                    let src = &converted[row * w * 4..][..w * 4];
+                    crate::simd::pack_rgb(src, &mut dst[(start + row) * width * 3..][..w * 3], false);
+                }
+            }
+        }
+        self.converted = converted;
+        Ok(())
+    }
+
+    fn edit(&mut self, full: bool) -> &mut [u8] {
+        self.overlay = None;
+        if Arc::get_mut(&mut self.clean).is_none() {
+            let mut buf = std::mem::take(&mut self.spare);
+            if full {
+                buf.resize(self.clean.len(), 0);
+            } else {
+                buf.clone_from(&self.clean);
+            }
+            self.clean = Arc::new(buf);
+        }
+        Arc::get_mut(&mut self.clean).unwrap()
+    }
+
+    fn publish(&mut self, region: Rect, cursor: Option<Pointer>) -> Arc<Vec<u8>> {
+        let Some(cursor) = cursor else {
+            self.overlay = None;
+            return self.clean.clone();
+        };
+        if let Some((last, frame)) = &self.overlay
+            && *last == cursor
+        {
+            return frame.clone();
+        }
+        let mut buf = std::mem::take(&mut self.spare);
+        buf.clone_from(&self.clean);
+        draw_cursor(&mut buf, region, cursor, self.format);
+        let frame = Arc::new(buf);
+        self.overlay = Some((cursor, frame.clone()));
+        frame
     }
 }
 
 impl Output {
     fn open(&mut self) -> Result<()> {
         unsafe {
+            // 이미 계산한 잘라낼 위치는 이전 배치 기준이다. 배치가 바뀌었으면 모니터 목록부터 다시 얻는다.
+            // 여기서 bounds만 바꾸면 녹화 영역과 겹치지 않게 된 모니터의 마지막 장면이 계속 남는다.
+            let desc = self.output.GetDesc()?;
+            if !desc.AttachedToDesktop.as_bool() || rect_of(&desc.DesktopCoordinates) != self.bounds {
+                return Err(anyhow!("모니터 위치나 크기가 바뀌었습니다"));
+            }
             // DuplicateOutput1로 BGRA8만 요청하면 HDR 화면도 OS가 일반 색으로 바꿔 준다
             let dup = match self.output.cast::<IDXGIOutput5>() {
                 Ok(o5) => o5
@@ -279,36 +524,73 @@ impl Output {
                 DXGI_MODE_ROTATION_ROTATE270 => 3,
                 _ => 0,
             };
+            self.readback = None;
             self.dup = Some(dup);
-            // 해상도가 바뀌었으면 모니터 자리·크기도 달라졌다
-            if let Ok(d) = self.output.GetDesc() {
-                self.bounds = rect_of(&d.DesktopCoordinates);
-            }
         }
         self.got_first = false;
         Ok(())
     }
 
-    /// 마지막으로 받아 둔 화면(staging)에서 part 부분을 캔버스로 다시 옮긴다. 받아 둔 화면이 없거나 실패하면 false.
-    fn recopy(&mut self, region: &Rect, part: &Rect, canvas: &mut [u8]) -> bool {
-        let (Some(staging), Some((w, h, format))) = (self.staging.as_ref(), self.staging_desc) else {
-            return false;
-        };
+    fn recopy(&mut self, region: &Rect, part: &Rect, canvas: &mut Canvas) -> bool {
         if !self.got_first {
             return false;
         }
-        unsafe { self.copy_staging(staging, (w, h, format), region, part, canvas).is_ok() }
+        let Some(readback) = &self.readback else { return false };
+        let source = readback.source;
+        if let Some(snapshot) = readback.snapshot.clone() {
+            // 새 부분의 크기나 위치가 달라도 이 원본만 있으면 다시 읽을 수 있다.
+            return self.read(&snapshot, source, region, part, canvas, true).is_ok();
+        }
+        unsafe { self.copy_staging(readback, region, part, canvas).is_ok() }
+    }
+
+    fn read(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        source: (u32, u32, DXGI_FORMAT),
+        region: &Rect,
+        part: &Rect,
+        canvas: &mut Canvas,
+        replay: bool,
+    ) -> Result<()> {
+        let crop = crop_box(self.bounds, *part, self.quarter, (source.0, source.1));
+        let size = (part.w as u32, part.h as u32);
+        let replace = self.readback.as_ref().is_none_or(|r| {
+            r.source != source
+                || (r.snapshot.is_some() && (crop.is_none() || r.size != size))
+                || (r.snapshot.is_none() && !r.crop_failed && crop.is_some())
+        });
+        if replace {
+            // GPU 원본을 더 둘 공간이 없으면 전체 읽기로 돌아간다.
+            self.readback = Some(match &crop {
+                Some(area) => Readback::create(&self.device, source, Some(area)).or_else(|_| -> Result<Readback> {
+                    let mut r = Readback::create(&self.device, source, None)?;
+                    r.crop_failed = true;
+                    Ok(r)
+                })?,
+                None => Readback::create(&self.device, source, None)?,
+            });
+        }
+        let r = self.readback.as_ref().unwrap();
+        unsafe {
+            if let (Some(snapshot), Some(area)) = (&r.snapshot, &crop) {
+                if !replay || replace {
+                    self.context.CopyResource(snapshot, tex);
+                }
+                self.context.CopySubresourceRegion(&r.staging, 0, 0, 0, 0, tex, 0, Some(area));
+            } else {
+                self.context.CopyResource(&r.staging, tex);
+            }
+            self.copy_staging(r, region, part, canvas)
+        }
     }
 
     /// staging 텍스처의 part 부분을 캔버스로 옮긴다
-    unsafe fn copy_staging(
-        &self,
-        staging: &ID3D11Texture2D,
-        (w, h, format): (u32, u32, DXGI_FORMAT),
-        region: &Rect,
-        part: &Rect,
-        canvas: &mut [u8],
-    ) -> Result<()> {
+    unsafe fn copy_staging(&self, r: &Readback, region: &Rect, part: &Rect, canvas: &mut Canvas) -> Result<()> {
+        let staging = &r.staging;
+        let (w, h) = r.size;
+        let format = r.source.2;
+        let bounds = if r.snapshot.is_some() { *part } else { self.bounds };
         unsafe {
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -318,16 +600,18 @@ impl Output {
             }
             let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             let bpp = if hdr { 8 } else { 4 };
-            let src = std::slice::from_raw_parts(map.pData as *const u8, (map.RowPitch * h) as usize);
-            let copied = copy_part(
+            let Some(bytes) = (map.RowPitch as usize).checked_mul(h as usize).filter(|&n| n <= isize::MAX as usize)
+            else {
+                self.context.Unmap(staging, 0);
+                return Err(anyhow!("화면 이미지 크기가 너무 큽니다"));
+            };
+            let src = std::slice::from_raw_parts(map.pData as *const u8, bytes);
+            let copied = canvas.copy_texture(
                 &Texture { px: src, pitch: map.RowPitch as usize, w: w as usize, h: h as usize, bpp, hdr },
                 self.quarter,
-                (self.bounds.w as usize, self.bounds.h as usize),
-                ((part.x - self.bounds.x) as usize, (part.y - self.bounds.y) as usize),
-                (part.w as usize, part.h as usize),
-                canvas,
-                region.w as usize,
-                ((part.x - region.x) as usize, (part.y - region.y) as usize),
+                bounds,
+                *region,
+                *part,
             );
             self.context.Unmap(staging, 0);
             copied
@@ -336,7 +620,7 @@ impl Output {
 
     /// 새 화면을 받아 캔버스에 옮긴다. 화면 이미지를 실제로 옮겼으면 true.
     /// force면 이미지가 없다고 표시된 프레임이라도 옮긴다.
-    fn acquire(&mut self, timeout: u32, force: bool, region: &Rect, part: &Rect, canvas: &mut [u8]) -> Result<bool> {
+    fn acquire(&mut self, timeout: u32, force: bool, region: &Rect, part: &Rect, canvas: &mut Canvas) -> Result<bool> {
         let dup = self.dup.as_ref().ok_or_else(|| anyhow!("duplication closed"))?.clone();
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -354,27 +638,7 @@ impl Output {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
                 let key = (desc.Width, desc.Height, desc.Format);
-                if self.staging_desc != Some(key) {
-                    let sdesc = D3D11_TEXTURE2D_DESC {
-                        Width: desc.Width,
-                        Height: desc.Height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: desc.Format,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Usage: D3D11_USAGE_STAGING,
-                        BindFlags: 0,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    let mut st = None;
-                    self.device.CreateTexture2D(&sdesc, None, Some(&mut st))?;
-                    self.staging = st;
-                    self.staging_desc = Some(key);
-                }
-                let staging = self.staging.as_ref().unwrap();
-                self.context.CopyResource(staging, &tex);
-                self.copy_staging(staging, key, region, part, canvas).map(|()| true)
+                self.read(&tex, key, region, part, canvas, false).map(|()| true)
             })();
             let _ = dup.ReleaseFrame();
             result
@@ -393,6 +657,31 @@ struct Texture<'a> {
     hdr: bool,
 }
 
+impl Texture<'_> {
+    fn checked_rotation(
+        &self,
+        quarter: u8,
+        (mw, mh): (usize, usize),
+        (fx, fy): (usize, usize),
+        (w, h): (usize, usize),
+    ) -> Result<u8> {
+        // 90°·270°라고 하는데 이미지가 이미 화면 방향으로 왔으면 돌리지 않는다
+        let quarter = if quarter % 2 == 1 && (self.w, self.h) == (mw, mh) && mw != mh { 0 } else { quarter % 4 };
+        let (need_w, need_h) = if quarter % 2 == 1 { (mh, mw) } else { (mw, mh) };
+        if self.w < need_w
+            || self.h < need_h
+            || self.bpp != if self.hdr { 8 } else { 4 }
+            || self.w.checked_mul(self.bpp).is_none_or(|n| n > self.pitch)
+            || self.pitch.checked_mul(self.h).is_none_or(|n| n > self.px.len())
+            || fx.checked_add(w).is_none_or(|n| n > mw)
+            || fy.checked_add(h).is_none_or(|n| n > mh)
+        {
+            return Err(anyhow!("화면 이미지 크기({}×{})가 모니터({mw}×{mh})와 맞지 않습니다", self.w, self.h));
+        }
+        Ok(quarter)
+    }
+}
+
 /// 모니터 안 from 위치의 size 부분을 캔버스(canvas_w 폭)의 to 위치로 옮긴다.
 /// 돌린 모니터(quarter)는 이미지가 회전 전 방향이라 좌표를 돌려서 읽는다.
 /// 이미지 크기가 모니터와 맞지 않으면 범위 밖을 읽지 않고 오류를 돌려준다.
@@ -407,61 +696,46 @@ fn copy_part(
     canvas_w: usize,
     (tx, ty): (usize, usize),
 ) -> Result<()> {
-    // 90°·270°라고 하는데 이미지가 이미 화면 방향으로 왔으면 돌리지 않는다
-    let quarter = if quarter % 2 == 1 && (tex.w, tex.h) == (mw, mh) && mw != mh { 0 } else { quarter % 4 };
-    let (need_w, need_h) = if quarter % 2 == 1 { (mh, mw) } else { (mw, mh) };
-    if tex.w < need_w
-        || tex.h < need_h
-        || tex.pitch < tex.w * tex.bpp
-        || tex.px.len() < tex.pitch * tex.h
-        || fx + w > mw
-        || fy + h > mh
-    {
-        return Err(anyhow!("화면 이미지 크기({}×{})가 모니터({mw}×{mh})와 맞지 않습니다", tex.w, tex.h));
+    let quarter = tex.checked_rotation(quarter, (mw, mh), (fx, fy), (w, h))?;
+    if w == 0 || h == 0 {
+        return Ok(());
     }
-    let put = |s: &[u8], d: &mut [u8]| if tex.hdr { hdr_pixel_to_rgba(s, d) } else { bgra_pixel_to_rgba(s, d) };
-    for row in 0..h {
-        let d = &mut canvas[((ty + row) * canvas_w + tx) * 4..][..w * 4];
-        let y = fy + row;
-        if quarter == 0 {
-            let src = &tex.px[y * tex.pitch + fx * tex.bpp..][..w * tex.bpp];
-            if tex.hdr {
-                hdr_row_to_rgba(src, d);
-            } else {
-                bgra_row_to_rgba(src, d);
-            }
-            continue;
+    let last = ty.checked_add(h - 1).and_then(|y| y.checked_mul(canvas_w)).and_then(|n| n.checked_add(tx));
+    if canvas_w > usize::MAX / 4
+        || tx.checked_add(w).is_none_or(|n| n > canvas_w)
+        || last.and_then(|n| n.checked_add(w)).is_none_or(|n| n > canvas.len() / 4)
+    {
+        return Err(anyhow!("녹화 영역이 캔버스보다 큽니다"));
+    }
+    let dst = &mut canvas[(ty * canvas_w + tx) * 4..];
+    if quarter != 0 {
+        // 회전 전 이미지에서 잘라낼 직사각형의 왼쪽 위를 먼저 구한다.
+        let (sx, sy) = match quarter {
+            1 => (fy, mw - fx - w),
+            2 => (mw - fx - w, mh - fy - h),
+            _ => (mh - fy - h, fx),
+        };
+        let src = &tex.px[sy * tex.pitch + sx * tex.bpp..];
+        let lut = tex.hdr.then(hdr_srgb_lut);
+        if !crate::simd::rotated_screen(src, tex.pitch, dst, canvas_w * 4, (w, h), quarter, lut) {
+            return Err(anyhow!("회전한 화면의 줄 간격이나 크기가 맞지 않습니다"));
         }
-        for (col, dp) in d.chunks_exact_mut(4).enumerate() {
-            let x = fx + col;
-            let (sx, sy) = match quarter {
-                1 => (y, mw - 1 - x),
-                2 => (mw - 1 - x, mh - 1 - y),
-                _ => (mh - 1 - y, x),
-            };
-            put(&tex.px[sy * tex.pitch + sx * tex.bpp..][..tex.bpp], dp);
+        return Ok(());
+    }
+    for row in 0..h {
+        let d = &mut dst[row * canvas_w * 4..][..w * 4];
+        let src = &tex.px[(fy + row) * tex.pitch + fx * tex.bpp..][..w * tex.bpp];
+        if tex.hdr {
+            hdr_row_to_rgba(src, d);
+        } else {
+            bgra_row_to_rgba(src, d);
         }
     }
     Ok(())
 }
 
 fn clear_canvas_black(buf: &mut [u8]) {
-    for p in buf.chunks_exact_mut(4) {
-        p.copy_from_slice(&[0, 0, 0, 255]);
-    }
-}
-
-fn bgra_pixel_to_rgba(s: &[u8], d: &mut [u8]) {
-    d[0] = s[2];
-    d[1] = s[1];
-    d[2] = s[0];
-    d[3] = 255;
-}
-
-fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        bgra_pixel_to_rgba(s, d);
-    }
+    crate::simd::fill(buf, [0, 0, 0, 255]);
 }
 
 /// 모든 FP16 비트 값(65536개) → sRGB 8비트 변환표
@@ -478,28 +752,57 @@ fn hdr_srgb_lut() -> &'static [u8; 65536] {
     })
 }
 
-#[inline]
-fn hdr_pixel_to_rgba(s: &[u8], d: &mut [u8]) {
-    let lut = hdr_srgb_lut();
-    d[0] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
-    d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
-    d[2] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
-    d[3] = 255;
-}
-
 /// scRGB(선형, 1.0 = 80nit 흰색) FP16 → sRGB 8비트 RGBA
 fn hdr_row_to_rgba(src: &[u8], dst: &mut [u8]) {
-    let lut = hdr_srgb_lut();
-    for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
-        d[0] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
-        d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
-        d[2] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
-        d[3] = 255;
-    }
+    crate::simd::hdr(src, dst, hdr_srgb_lut());
 }
 
-/// 원을 반투명하게 덮는다(RGBA 캔버스). ring이면 테두리만.
-fn blend_circle(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, bgr: u32, alpha: f32, ring: bool) {
+/// 원을 반투명하게 덮는다. ring이면 테두리만.
+fn blend_circle(
+    buf: &mut [u8],
+    region: Rect,
+    bytes: usize,
+    (cx, cy): (i32, i32),
+    r: i32,
+    bgr: u32,
+    alpha: f32,
+    ring: bool,
+) {
+    let (w, h) = (region.w, region.h);
+    // 강조 원은 색이나 위치가 바뀌어도 모양과 세기가 같다. 클릭 테두리는 직접 그릴 때 더 빠르다.
+    if !ring && r == 22 && alpha == 0.35 {
+        let left = (cx - r).max(0);
+        let right = (cx + r + 1).min(w);
+        if left >= right {
+            return;
+        }
+        static DISK: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+        let mask = DISK.get_or_init(|| {
+            let mut weights = Vec::with_capacity((2 * r as usize + 1).pow(2));
+            for y in -r..=r {
+                for x in -r..=r {
+                    let d = ((x * x + y * y) as f32).sqrt();
+                    weights.push(alpha * (r as f32 + 0.5 - d).clamp(0., 1.));
+                }
+            }
+            weights
+        });
+        let color = [bgr as u8, (bgr >> 8) as u8, (bgr >> 16) as u8].map(f32::from);
+        let width = (right - left) as usize;
+        for y in (cy - r).max(0)..(cy + r + 1).min(h) {
+            let start = (y as usize * w as usize + left as usize) * bytes;
+            let offset = ((y - cy + r) * (2 * r + 1) + left - cx + r) as usize;
+            let row = &mut buf[start..][..width * bytes];
+            for (p, &a) in row.chunks_exact_mut(bytes).zip(&mask[offset..][..width]) {
+                if a > 0. {
+                    for c in 0..3 {
+                        p[c] = (p[c] as f32 * (1. - a) + color[c] * a) as u8;
+                    }
+                }
+            }
+        }
+        return;
+    }
     let (cr, cg, cb) = ((bgr & 0xff) as f32, ((bgr >> 8) & 0xff) as f32, ((bgr >> 16) & 0xff) as f32);
     for y in (cy - r).max(0)..(cy + r + 1).min(h) {
         for x in (cx - r).max(0)..(cx + r + 1).min(w) {
@@ -510,7 +813,7 @@ fn blend_circle(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, bgr: u
             if a <= 0.0 {
                 continue;
             }
-            let i = ((y * w + x) * 4) as usize;
+            let i = (y as usize * w as usize + x as usize) * bytes;
             buf[i] = (buf[i] as f32 * (1.0 - a) + cr * a) as u8;
             buf[i + 1] = (buf[i + 1] as f32 * (1.0 - a) + cg * a) as u8;
             buf[i + 2] = (buf[i + 2] as f32 * (1.0 - a) + cb * a) as u8;
@@ -518,34 +821,60 @@ fn blend_circle(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, bgr: u
     }
 }
 
-fn draw_cursor(canvas: &mut [u8], region: Rect, opt: &CursorOptions) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pointer {
+    x: i32,
+    y: i32,
+    icon: usize,
+    left: bool,
+    right: bool,
+    opt: CursorOptions,
+}
+
+fn pointer(opt: &CursorOptions) -> Option<Pointer> {
+    if !opt.draws() {
+        return None;
+    }
     unsafe {
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
-        if GetCursorInfo(&mut ci).is_err() {
-            return;
-        }
-        let px = ci.ptScreenPos.x - region.x;
-        let py = ci.ptScreenPos.y - region.y;
+        GetCursorInfo(&mut ci).ok()?;
+        let icon =
+            if opt.draw && ci.flags == CURSOR_SHOWING && !ci.hCursor.is_invalid() { ci.hCursor.0 as usize } else { 0 };
+        let swap = opt.click_fx && GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let (left_vk, right_vk) = if swap { (VK_RBUTTON, VK_LBUTTON) } else { (VK_LBUTTON, VK_RBUTTON) };
+        let left = opt.click_fx && GetAsyncKeyState(left_vk.0 as i32) < 0;
+        let right = opt.click_fx && GetAsyncKeyState(right_vk.0 as i32) < 0;
+        (icon != 0 || opt.highlight || left || right).then_some(Pointer {
+            x: ci.ptScreenPos.x,
+            y: ci.ptScreenPos.y,
+            icon,
+            left,
+            right,
+            opt: *opt,
+        })
+    }
+}
 
+fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: CaptureFormat) {
+    unsafe {
+        let (px, py) = (cursor.x - region.x, cursor.y - region.y);
+        let opt = cursor.opt;
+        let bytes = format.bytes();
         if opt.highlight {
-            blend_circle(canvas, region.w, region.h, px, py, 22, opt.highlight_color, 0.35, false);
+            blend_circle(canvas, region, bytes, (px, py), 22, opt.highlight_color, 0.35, false);
         }
-        if opt.click_fx {
-            let swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
-            let (left_vk, right_vk) = if swap { (VK_RBUTTON, VK_LBUTTON) } else { (VK_LBUTTON, VK_RBUTTON) };
-            if GetAsyncKeyState(left_vk.0 as i32) as u16 & 0x8000 != 0 {
-                blend_circle(canvas, region.w, region.h, px, py, 18, opt.left_color, 0.8, true);
-            }
-            if GetAsyncKeyState(right_vk.0 as i32) as u16 & 0x8000 != 0 {
-                blend_circle(canvas, region.w, region.h, px, py, 18, opt.right_color, 0.8, true);
-            }
+        if cursor.left {
+            blend_circle(canvas, region, bytes, (px, py), 18, opt.left_color, 0.8, true);
         }
-        if !opt.draw || ci.flags != CURSOR_SHOWING || ci.hCursor.is_invalid() {
+        if cursor.right {
+            blend_circle(canvas, region, bytes, (px, py), 18, opt.right_color, 0.8, true);
+        }
+        if cursor.icon == 0 {
             return;
         }
-
+        let icon = HICON(cursor.icon as *mut _);
         let mut ii = ICONINFO::default();
-        if GetIconInfo(HICON(ci.hCursor.0), &mut ii).is_err() {
+        if GetIconInfo(icon, &mut ii).is_err() {
             return;
         }
         let hot = POINT { x: ii.xHotspot as i32, y: ii.yHotspot as i32 };
@@ -600,21 +929,21 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, opt: &CursorOptions) {
                 let ty = (area.y - oy + y) as usize;
                 let tx = (area.x - ox) as usize;
                 let t = &mut tile[(ty * S as usize + tx) * 4..][..area.w as usize * 4];
-                let c = &mut canvas[(((area.y + y) * region.w + area.x) * 4) as usize..][..area.w as usize * 4];
-                if to_tile {
-                    for (tp, cp) in t.chunks_exact_mut(4).zip(c.chunks_exact(4)) {
-                        tp[0] = cp[2];
-                        tp[1] = cp[1];
-                        tp[2] = cp[0];
-                        tp[3] = cp[3];
+                let start = ((area.y + y) as usize * region.w as usize + area.x as usize) * bytes;
+                let c = &mut canvas[start..][..area.w as usize * bytes];
+                match (format, to_tile) {
+                    (CaptureFormat::Rgba, true) => bgra::rgba_row_to_bgra(c, t),
+                    (CaptureFormat::Rgba, false) => bgra_row_to_rgba(t, c),
+                    (CaptureFormat::Rgb24, false) => crate::simd::pack_rgb(t, c, true),
+                    (CaptureFormat::Rgb24, true) => {
+                        // MP4용 그림은 커서가 덮는 작은 부분만 GDI의 4바이트 형식으로 바꾼다.
+                        crate::simd::unpack_rgb(c, t, true);
                     }
-                } else {
-                    bgra_row_to_rgba(t, c);
                 }
             }
         };
         copy(tile, canvas, true);
-        let _ = DrawIconEx(mem, 0, 0, HICON(ci.hCursor.0), 0, 0, 0, None, DI_NORMAL);
+        let _ = DrawIconEx(mem, 0, 0, icon, 0, 0, 0, None, DI_NORMAL);
         let _ = GdiFlush();
         copy(tile, canvas, false);
         SelectObject(mem, old);
@@ -628,6 +957,281 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, opt: &CursorOptions) {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "윈도우의 실제 모니터 연결만 확인한다. 화면 픽셀을 읽지 않는다"]
+    fn moving_to_monitor_boundary_reuses_open_output() -> Result<()> {
+        // 앱처럼 첫 모니터 조회부터 실제 픽셀을 쓴다. 화면 배율에 따라 연결 전후의 좌표가 달라질 수 있다.
+        unsafe {
+            let _ = SetProcessDPIAware();
+        }
+        let screens = monitors()?;
+        let mut regions = None;
+        for a in &screens {
+            for b in &screens {
+                let y = a.y.max(b.y);
+                if a.x + a.w == b.x && y < (a.y + a.h).min(b.y + b.h) {
+                    regions = Some((Rect { x: b.x, y, w: 2, h: 1 }, *b));
+                }
+            }
+        }
+        let Some((start, right)) = regions else {
+            eprintln!("좌우로 맞닿은 모니터가 없어 경계 검사를 건너뜁니다");
+            return Ok(());
+        };
+        let mut cap = Capturer::new(start, CaptureFormat::Rgb24)?;
+        let handle = cap.outputs[0].dup.as_ref().unwrap().as_raw();
+        for x in [start.x - 1, start.x, start.x - 1] {
+            cap.set_region(Rect { x, ..start })?;
+            assert!(cap.lost_since.is_none());
+            assert_eq!(cap.outputs.len(), if x < start.x { 2 } else { 1 });
+            let reused = cap.outputs.iter().find(|o| o.bounds == right).unwrap();
+            assert_eq!(reused.dup.as_ref().unwrap().as_raw(), handle);
+            assert!(reused.stale);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "D3D11을 쓸 수 있는 환경에서 합성 텍스처로 검사"]
+    fn d3d_crop_and_move_without_a_new_present() -> Result<()> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let adapter = factory.EnumAdapters1(0)?;
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let mut output = Output {
+                bounds: Rect { x: -64, y: 10, w: 64, h: 32 },
+                device: device.unwrap(),
+                context: context.unwrap(),
+                output: adapter.EnumOutputs(0)?.cast()?,
+                dup: None,
+                readback: None,
+                got_first: true,
+                stale: false,
+                quarter: 0,
+            };
+            let pixels: Vec<_> = (0..32).flat_map(|y| (0..64).flat_map(move |x| screen_px(x, y))).collect();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                ..Default::default()
+            };
+            let init =
+                D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr().cast(), SysMemPitch: 256, SysMemSlicePitch: 0 };
+            let mut texture = None;
+            output.device.CreateTexture2D(&desc, Some(&init), Some(&mut texture))?;
+            let texture = texture.unwrap();
+            let a = Rect { x: -57, y: 13, w: 15, h: 7 };
+            let mut canvas = Canvas::new(vec![0; 15 * 7 * 4], CaptureFormat::Rgba);
+            output.read(&texture, (64, 32, desc.Format), &a, &a, &mut canvas, false)?;
+            assert_eq!(output.readback.as_ref().unwrap().size, (15, 7));
+            let first = canvas.publish(a, None);
+            assert_eq!(first[..4], expected_rgba(7, 3));
+            canvas.begin_comparison(Some(&first), true);
+            output.read(&texture, (64, 32, desc.Format), &a, &a, &mut canvas, false)?;
+            assert!(Arc::ptr_eq(&canvas.clean, &first));
+            let mut rgb = Canvas::new(vec![0; 15 * 7 * 3], CaptureFormat::Rgb24);
+            output.read(&texture, (64, 32, desc.Format), &a, &a, &mut rgb, false)?;
+            assert_eq!(rgb.format.snapshot(rgb.clean.clone()), first);
+            let b = Rect { x: -15, y: 35, ..a };
+            assert!(output.recopy(&b, &b, &mut rgb));
+            assert!(output.recopy(&b, &b, &mut canvas));
+            assert_eq!(rgb.format.snapshot(rgb.clean.clone()), canvas.clean);
+            assert_eq!(canvas.clean[..4], expected_rgba(49, 25));
+            assert_eq!(canvas.clean[104 * 4..], expected_rgba(63, 31));
+            // 화면 끝 너머로 이동하면 겹치는 부분도 줄어든다.
+            let c = Rect { x: -3, y: 11, ..a };
+            canvas.clear();
+            assert!(output.recopy(&c, &output.bounds.intersect(&c).unwrap(), &mut canvas));
+            assert_eq!(canvas.clean[..4], expected_rgba(61, 1));
+            assert_eq!(canvas.clean[12..16], [0, 0, 0, 255]);
+            assert_eq!(first[..4], expected_rgba(7, 3));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "정지 화면의 버퍼 전달과 비교 비용만 따로 측정"]
+    fn bench_static_frame_sharing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let r = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let mut canvas = Canvas::new(vec![23; 1920 * 1080 * 4], CaptureFormat::Rgba);
+        let last = canvas.publish(r, None);
+        let mut old = vec![];
+        let mut new = vec![];
+        for i in 0..8 {
+            let start = Instant::now();
+            for _ in 0..100 {
+                let px = Arc::new(black_box(&*canvas.clean).clone());
+                assert!(crate::simd::equal(black_box(&last), black_box(&px)));
+            }
+            let before = start.elapsed().as_micros();
+            let start = Instant::now();
+            for _ in 0..100 {
+                let px = black_box(&mut canvas).publish(r, None);
+                assert!(Arc::ptr_eq(black_box(&last), black_box(&px)));
+            }
+            let after = start.elapsed().as_micros();
+            if i > 0 {
+                old.push(before);
+                new.push(after);
+            }
+        }
+        old.sort();
+        new.sort();
+        println!("정지 화면 1920×1080 100회, 복사 및 비교 {old:?} µs, 공유 {new:?} µs");
+    }
+
+    #[test]
+    #[ignore = "합성 화면에서 새 이미지의 변환·비교 시간만 잰다"]
+    fn bench_capture_comparison() -> Result<()> {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let r = Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
+            let mut bgra = [20, 30, 40, 0].repeat(w * h);
+            let previous = Arc::new([40, 30, 20, 255].repeat(w * h));
+            let mut canvas = Canvas::new(Vec::new(), CaptureFormat::Rgba);
+            canvas.spare = vec![0; previous.len()];
+            for row in [h, h * 9 / 10, 0] {
+                if row < h {
+                    bgra[row * w * 4] ^= 1;
+                }
+                let tex = Texture { px: &bgra, pitch: w * 4, w, h, bpp: 4, hdr: false };
+                let mut times = [Vec::new(), Vec::new()];
+                for i in 0..=40 {
+                    for mode in [i % 2, 1 - i % 2] {
+                        canvas.clean = previous.clone();
+                        let start = Instant::now();
+                        canvas.begin_comparison(Some(&previous), mode == 1);
+                        canvas.copy_texture(black_box(&tex), 0, r, r, r)?;
+                        let same = Arc::ptr_eq(&canvas.clean, &previous)
+                            || (canvas.comparison != Comparison::Different
+                                && crate::simd::equal(&canvas.clean, &previous));
+                        let elapsed = start.elapsed().as_micros();
+                        assert_eq!(black_box(same), row == h);
+                        if !Arc::ptr_eq(&canvas.clean, &previous) {
+                            let frame = std::mem::replace(&mut canvas.clean, previous.clone());
+                            canvas.spare = Arc::try_unwrap(frame).unwrap();
+                        }
+                        if i != 0 {
+                            times[mode].push(elapsed);
+                        }
+                    }
+                }
+                let [old, new] = times.map(|mut t| {
+                    t.sort_unstable();
+                    (t[19] + t[20]) as f64 / 2000.
+                });
+                println!("{w}×{h} 첫 차이 {row}줄(높이와 같으면 정지), 기존 {old:.3}ms, 통합 {new:.3}ms");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smaller_display_clears_the_old_area_and_keeps_the_last_published_frame() -> Result<()> {
+        let region = Rect { x: -2, y: 0, w: 4, h: 1 };
+        let part = Rect { w: 2, ..region };
+        let tex = Texture { px: &[1, 2, 3, 0, 4, 5, 6, 0], pitch: 8, w: 2, h: 1, bpp: 4, hdr: false };
+        for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
+            let old = vec![123; 4 * format.bytes()];
+            let mut canvas = Canvas::new(old.clone(), format);
+            let frame = canvas.publish(region, None);
+            canvas.clear();
+            canvas.copy_texture(&tex, 0, part, region, part)?;
+            let rgba = format.snapshot(canvas.publish(region, None));
+            assert_eq!(rgba[..8], [3, 2, 1, 255, 6, 5, 4, 255]);
+            assert_eq!(rgba[8..], [0, 0, 0, 255].repeat(2));
+            assert_eq!(*frame, old);
+        }
+        assert!(Canvas::black(usize::MAX, CaptureFormat::Rgba).is_err());
+        assert!(Canvas::black(usize::MAX / 4, CaptureFormat::Rgb24).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn crop_stays_inside_texture_even_on_negative_monitor() {
+        let m = Rect { x: -3840, y: -60, w: 3840, h: 2160 };
+        let region = Rect { x: -640, y: 300, w: 1280, h: 720 };
+        let part = m.intersect(&region).unwrap();
+        let crop = crop_box(m, part, 0, (3840, 2160)).unwrap();
+        assert_eq!((crop.left, crop.top, crop.right, crop.bottom, crop.back), (3200, 360, 3840, 1080, 1));
+        assert!(crop_box(m, region, 0, (3840, 2160)).is_none());
+        assert!(crop_box(m, m, 0, (3840, 2160)).is_none());
+        assert!(crop_box(m, part, 0, (2160, 3840)).is_none());
+        for q in 1..4 {
+            assert!(crop_box(m, part, q, (3840, 2160)).is_none());
+        }
+    }
+
+    #[test]
+    fn unchanged_frame_is_shared_and_partial_update_preserves_other_screen() {
+        let r = Rect { x: 0, y: 0, w: 2, h: 1 };
+        let mut canvas = Canvas::new(vec![5; 8], CaptureFormat::Rgba);
+        let first = canvas.publish(r, None);
+        assert!(Arc::ptr_eq(&first, &canvas.publish(r, None)));
+        canvas.edit(false)[..4].fill(7);
+        let second = canvas.publish(r, None);
+        assert_eq!(&**first, &[5; 8]);
+        assert_eq!(&**second, &[7, 7, 7, 7, 5, 5, 5, 5]);
+        canvas.spare = Arc::try_unwrap(first).unwrap();
+        let address = canvas.spare.as_ptr();
+        canvas.edit(true).fill(9);
+        assert_eq!(canvas.publish(r, None).as_ptr(), address);
+        assert_eq!(second[0], 7);
+    }
+
+    #[test]
+    fn cursor_overlay_is_reused_without_leaving_a_trail() {
+        let r = Rect { x: 0, y: 0, w: 80, h: 4 };
+        let mut canvas = Canvas::new(vec![0; 80 * 4 * 4], CaptureFormat::Rgba);
+        let mut cursor = Pointer {
+            x: 1,
+            y: 1,
+            icon: 0,
+            left: false,
+            right: false,
+            opt: CursorOptions {
+                draw: false,
+                highlight: true,
+                highlight_color: 255,
+                click_fx: true,
+                left_color: 255,
+                right_color: 0,
+            },
+        };
+        let first = canvas.publish(r, Some(cursor));
+        assert!(first[0] > 0);
+        assert!(Arc::ptr_eq(&first, &canvas.publish(r, Some(cursor))));
+        cursor.x = 70;
+        let moved = canvas.publish(r, Some(cursor));
+        assert_eq!(moved[0], 0);
+        cursor.left = true;
+        let clicked = canvas.publish(r, Some(cursor));
+        assert!(!Arc::ptr_eq(&moved, &clicked));
+        canvas.edit(true).fill(10);
+        assert_eq!(canvas.publish(r, Some(cursor))[0], 10);
+        assert!(canvas.publish(r, None).iter().all(|&c| c == 10));
+    }
+
     /// 화면(mw×mh)의 픽셀 (x, y)를 알아볼 수 있는 값으로 채운 BGRA
     fn screen_px(x: usize, y: usize) -> [u8; 4] {
         [x as u8, y as u8, 7, 255]
@@ -636,6 +1240,27 @@ mod tests {
     fn expected_rgba(x: usize, y: usize) -> [u8; 4] {
         let [b, g, r, _] = screen_px(x, y);
         [r, g, b, 255]
+    }
+
+    #[test]
+    fn copies_odd_width_from_padded_rows_into_part_of_canvas() {
+        // 화면은 12픽셀 폭이지만 각 줄은 64바이트 간격으로 시작한다.
+        let mut px = [0u8; 64 * 3];
+        for y in 0..3 {
+            for x in 0..12 {
+                px[y * 64 + x * 4..][..4].copy_from_slice(&screen_px(x, y));
+            }
+        }
+        let tex = Texture { px: &px, pitch: 64, w: 12, h: 3, bpp: 4, hdr: false };
+        let mut canvas = [0x5a; 13 * 4 * 4];
+        copy_part(&tex, 0, (12, 3), (1, 1), (9, 2), &mut canvas, 13, (2, 1)).unwrap();
+        let mut expected = [0x5a; 13 * 4 * 4];
+        for y in 1..3 {
+            for x in 2..11 {
+                expected[(y * 13 + x) * 4..][..4].copy_from_slice(&expected_rgba(x - 1, y));
+            }
+        }
+        assert_eq!(canvas, expected);
     }
 
     /// 모니터를 quarter만큼 돌렸을 때 Duplication이 주는 이미지(회전 전 방향)를 만든다.
@@ -668,18 +1293,178 @@ mod tests {
             copy_part(&tex, quarter, (mw, mh), (1, 1), (2, 3), &mut canvas, 2, (0, 0)).unwrap();
             for y in 0..3 {
                 for x in 0..2 {
-                    assert_eq!(
-                        &canvas[(y * 2 + x) * 4..][..4],
-                        &expected_rgba(1 + x, 1 + y),
-                        "회전 {quarter}"
-                    );
+                    assert_eq!(&canvas[(y * 2 + x) * 4..][..4], &expected_rgba(1 + x, 1 + y), "회전 {quarter}");
                 }
             }
         }
     }
 
     #[test]
+    fn compare_during_capture_reuses_only_an_unchanged_full_frame() -> Result<()> {
+        let bounds = Rect { x: -55, y: 10, w: 49, h: 25 };
+        let region = Rect { x: -52, y: 11, w: 41, h: 19 };
+        let mut canvas = Canvas::new(vec![0; region.checked_pixels()? * 4], CaptureFormat::Rgba);
+        let mut reference = Canvas::new(vec![0; region.checked_pixels()? * 4], CaptureFormat::Rgba);
+        let pitch = 211;
+        let mut raw = vec![31; pitch * 25];
+        let mut update = |first: bool, changed: bool, src: &[u8], single: bool| -> Result<()> {
+            let tex = Texture { px: src, pitch, w: 49, h: 25, bpp: 4, hdr: false };
+            let previous = canvas.publish(region, None);
+            canvas.begin_comparison((!first).then_some(&previous), single);
+            canvas.copy_texture(&tex, 0, bounds, region, region)?;
+            reference.copy_texture(&tex, 0, bounds, region, region)?;
+            assert_eq!(canvas.clean, reference.clean);
+            assert_eq!(canvas.comparison == Comparison::Different, single && changed && !first);
+            assert_eq!(Arc::ptr_eq(&canvas.clean, &previous), single && !first && !changed);
+            Ok(())
+        };
+        update(true, true, &raw, true)?;
+        raw[0] ^= 1;
+        raw[pitch + 3 * 4 + 3] ^= 1;
+        update(false, false, &raw, true)?;
+        update(false, false, &raw, false)?;
+        for i in [19 * pitch + 43 * 4 + 2, pitch + 3 * 4, 10 * pitch + 21 * 4 + 1] {
+            raw[i] ^= 1;
+            update(false, true, &raw, true)?;
+            update(false, false, &raw, true)?;
+        }
+        // 1픽셀만 갱신하거나 직전 화면을 공유하지 않으면 완성 후의 비교에 맡긴다.
+        let last = canvas.clean.clone();
+        canvas.begin_comparison(Some(&reference.clean), true);
+        assert!(canvas.comparison == Comparison::Skip);
+        canvas.begin_comparison(Some(&last), true);
+        let part = Rect { w: 1, h: 1, ..region };
+        let tex = Texture { px: &raw, pitch, w: 49, h: 25, bpp: 4, hdr: false };
+        canvas.copy_texture(&tex, 0, bounds, region, part)?;
+        assert!(canvas.comparison == Comparison::Skip);
+        assert_eq!(canvas.clean, last);
+        assert!(!Arc::ptr_eq(&canvas.clean, &last));
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_matches_circle_at_clipped_edges() {
+        let region = Rect { x: 0, y: 0, w: 51, h: 49 };
+        for bytes in [3, 4] {
+            for (cx, cy) in [(-22, -2), (0, 0), (25, 25), (48, 51), (73, 11)] {
+                let mut got: Vec<_> = (0..51 * 49 * bytes).map(|i| (i * 113) as u8).collect();
+                let mut expected = got.clone();
+                blend_circle(&mut got, region, bytes, (cx, cy), 22, 0x1d9fee, 0.35, false);
+                for (i, p) in expected.chunks_exact_mut(bytes).enumerate() {
+                    let dx = i as i32 % 51 - cx;
+                    let dy = i as i32 / 51 - cy;
+                    let a = (22.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0., 1.) * 0.35;
+                    for (v, color) in p.iter_mut().zip([238., 159., 29.]) {
+                        *v = (*v as f32 * (1. - a) + color * a) as u8;
+                    }
+                }
+                assert!(got == expected, "강조 원 ({cx}, {cy}), {bytes}바이트");
+            }
+        }
+    }
+
+    #[test]
+    fn rgb24_cursor_and_click_effects_match_rgba() {
+        assert_eq!(CaptureFormat::for_mp4(false), CaptureFormat::Rgba);
+        assert_eq!(CaptureFormat::for_mp4(true), CaptureFormat::Rgb24);
+        let region = Rect { x: -21, y: 10, w: 145, h: 87 };
+        let icon = unsafe { LoadCursorW(None, IDC_ARROW) }.map_or(0, |handle| handle.0 as usize);
+        let mut rgb = Canvas::new([20, 72, 37].repeat(145 * 87), CaptureFormat::Rgb24);
+        let mut rgba = Canvas::new([20, 72, 37, 255].repeat(145 * 87), CaptureFormat::Rgba);
+        for (x, y) in [(-24, 9), (28, 49), (121, 93), (200, 100)] {
+            for (left, right) in [(false, false), (true, false), (false, true)] {
+                let cursor = Pointer {
+                    x,
+                    y,
+                    icon,
+                    left,
+                    right,
+                    opt: CursorOptions {
+                        draw: true,
+                        highlight: true,
+                        highlight_color: 0x3366cc,
+                        click_fx: true,
+                        left_color: 0x5544ff,
+                        right_color: 0xaa9944,
+                    },
+                };
+                let frame = rgb.publish(region, Some(cursor));
+                assert!(Arc::ptr_eq(&frame, &rgb.publish(region, Some(cursor))));
+                assert_eq!(CaptureFormat::Rgb24.snapshot(frame), rgba.publish(region, Some(cursor)));
+            }
+        }
+        assert_eq!(CaptureFormat::Rgb24.snapshot(rgb.publish(region, None)), rgba.publish(region, None));
+    }
+
+    #[test]
+    fn rotated_crop_respects_padding_and_canvas_offsets_in_hdr_and_bgra() {
+        let (mw, mh) = (41, 93);
+        let (w, h) = (27, 73);
+        let (fx, fy) = (9, 4);
+        let (tx, ty, stride) = (3, 2, 35);
+        for quarter in 0..4 {
+            let (tw, th, bgra) = rotated_texture(mw, mh, quarter);
+            for hdr in [false, true] {
+                let bpp = if hdr { 8 } else { 4 };
+                let pitch = tw * bpp + 24;
+                let mut px = vec![0x99; pitch * th];
+                let fp = |v: u8| half::f16::from_f32(v as f32 / 100.0);
+                for (i, p) in bgra.chunks_exact(4).enumerate() {
+                    let d = &mut px[i / tw * pitch + i % tw * bpp..][..bpp];
+                    if hdr {
+                        for (pair, &v) in d.chunks_exact_mut(2).zip([&p[2], &p[1], &p[0], &p[3]]) {
+                            pair.copy_from_slice(&fp(v).to_le_bytes());
+                        }
+                    } else {
+                        d.copy_from_slice(p);
+                    }
+                }
+                let tex = Texture { px: &px, pitch, w: tw, h: th, bpp, hdr };
+                let mut canvas = vec![0x5a; ((ty + h - 1) * stride + tx + w) * 4];
+                let mut expected = canvas.clone();
+                assert!(
+                    copy_part(&tex, quarter, (mw, mh), (fx, fy), (w, h), &mut canvas[1..], stride, (tx, ty)).is_err()
+                );
+                copy_part(&tex, quarter, (mw, mh), (fx, fy), (w, h), &mut canvas, stride, (tx, ty)).unwrap();
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut rgba = expected_rgba(fx + x, fy + y);
+                        if hdr {
+                            for v in &mut rgba[..3] {
+                                *v = hdr_srgb_lut()[fp(*v).to_bits() as usize];
+                            }
+                        }
+                        expected[((ty + y) * stride + tx + x) * 4..][..4].copy_from_slice(&rgba);
+                    }
+                }
+                assert_eq!(canvas, expected, "회전 {quarter}, HDR {hdr}");
+
+                // 두 번째 모니터 쪽은 남겨 두고 첫 모니터만 갱신한다. 64줄 경계 양쪽을 확인한다.
+                let bounds = Rect { x: -60, y: -2, w: mw as i32, h: mh as i32 };
+                let part = Rect { x: bounds.x + fx as i32, y: bounds.y + fy as i32, w: w as i32, h: h as i32 };
+                let region =
+                    Rect { x: part.x - tx as i32, y: part.y - ty as i32, w: stride as i32, h: (ty + h) as i32 };
+                let mut rgb = Canvas::new(vec![0x5a; (ty + h) * stride * 3], CaptureFormat::Rgb24);
+                let first = rgb.clean.clone();
+                rgb.copy_texture(&tex, quarter, bounds, region, part).unwrap();
+                assert!(first.iter().all(|&v| v == 0x5a));
+                let rgba = rgb.format.snapshot(rgb.clean.clone());
+                expected.resize(rgba.len(), 0x5a);
+                for p in expected.chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+                assert_eq!(rgba.as_slice(), expected, "MP4 회전 {quarter}, HDR {hdr}");
+                assert!(rgb.converted.len() <= w * 64 * 4);
+                rgb.clear();
+                assert!(rgb.clean.iter().all(|&v| v == 0));
+            }
+        }
+    }
+
+    #[test]
     fn size_mismatch_is_an_error_not_a_crash() {
+        let large = Rect { x: 0, y: 0, w: 32_768, h: 32_768 };
+        assert!(large.checked_pixels().is_err());
         // 예전에는 세로 모니터에서 가로 방향 이미지를 세로 크기로 읽어 범위를 벗어나 프로그램이 꺼졌다
         let (tw, th, px) = rotated_texture(3, 5, 1);
         let tex = Texture { px: &px, pitch: tw * 4, w: tw, h: th, bpp: 4, hdr: false };

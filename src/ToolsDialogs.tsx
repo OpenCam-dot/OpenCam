@@ -16,6 +16,7 @@ import {
 } from "./api";
 import { Check, Modal, NumField } from "./dialogs";
 import { confirmAsk, promptAsk } from "./ask";
+import { filePreviewModes } from "./videoPreview";
 
 // ---------- 새 빈 이미지/영상 ----------
 
@@ -270,6 +271,52 @@ const MEDIA_MIME: Record<string, string> = {
   png: "image/png",
 };
 
+function FilePreview({ file }: { file: FileEntry }) {
+  const [attempt, setAttempt] = useState(0);
+  const [src, setSrc] = useState<string | null>(null);
+  const mode = filePreviewModes(file.path, file.size)[attempt];
+
+  useEffect(() => {
+    if (!mode) return;
+    let alive = true;
+    let url: string | null = null;
+    // 빠르게 다른 파일을 고르는 동안은 영상 작업을 시작하지 않는다.
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = mode === "frame" ? await api.videoFrame(file.path, 0) : await api.fileBytes(file.path);
+        if (!alive) return;
+        const mime = mode === "frame" ? "image/png" : MEDIA_MIME[extOf(file.path)];
+        url = URL.createObjectURL(new Blob([data], mime ? { type: mime } : undefined));
+        setSrc(url);
+      } catch {
+        if (alive) setAttempt(attempt + 1);
+      }
+    }, 100);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [file.path, mode, attempt]);
+
+  // 웹뷰가 파일은 읽었지만 코덱을 지원하지 않는 경우도 첫 장면으로 전환한다.
+  const failed = () => {
+    setSrc(null);
+    setAttempt(attempt + 1);
+  };
+  if (!mode) {
+    return <div className="scene-empty">{attempt ? "미리보기를 불러올 수 없습니다" : "그림이 너무 커서 미리 볼 수 없습니다"}</div>;
+  }
+  if (!src) return <div className="scene-empty">미리보기 준비 중…</div>;
+  if (mode === "video") return <video src={src} onError={failed} controls muted loop playsInline />;
+  return (
+    <>
+      <img src={src} alt={file.name} onError={failed} />
+      {mode === "frame" && <span className="preview-label">첫 장면</span>}
+    </>
+  );
+}
+
 export function ManageDialog({
   settings,
   onClose,
@@ -282,7 +329,6 @@ export function ManageDialog({
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "date", desc: true });
   const [sel, setSel] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{ url: string; video: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const reload = async () => {
@@ -309,29 +355,6 @@ export function ManageDialog({
     });
     return f;
   }, [files, sort]);
-
-  // 고른 파일 미리보기 (GIF·WebP·APNG·AVIF는 img, MP4·WebM은 video)
-  useEffect(() => {
-    setPreview(null);
-    if (!sel) return;
-    const ext = extOf(sel);
-    const isVideo = ext === "mp4" || ext === "webm";
-    let url: string | null = null;
-    let alive = true;
-    api
-      .fileBytes(sel)
-      .then((buf) => {
-        if (!alive) return;
-        const mime = MEDIA_MIME[ext];
-        url = URL.createObjectURL(new Blob([buf], mime ? { type: mime } : undefined));
-        setPreview({ url, video: isVideo });
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [sel]);
 
   const head = (key: SortKey, label: string) => (
     <th onClick={() => setSort((s) => ({ key, desc: s.key === key ? !s.desc : key !== "name" }))}>
@@ -388,14 +411,10 @@ export function ManageDialog({
           </table>
         </div>
         <div className="manage-preview">
-          {preview ? (
-            preview.video ? (
-              <video src={preview.url} controls muted loop playsInline />
-            ) : (
-              <img src={preview.url} />
-            )
+          {cur ? (
+            <FilePreview key={`${cur.path}:${cur.size}:${cur.modifiedMs}`} file={cur} />
           ) : (
-            <div className="scene-empty">{cur ? "미리보기 없음" : "파일을 고르세요"}</div>
+            <div className="scene-empty">파일을 고르세요</div>
           )}
         </div>
       </div>
@@ -448,11 +467,13 @@ export function ManageDialog({
 
 export function ExportFramesDialog({
   count,
+  busy,
   settings,
   onClose,
   onExport,
 }: {
   count: number;
+  busy: boolean;
   settings: Settings;
   onClose: () => void;
   onExport: (dir: string, prefix: string, format: string, openAfter: boolean) => void;
@@ -461,6 +482,13 @@ export function ExportFramesDialog({
   const [prefix, setPrefix] = useState("frame_%Y%m%d_%H%M%S");
   const [format, setFormat] = useState("png");
   const [openAfter, setOpenAfter] = useState(true);
+  if (busy) {
+    return (
+      <Modal title="프레임 내보내기" onClose={() => {}} cancelOnly>
+        <p role="status">이미지 {count}장을 내보내는 중…</p>
+      </Modal>
+    );
+  }
   return (
     <Modal title="프레임 내보내기" onClose={onClose} okText="내보내기" okDisabled={!dir} onOk={() => onExport(dir, prefix, format, openAfter)} wide>
       <p className="hint">{count}장을 이미지 파일로 저장합니다 (이름_0001, 이름_0002 …).</p>

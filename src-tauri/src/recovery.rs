@@ -113,7 +113,7 @@ fn has_room(free: Option<u64>, pending: u64, min_free: u64) -> bool {
 
 /// dir에 frames를 저장하고도 디스크 공간이 min_free 넘게 남는가
 pub fn room_for(dir: &Path, frames: &[Frame], min_free: u64) -> bool {
-    has_room(free_space(dir), pending_bytes(dir, frames), min_free)
+    has_room(crate::storage::free_space(dir), pending_bytes(dir, frames), min_free)
 }
 
 /// 새 픽셀 파일과 목록 파일을 쓴다. 새로 쓴(또는 쓰다 만) 파일 경로는 written에 모은다.
@@ -290,20 +290,6 @@ pub fn first_frame(dir: &Path) -> Result<Frame> {
 
 fn read_manifest(dir: &Path) -> Result<Manifest> {
     Ok(serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?)?)
-}
-
-/// 남은 디스크 공간 (바이트). 알 수 없으면 None
-pub fn free_space(dir: &Path) -> Option<u64> {
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows::core::HSTRING;
-    // 아직 없는 폴더면 있는 상위 폴더로 잰다
-    let mut p = dir;
-    while !p.exists() {
-        p = p.parent()?;
-    }
-    let mut free = 0u64;
-    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(p.as_os_str()), Some(&mut free), None, None) }.ok()?;
-    Some(free)
 }
 
 #[cfg(test)]

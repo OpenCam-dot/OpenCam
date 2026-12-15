@@ -558,6 +558,15 @@ impl Project {
     }
 
     fn apply_plain_filters_dedup(&mut self, idx: &[usize], plain: &[Filter]) {
+        self.map_unique(idx, tag::FILTER, |px, w, h| {
+            for f in plain {
+                effects::apply_filter(px, w, h, f);
+            }
+        });
+    }
+
+    /// 시각과 무관한 효과는 같은 원본 픽셀마다 한 번만 계산한다. 되돌리기 지점은 호출자가 만든다.
+    fn map_unique(&mut self, idx: &[usize], tag: u8, apply: impl Fn(&mut [u8], u32, u32) + Sync) {
         let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
         for &i in idx {
             let fr = &self.frames[i];
@@ -569,9 +578,7 @@ impl Project {
             .map(|&(key, fr)| {
                 let before = fr.rgba();
                 let mut px = before.clone();
-                for f in plain {
-                    effects::apply_filter(&mut px, fr.width, fr.height, f);
-                }
+                apply(&mut px, fr.width, fr.height);
                 let res = (px != before).then(|| fr.with_pixels(fr.width, fr.height, &px));
                 (key, res)
             })
@@ -579,7 +586,7 @@ impl Project {
         for &i in idx {
             let fr = &self.frames[i];
             if let Some(changed) = out.get(&fr.packed_key()).and_then(|o| o.as_ref()) {
-                self.frames[i] = fr.share_pixels_from(changed).tagged(tag::FILTER);
+                self.frames[i] = fr.share_pixels_from(changed).tagged(tag);
             }
         }
     }
@@ -697,22 +704,40 @@ impl Project {
     /// tag는 효과 기록에 남길 종류 (그리기 `tag::DRAW`, 텍스트·이미지 `tag::INSERT`)
     pub fn overlays(&mut self, sel: &[usize], ovs: &[Overlay], tag: u8) {
         let idx = self.span(sel);
-        self.map_timed(&idx, tag, |px, w, h, tm, total| {
-            for ov in ovs {
+        if idx.is_empty() || ovs.is_empty() {
+            return;
+        }
+        let layers: Vec<_> = ovs.iter().map(Overlay::prepare).filter(|layer| layer.visible()).collect();
+        if layers.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let draw = |px: &mut [u8], w, h, tm, total| {
+            for ov in &layers {
                 ov.draw(px, w, h, tm, total);
             }
-        });
+        };
+        if layers.iter().all(|layer| layer.is_static()) {
+            self.map_unique(&idx, tag, |px, w, h| draw(px, w, h, 0.0, 0.0));
+        } else {
+            self.map_timed_now(&idx, tag, draw);
+        }
     }
 
-    fn map_all(&mut self, f: impl Fn(u32, u32, Vec<u8>) -> (u32, u32, Vec<u8>) + Sync) {
+    fn map_all(&mut self, target: Option<(u32, u32)>, f: impl Fn(u32, u32, Vec<u8>) -> (u32, u32, Vec<u8>) + Sync) {
         self.checkpoint();
         let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
         for fr in &self.frames {
             uniq.entry(fr.packed_key()).or_insert(fr);
         }
         let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
-        let done: std::collections::HashMap<usize, Frame> =
-            reps.par_iter().map(|&(k, fr)| (k, fr.map_pixels(&f))).collect();
+        let original = self.frames.first().map(|fr| (fr.width, fr.height));
+        let bytes = original.into_iter().chain(target).filter_map(|(w, h)| crate::frame::rgba_len(w, h)).max().unwrap_or(0);
+        let done: std::collections::HashMap<usize, Frame> = reps
+            .par_iter()
+            .with_min_len(crate::frame::min_chunk_len(reps.len(), bytes))
+            .map(|&(k, fr)| (k, fr.map_pixels(&f)))
+            .collect();
         self.frames = self.frames.iter().map(|fr| fr.share_pixels_from(&done[&fr.packed_key()])).collect();
     }
 
@@ -725,7 +750,7 @@ impl Project {
         let y = y.min(fh.saturating_sub(1));
         let w = w.clamp(1, fw - x);
         let h = h.clamp(1, fh - y);
-        self.map_all(move |sw, _sh, px| {
+        self.map_all(None, move |sw, _sh, px| {
             let mut out = vec![0u8; (w * h * 4) as usize];
             for row in 0..h {
                 let src = (((y + row) * sw + x) * 4) as usize;
@@ -746,13 +771,12 @@ impl Project {
                 let px = f.rgba();
                 let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
                 for y in 0..h {
-                    for x in 0..w {
-                        if px[((y * w + x) * 4 + 3) as usize] != 0 {
-                            x0 = x0.min(x);
-                            y0 = y0.min(y);
-                            x1 = x1.max(x);
-                            y1 = y1.max(y);
-                        }
+                    let start = y as usize * w as usize * 4;
+                    if let Some((left, right)) = crate::simd::visible_span(&px[start..][..w as usize * 4]) {
+                        x0 = x0.min(left as u32);
+                        y0 = y0.min(y);
+                        x1 = x1.max(right as u32);
+                        y1 = y1.max(y);
                     }
                 }
                 (x1 >= x0 && y1 >= y0).then_some((x0, y0, x1, y1))
@@ -763,7 +787,7 @@ impl Project {
 
     pub fn resize(&mut self, w: u32, h: u32, smooth: bool) {
         let (w, h) = (w.max(1), h.max(1));
-        self.map_all(move |sw, sh, px| (w, h, resize_rgba(sw, sh, &px, w, h, smooth)));
+        self.map_all(Some((w, h)), move |sw, sh, px| (w, h, resize_rgba(sw, sh, &px, w, h, smooth)));
     }
 
     /// 2·3·4배 초해상도 (학습된 ESPCN 모델, `superres.rs`)
@@ -831,7 +855,7 @@ impl Project {
     }
 
     pub fn rotate(&mut self, r: Rotate) {
-        self.map_all(move |w, h, px| rotate_rgba(w, h, &px, r));
+        self.map_all(None, move |w, h, px| rotate_rgba(w, h, &px, r));
     }
 
     /// 크기 변경과 회전을 한 번에 수행해 되돌리기도 한 단계로 남긴다.
@@ -840,7 +864,7 @@ impl Project {
             return;
         }
         let target = w.zip(h).map(|(tw, th)| (tw.max(1), th.max(1)));
-        self.map_all(move |sw, sh, px| {
+        self.map_all(target, move |sw, sh, px| {
             let (cw, ch, mut cur) = match target {
                 Some((tw, th)) => (tw, th, resize_rgba(sw, sh, &px, tw, th, smooth)),
                 None => (sw, sh, px),
@@ -859,16 +883,18 @@ pub fn change_ratio(a: &[u8], b: &[u8], w: u32, h: u32) -> f32 {
         return 1.0;
     }
     let step = ((w as f64 * h as f64 / 40_000.0).sqrt() as u32).max(1);
-    let (mut changed, mut total) = (0u32, 0u32);
-    for y in (0..h).step_by(step as usize) {
-        for x in (0..w).step_by(step as usize) {
-            let i = ((y * w + x) * 4) as usize;
-            total += 1;
-            // 비슷한 프레임 판정과 같은 허용치(20)
-            if (0..4).any(|k| (a[i + k] as i32 - b[i + k] as i32).abs() > 20) {
-                changed += 1;
-            }
-        }
+    if step == 1 {
+        // 모든 픽셀을 볼 때는 네 채널 각각만 비교한다. 차이 합은 1020을 넘을 수 없다.
+        let n = w as usize * h as usize;
+        let changed = crate::simd::changed_pixels(&a[..n * 4], &b[..n * 4], 20, 1020, usize::MAX);
+        return changed as f32 / n.max(1) as f32;
+    }
+    let mut changed = 0;
+    let pitch = w as usize * 4;
+    let total = w.div_ceil(step) * h.div_ceil(step);
+    for y in (0..h as usize).step_by(step as usize) {
+        let range = y * pitch..(y + 1) * pitch;
+        changed += crate::simd::sampled_changes(&a[range.clone()], &b[range], step as usize);
     }
     changed as f32 / total.max(1) as f32
 }
@@ -879,23 +905,13 @@ pub fn is_similar(a: &[u8], b: &[u8], w: u32, h: u32, ratio: f32, t: i32) -> boo
         return false;
     }
     if ratio <= 0.0 {
-        return a == b;
+        return crate::simd::equal(a, b);
     }
-    let limit = ((w * h) as f32 * ratio) as u32;
-    let mut changed = 0u32;
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-        let d0 = (pa[0] as i32 - pb[0] as i32).abs();
-        let d1 = (pa[1] as i32 - pb[1] as i32).abs();
-        let d2 = (pa[2] as i32 - pb[2] as i32).abs();
-        let d3 = (pa[3] as i32 - pb[3] as i32).abs();
-        if d0 > t || d1 > t || d2 > t || d3 > t || d0 + d1 + d2 + d3 > t * 2 {
-            changed += 1;
-            if changed > limit {
-                return false;
-            }
-        }
+    let limit = ((w * h) as f32 * ratio) as u32 as usize;
+    if t < 0 {
+        return a.len() / 4 <= limit;
     }
-    true
+    crate::simd::changed_pixels(a, b, t.min(255) as u8, t.saturating_mul(2), limit) <= limit
 }
 
 /// 기준 프레임과 비교해 비슷한 프레임들의 번호를 돌려준다
@@ -906,17 +922,32 @@ pub fn find_similar(
     tolerance: u32,
     time_limit_ms: Option<u32>,
 ) -> Vec<usize> {
+    find_similar_until(frames, sel, similarity_pct, tolerance, time_limit_ms, || false).unwrap()
+}
+
+/// 저장 준비 중 취소하면 그때까지 비교한 결과도 쓰지 않는다.
+pub fn find_similar_until(
+    frames: &[Frame],
+    sel: &[usize],
+    similarity_pct: u32,
+    tolerance: u32,
+    time_limit_ms: Option<u32>,
+    stop: impl Fn() -> bool,
+) -> Option<Vec<usize>> {
     let ratio = similarity_pct.min(50) as f32 / 100.0;
     let t = tolerance.min(30) as i32;
     let mut drop = vec![];
     let Some(&first) = sel.first() else {
-        return drop;
+        return Some(drop);
     };
     let mut anchor = frames[first].rgba();
     let mut anchor_size = (frames[first].width, frames[first].height);
     // 합친 시간은 u32를 넘을 수 있어 u64로 센다
     let mut merged = u64::from(frames[first].delay_ms);
     for &i in &sel[1..] {
+        if stop() {
+            return None;
+        }
         let f = &frames[i];
         let px = f.rgba();
         let similar = (f.width, f.height) == anchor_size && is_similar(&anchor, &px, f.width, f.height, ratio, t);
@@ -930,15 +961,28 @@ pub fn find_similar(
             merged = u64::from(f.delay_ms);
         }
     }
-    drop
+    Some(drop)
 }
 
 pub fn resize_rgba(sw: u32, sh: u32, px: &[u8], w: u32, h: u32, smooth: bool) -> Vec<u8> {
-    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image};
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
+    };
     if (sw, sh) == (w, h) {
         return px.to_vec();
     }
-    let src = Image::from_vec_u8(sw, sh, px.to_vec(), PixelType::U8x4).expect("bad source image");
+    if !smooth && let Some(out) = crate::simd::reduce_pixels(px, (sw, sh), (w, h)) {
+        return out;
+    }
+    // 부드럽게 바꿀 때는 세로부터 계산해 원본 폭 × 새 높이만큼 중간 그림을 만든다.
+    // 아주 넓은 그림을 세로로 길게 늘릴 때는 가로부터 줄여 이 중간 그림을 피한다.
+    if smooth && sw > w && sh < h && crate::frame::import_rgba_len(sw, h).is_none() {
+        let narrow = resize_rgba(sw, sh, px, w, sh, true);
+        return resize_rgba(w, sh, &narrow, w, h, true);
+    }
+    // 크기 변경은 원본을 읽기만 하므로 한 장을 통째로 복사할 필요가 없다.
+    let src = ImageRef::new(sw, sh, px, PixelType::U8x4).expect("bad source image");
     let mut dst = Image::new(w, h, PixelType::U8x4);
     let alg = if smooth { ResizeAlg::Convolution(FilterType::Lanczos3) } else { ResizeAlg::Nearest };
     Resizer::new().resize(&src, &mut dst, &ResizeOptions::new().resize_alg(alg)).expect("resize failed");
@@ -951,18 +995,23 @@ pub fn rotate_rgba(w: u32, h: u32, px: &[u8], r: Rotate) -> (u32, u32, Vec<u8>) 
         _ => (w, h),
     };
     let mut out = vec![0u8; px.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (nx, ny) = match r {
-                Rotate::Right => (h - 1 - y, x),
-                Rotate::Left => (y, w - 1 - x),
-                Rotate::Half => (w - 1 - x, h - 1 - y),
-                Rotate::FlipH => (w - 1 - x, y),
-                Rotate::FlipV => (x, h - 1 - y),
-            };
-            let s = ((y * w + x) * 4) as usize;
-            let d = ((ny * nw + nx) * 4) as usize;
-            out[d..d + 4].copy_from_slice(&px[s..s + 4]);
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 {
+        return (nw, nh, out);
+    }
+    match r {
+        Rotate::Right => crate::simd::transpose(px, &mut out, w, h, true, false),
+        Rotate::Left => crate::simd::transpose(px, &mut out, w, h, false, true),
+        Rotate::Half => crate::simd::reverse(px, &mut out),
+        Rotate::FlipH => {
+            for (s, d) in px.chunks_exact(w * 4).zip(out.chunks_exact_mut(w * 4)) {
+                crate::simd::reverse(s, d);
+            }
+        }
+        Rotate::FlipV => {
+            for (s, d) in px.chunks_exact(w * 4).rev().zip(out.chunks_exact_mut(w * 4)) {
+                d.copy_from_slice(s);
+            }
         }
     }
     (nw, nh, out)
@@ -1120,6 +1169,20 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_similar_frames_discards_partial_results() {
+        let frames = vec![solid(2, 2, 7, 60); 10];
+        let sel: Vec<usize> = (0..frames.len()).collect();
+        let checked = std::cell::Cell::new(0);
+        let result = find_similar_until(&frames, &sel, 0, 0, None, || {
+            checked.set(checked.get() + 1);
+            checked.get() == 3
+        });
+        assert!(result.is_none());
+        assert_eq!(checked.get(), 3);
+        assert_eq!(find_similar(&frames, &sel, 0, 0, None), sel[1..]);
+    }
+
+    #[test]
     fn similar_frames_with_long_total_time() {
         // 같은 그림 600초 7200장. 합친 시간이 u32를 넘어도 비슷한 프레임 찾기가 멈추지 않는다
         let base = solid(1, 1, 5, 600_000);
@@ -1235,6 +1298,51 @@ mod tests {
         assert_eq!(p.append(vec![]), None);
         assert_eq!(order(&p), vec![1, 2]);
         assert!(p.can_redo());
+    }
+
+    #[test]
+    fn static_overlays_share_pixels_but_keep_each_frames_history_and_timing() {
+        let mut p = Project { undo_enabled: true, ..Default::default() };
+        let frame = solid(24, 3, 0, 10);
+        p.load(vec![frame.clone(), frame.duplicate().tagged(tag::FILTER), frame.duplicate().with_delay(30)]);
+        let layer = |rgba: [u8; 4]| Overlay {
+            rgba: rgba.repeat(20),
+            w: 20,
+            h: 1,
+            x: 0.0,
+            y: 1.0,
+            anim_in: effects::Anim::None,
+            anim_out: effects::Anim::None,
+            in_ms: 300.0,
+            out_ms: 300.0,
+        };
+        p.overlays(&[1, 2], &[layer([255, 0, 0, 255]), layer([0, 0, 255, 128])], tag::INSERT);
+        assert_eq!(p.frames[0].id, frame.id);
+        assert_eq!(p.frames[1].pixels_id(), p.frames[2].pixels_id());
+        assert_ne!(p.frames[1].id, p.frames[2].id);
+        assert_eq!(p.frames[1].tags, tag::FILTER | tag::INSERT);
+        assert_eq!(p.frames[2].tags, tag::INSERT);
+        assert_eq!((p.frames[1].delay_ms, p.frames[2].delay_ms), (10, 30));
+        assert_eq!(&p.frames[1].rgba()[96..100], &[127, 0, 128, 255]);
+        assert!(p.undo() && !p.can_undo());
+        assert!(p.frames.iter().all(|f| f.pixels_id() == frame.pixels_id()));
+        let revision = p.revision;
+        // 지우개로 모두 지운 그림을 적용해도 방금 되돌린 편집을 다시 실행할 수 있어야 한다.
+        p.overlays(&[], &[layer([255, 212, 5, 0])], tag::DRAW);
+        assert_eq!(p.revision, revision);
+        assert!(!p.can_undo() && p.can_redo());
+        assert!(p.redo());
+        let ids: Vec<_> = p.frames.iter().map(|f| f.id).collect();
+        p.overlays(&[], &[layer([255, 212, 5, 0])], tag::DRAW);
+        assert_eq!(ids, p.frames.iter().map(|f| f.id).collect::<Vec<_>>());
+
+        // 같은 원본이라도 등장 효과가 있으면 구간 안의 시각에 따라 따로 그린다.
+        let mut fade = layer([0, 255, 0, 255]);
+        fade.anim_in = effects::Anim::Fade;
+        fade.in_ms = 40.0;
+        p.overlays(&[1, 2], &[fade], tag::INSERT);
+        assert_eq!(p.frames[1].rgba()[97], 32);
+        assert_eq!(p.frames[2].rgba()[97], 159);
     }
 
     #[test]
@@ -1385,6 +1493,14 @@ mod tests {
         p.crop(1, 0, 2, 2);
         assert_eq!((p.frames[0].width, p.frames[0].height), (2, 2));
         assert_eq!(p.frames[0].rgba()[0], 1);
+    }
+
+    #[test]
+    fn stretching_a_wide_strip_does_not_need_a_giant_intermediate_image() {
+        let px = [72, 89, 185, 255].repeat(16_384);
+        let out = resize_rgba(16_384, 1, &px, 32, 16_384, true);
+        assert_eq!(out.len(), 32 * 16_384 * 4);
+        assert!(out.as_chunks::<4>().0.iter().all(|&p| p == [72, 89, 185, 255]));
     }
 
     #[test]

@@ -9,7 +9,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import { Icon, IconAdjustmentsHorizontal, IconPencil, IconTransitionRight, IconTypography, IconZoomInArea } from "@tabler/icons-react";
 import { FrameInfo, frameUrl } from "./api";
 import { TimelineContext } from "./Panel";
-import { Band, BandEdge, dragBand, EffectKey, effectRows, prefixMs, runs, spanLabel } from "./timeline";
+import { Band, BandEdge, dragBand, EffectKey, effectRows, frameStarts, runs, spanLabel } from "./timeline";
 
 export type ThumbSize = "small" | "medium" | "large";
 /** 썸네일 칸 크기(px). w는 간격 8px을 뺀 칸 너비. 작게면 한 화면에 보통의 약 1.5배가 들어간다 */
@@ -60,7 +60,7 @@ export default function FrameStrip({ frames, current, sel, onSelect, threeDigit,
   const selected = useMemo(() => new Set(sel), [sel]);
   // 프레임마다 시작 시각(ms): 썸네일 시간·기록 띠 길이를 매번 더하지 않게 한 번만 만든다
   const { delays } = useContext(TimelineContext);
-  const startMs = useMemo(() => prefixMs(delays), [delays]);
+  const startMs = useMemo(() => frameStarts(delays), [delays]);
 
   // 프레임 한 장의 폭(px). 가장 넓으면 칸 하나, 가장 좁으면 모든 프레임이 한 화면에 들어가는 폭
   const [unitWant, setUnitWant] = useState(ITEM);

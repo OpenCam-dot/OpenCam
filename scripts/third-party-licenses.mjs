@@ -40,7 +40,8 @@ function rustPackages() {
       queue.push(dep.pkg);
     }
   }
-  return [...seen].map((id) => {
+  // opencam-media는 본체 소스다. 연결한 영상 도구는 media/NOTICES.txt에 따로 고지한다.
+  return [...seen].filter((id) => pkgs.get(id).name !== "opencam-media").map((id) => {
     const p = pkgs.get(id);
     let texts = licenseTexts(dirname(p.manifest_path));
     // 배포본에 라이선스 파일이 빠진 crate는 원래 저장소에서 받아 둔 scripts/licenses/<이름>.txt를 쓴다

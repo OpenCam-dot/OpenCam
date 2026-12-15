@@ -1,0 +1,30 @@
+{
+  "mingw-w64": [
+    "https://codeload.github.com/mingw-w64/mingw-w64/tar.gz/44440eafbd82db5accf0d0adb7ae07caf405a816",
+    "6ed451192b8333e2c806fbe13e90f715388f6f0d718ab988c5e6ef4dc0ffc69b"
+  ],
+  "libx264": [
+    "https://repo.msys2.org/mingw/sources/mingw-w64-x264-0.165.r3222.b35605a-3.src.tar.zst",
+    "6a4d3620201074edec84681aeb25ffa1eceaa9451f7347ca1448f532634eed55"
+  ],
+  "libvpx": [
+    "https://repo.msys2.org/mingw/sources/mingw-w64-libvpx-1.17.0-1.src.tar.zst",
+    "7b322fffe50501d26bbbb489135e5001f6096da2529ad992c712c00c94bb38dd"
+  ],
+  "aom": [
+    "https://repo.msys2.org/mingw/sources/mingw-w64-aom-3.15.3-1.src.tar.zst",
+    "a5f213d508c47c0bf0ccd013fd338614d69e8c7610e54d2e06e616ecb340d1c8"
+  ],
+  "zlib": [
+    "https://repo.msys2.org/mingw/sources/mingw-w64-zlib-1.4-3.src.tar.zst",
+    "eb1622b2b3d51f1f9e9ad763a681338730a2a2b8c1adafdd4f3a5bd5388dca65"
+  ],
+  "libvpl": [
+    "https://repo.msys2.org/mingw/sources/mingw-w64-libvpl-2.17.0-1.src.tar.zst",
+    "4bd392447f4a5f986462cfc412ab7ace3dfaa980e53b41f35d08c44b8b31cc9d"
+  ],
+  "ffnvcodec-headers": [
+    "https://repo.msys2.org/mingw/sources/mingw-w64-ffnvcodec-headers-13.0.19.0-1.src.tar.zst",
+    "bbfe8b4bab915e862b6ea6f8a5a43e9d6a95348fc5a4efc71ffece5b349673ee"
+  ]
+}

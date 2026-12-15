@@ -1,0 +1,5 @@
+media/*.sh text eol=lf
+media/*.mk text eol=lf
+media/*.h text eol=lf
+media/*.json text eol=lf
+media/*.py text eol=lf

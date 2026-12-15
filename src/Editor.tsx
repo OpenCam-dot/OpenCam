@@ -72,7 +72,7 @@ import { alertAsk, AskHost, confirmAsk } from "./ask";
 import { SidePanelTarget } from "./SidePanel";
 import { ModalInPanel } from "./dialogs";
 import { bandSelect, DirtyReport, FrameContext, TimelineContext, TimelineCtx } from "./Panel";
-import { Band, prefixMs, range } from "./timeline";
+import { Band, frameStarts, range } from "./timeline";
 import { checkForUpdate } from "./updater";
 
 type Dialog = null | "reduce" | "resize" | "delay" | "cut" | "save" | "settings" | "transition" | "summary" | "upscale" | "newBlank" | "collage" | "manage" | "exportFrames";
@@ -169,7 +169,7 @@ export default function Editor() {
 
   const frames = view.frames;
   const cur = frames[Math.min(current, frames.length - 1)];
-  const startMs = useMemo(() => prefixMs(frames.map((f) => f.delayMs)), [frames]);
+  const startMs = useMemo(() => frameStarts(frames.map((f) => f.delayMs)), [frames]);
   const total = startMs[frames.length] ?? 0;
   const curStart = startMs[Math.min(current, frames.length)] ?? 0;
 
@@ -588,14 +588,14 @@ export default function Editor() {
     else if (v === "saveImage")
       (async () => {
         const name = `frame_${String(current + 1).padStart(4, "0")}.png`;
-        const path = await api.pickSaveFile(`${settings?.outputDir ?? ""}\\${name}`, [
+        const chosen = await api.pickSaveFile(`${settings?.outputDir ?? ""}\\${name}`, [
           ["PNG", ["png"]],
           ["JPG", ["jpg"]],
           ["WebP", ["webp"]],
           ["BMP", ["bmp"]],
         ]);
-        if (!path) return;
-        await api.saveFrameImage(current, path);
+        if (!chosen) return;
+        await api.saveFrameImage(current, chosen);
         showToast("이미지로 저장했습니다");
       })().catch((e) => showToast(errText(e)));
   };
@@ -1289,18 +1289,27 @@ export default function Editor() {
       {dialog === "exportFrames" && settings && (
         <ExportFramesDialog
           count={target.length}
+          busy={busy}
           settings={settings}
           onClose={() => setDialog(null)}
           onExport={async (dir, prefix, format, openAfter) => {
-            setDialog(null);
+            if (busy) return;
             setBusy(true);
             setBusyText("이미지 내보내는 중…");
             try {
-              const n = await api.exportFrames(target, dir, prefix, format);
+              let n = await api.exportFrames(target, dir, prefix, format);
+              if (typeof n !== "number") {
+                const count = Object.keys(n.conflicts).length;
+                if (!(await confirmAsk(`같은 이름의 파일이 ${count}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
+                n = await api.exportFrames(target, dir, n.prefix, format, n.conflicts);
+              }
+              if (typeof n !== "number") return;
+              setDialog(null);
               showToast(`${n}장을 내보냈습니다`);
               if (openAfter) await api.revealFile(dir);
             } catch (e) {
-              showToast(errText(e));
+              // 원본을 복원할 수 없을 때 안내하는 폴더를 읽고 복사할 수 있게 한다.
+              await alertAsk(errText(e));
             } finally {
               setBusy(false);
               setBusyText("처리 중…");

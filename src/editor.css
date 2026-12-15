@@ -979,6 +979,30 @@ input[type="range"] {
   width: min(680px, calc(100vw - 32px));
 }
 
+.license-modal .row input {
+  flex: 1;
+  min-width: 110px;
+}
+
+.license-modal pre {
+  box-sizing: border-box;
+  height: min(540px, calc(100vh - 230px));
+  min-height: 120px;
+  margin: 4px 0 0;
+  padding: 14px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: 13px/1.55 Consolas, "Malgun Gothic", monospace;
+}
+
+.license-modal .modal-foot {
+  margin-top: 4px;
+}
+
 .modal h2 {
   margin: 0 0 12px;
   font-size: 16px;
@@ -1159,11 +1183,6 @@ input[type="range"] {
 
 .pane-nav button.on small {
   color: var(--accent);
-}
-
-.pane-nav small.need,
-.pane-nav button.on small.need {
-  color: var(--warn);
 }
 
 .pane-right {
@@ -2073,6 +2092,7 @@ input[type="range"]:focus-visible {
 }
 
 .manage-preview {
+  position: relative;
   flex: 2;
   display: flex;
   align-items: center;
@@ -2087,6 +2107,17 @@ input[type="range"]:focus-visible {
 .manage-preview video {
   max-width: 100%;
   max-height: 100%;
+}
+
+.manage-preview .preview-label {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  color: white;
+  background: rgba(0, 0, 0, 0.7);
+  font-size: 12px;
 }
 
 /* 확인·입력 창은 다른 대화상자보다 위에 */

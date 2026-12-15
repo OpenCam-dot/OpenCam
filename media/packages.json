@@ -1,0 +1,50 @@
+{
+  "ffmpeg": [
+    "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+    "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+  ],
+  "llvm": [
+    "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip",
+    "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158"
+  ],
+  "make": [
+    "https://repo.msys2.org/msys/x86_64/make-4.4.1-3-x86_64.pkg.tar.zst",
+    "af0bdba17f06fe037f0194069adaa31a8fe45f1a11381501896aea1fae37bd5d"
+  ],
+  "nasm": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-nasm-3.02-1-any.pkg.tar.zst",
+    "b338c604ae255797647cf3996da8de5fc9483f452a457a3a2ac0433c1661961e"
+  ],
+  "pkgconf": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-pkgconf-1~3.0.11-2-any.pkg.tar.zst",
+    "5af8f32b46238361d56a9415ca12ef0c3bf8ecdadd42b3da7780deab5d9465e2"
+  ],
+  "libx264": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libx264-0.165.r3222.b35605a-3-any.pkg.tar.zst",
+    "e9bfb39b61bfa25833f904e467d5661ed83a575271ef7353061be914330500f6"
+  ],
+  "aom": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-aom-3.15.3-1-any.pkg.tar.zst",
+    "373814c274d05e8d33981f0d1511249a86b659b4ed5529d332f4123c38f736e3"
+  ],
+  "libvpx": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libvpx-1.17.0-1-any.pkg.tar.zst",
+    "c03c249976710057699dd124fa27f4668df87029b06f73487555f47a4353486a"
+  ],
+  "zlib": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+    "7aa94952f051c8fc18af1d0eb893f29935fba83fc9f1a5dc7714e77ad64dac0d"
+  ],
+  "ffnvcodec-headers": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-ffnvcodec-headers-13.0.19.0-1-any.pkg.tar.zst",
+    "03d424a3d9c500666ca8b4001247529aa2f92b468b3c43ad4c30552094cc519c"
+  ],
+  "amf-headers": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-amf-headers-1.5.3-1-any.pkg.tar.zst",
+    "830c8336fb5b5bd7eb3da4edf5c47be7894def0a53b69cd177f5ecd191940767"
+  ],
+  "libvpl": [
+    "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libvpl-2.17.0-1-any.pkg.tar.zst",
+    "84c72b0656b40eee125198c1763208c2f21e833a603458b9031a99533f13da69"
+  ]
+}

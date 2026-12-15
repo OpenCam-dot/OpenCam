@@ -34,8 +34,6 @@ export interface Settings {
   leftClickColor: number;
   rightClickColor: number;
   skipSameFrame: boolean;
-  maxRecSec: number;
-  recNoTimeLimit: boolean;
   recGlobalSnapshotHotkey: boolean;
   useMagnifier: boolean;
   useSemiTransparency: boolean;
@@ -48,13 +46,15 @@ export interface Settings {
   hotkeyRecord: string;
   hotkeyPause: string;
   hotkeyCtrlPrtsc: boolean;
+  autoEditMemory: boolean;
   maxEditMemoryMb: number;
   recDirectSave: boolean;
+  mp4Gpu: boolean;
+  recDirectOnly: boolean;
   recDirectSaveAudio: boolean;
   recDirectSaveQuality: number;
   recDirectSaveOpenFolder: boolean;
   recDirectSaveDropFrames: boolean;
-  recDirectSaveNoTimeLimit: boolean;
   recCountdownSec: number;
 
   enableUndo: boolean;
@@ -116,12 +116,19 @@ export interface Settings {
   reduceKeepSpeed: boolean;
 }
 
+export interface SpaceWarning {
+  urgent: boolean;
+  message: string;
+}
+
 export interface RecStatus {
   recording: boolean;
   paused: boolean;
   frames: number;
   elapsedMs: number;
+  timerMs: number | null;
   memoryMb: number;
+  spaceWarning: SpaceWarning | null;
   stopReason: string | null;
 }
 
@@ -384,6 +391,10 @@ export type EditOp =
   | { op: "summarize"; options: SummaryOptions }
   | { op: "upscale"; factor: number };
 
+/** 덮어쓰기를 확인한 파일의 경로와 상태. 상태 값은 Rust에 그대로 돌려준다. */
+export type Overwrites = Record<string, string>;
+type SaveChoice = [path: string, version: string | null];
+
 export const api = {
   /** 녹화 틀 창에 구멍을 뚫는다. keep: 창에서 남길 부분(툴바·틀) */
   setHole: (r: Rect, keep: Rect[], above: Rect[] = []) => invoke<void>("set_hole", { ...r, keep, above }),
@@ -401,10 +412,11 @@ export const api = {
   captureWindowBounds: (id: string, pid: number) => invoke<{ rect: Rect; activated: boolean }>("capture_window_bounds", { id, pid }),
   beginAreaSelection: () => invoke<void>("begin_area_selection"),
   finishAreaSelection: (rect: Rect | null) => invoke<void>("finish_area_selection", { rect }),
-  recStart: () => invoke<void>("rec_start"),
+  recStart: (timerSec: number | null) => invoke<void>("rec_start", { timerSec }),
   recStop: () => invoke<void>("rec_stop"),
   recPause: () => invoke<boolean>("rec_pause"),
   recStatus: () => invoke<RecStatus | null>("rec_status"),
+  recSpaceWarning: () => invoke<SpaceWarning | null>("rec_space_warning"),
   recSaveImage: () => invoke<string>("rec_save_image"),
   recSnapshotGlobalActive: () => invoke<boolean>("rec_snapshot_global_active"),
   showRecorder: () => invoke<void>("show_recorder"),
@@ -414,24 +426,24 @@ export const api = {
   recoveryOpen: (id: string) => invoke<ProjectView>("recovery_open", { id }),
   recoveryDiscard: (id: string) => invoke<void>("recovery_discard", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
+  autoEditMemoryMb: () => invoke<number>("auto_edit_memory_mb"),
   setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
   projectView: () => invoke<ProjectView>("project_view"),
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),
   trimBounds: () => invoke<[number, number, number, number] | null>("trim_bounds"),
   defaultSavePath: (ext: string) => invoke<string>("default_save_path", { ext }),
-  pickSavePath: (current: string, ext: string) => invoke<string | null>("pick_save_path", { current, ext }),
+  pickSavePath: (current: string, ext: string) => invoke<SaveChoice | null>("pick_save_path", { current, ext }),
   pickFolder: (current: string) => invoke<string | null>("pick_folder", { current }),
   // fmt: 이번 저장에만 쓰는 설정 값(저장 창의 형식별 옵션). 설정 파일은 바꾸지 않는다.
-  exportConflicts: (opts: ExportOptions, path: string, fmt?: Partial<Settings>) =>
-    invoke<string[]>("export_conflicts", { opts, path, fmt }),
-  exportProject: (opts: ExportOptions, path: string, fmt?: Partial<Settings>) =>
-    invoke<ExportResult>("export_project", { opts, path, fmt }),
-  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt?: Partial<Settings>) =>
-    invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt }),
-  estimateSize: (opts: ExportOptions, fmt?: Partial<Settings>) => invoke<number>("estimate_size", { opts, fmt }),
-  /** 진행 중인 저장을 멈춘다 */
-  cancelExport: () => invoke<void>("cancel_export"),
-  hasFfmpeg: () => invoke<boolean>("has_ffmpeg"),
+  exportConflicts: (opts: ExportOptions, path: string, fmt: Partial<Settings>, jobId: number) =>
+    invoke<Overwrites>("export_conflicts", { opts, path, fmt, jobId }),
+  exportProject: (opts: ExportOptions, path: string, fmt: Partial<Settings>, confirmed: Overwrites, jobId: number) =>
+    invoke<ExportResult>("export_project", { opts, path, fmt, confirmed, jobId }),
+  exportProjectFit: (opts: ExportOptions, fit: FitOptions, path: string, fmt: Partial<Settings>, confirmed: Overwrites, jobId: number) =>
+    invoke<ExportResult>("export_project_fit", { opts, fit, path, fmt, confirmed, jobId }),
+  estimateSize: (opts: ExportOptions, fmt: Partial<Settings>, jobId: number) => invoke<number>("estimate_size", { opts, fmt, jobId }),
+  /** 이 번호로 시작한 예상 크기 계산이나 저장만 멈춘다 */
+  cancelExport: (jobId: number) => invoke<void>("cancel_export", { jobId }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
   /** 필터를 적용한 미리보기 PNG */
@@ -472,13 +484,15 @@ export const api = {
   fileBytes: (path: string) => invoke<ArrayBuffer>("file_bytes", { path }),
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
-  saveFrameImage: (index: number, path: string) => invoke<void>("save_frame_image", { index, path }),
-  exportFrames: (indices: number[], dir: string, prefix: string, format: string) =>
-    invoke<number>("export_frames", { indices, dir, prefix, format }),
-  pickSaveFile: (current: string, filters: FileFilter[]) => invoke<string | null>("pick_save_file", { current, filters }),
+  saveFrameImage: (index: number, [path, version]: SaveChoice) => invoke<void>("save_frame_image", { index, path, version }),
+  exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: Overwrites) =>
+    invoke<number | { prefix: string; conflicts: Overwrites }>("export_frames", { indices, dir, prefix, format, confirmed }),
+  pickSaveFile: (current: string, filters: FileFilter[]) => invoke<SaveChoice | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
+  readmeText: () => invoke<string>("readme_text"),
+  saveReadme: () => invoke<boolean>("save_readme"),
   /** 설정 창에서 고치고 있는 값을 파일로 내보낸다 (지금 쓰는 설정은 바꾸지 않음) */
-  exportSettings: (path: string, settings: Settings) => invoke<void>("export_settings", { path, settings }),
+  exportSettings: ([path, version]: SaveChoice, settings: Settings) => invoke<void>("export_settings", { path, version, settings }),
   importSettings: (path: string) => invoke<Settings>("import_settings", { path }),
   /** 그림(RGBA 픽셀)을 프레임들에 덧씌운다. 픽셀은 JSON이 아니라 그대로 보낸다. */
   applyOverlay: (rgba: Uint8Array, meta: OverlayMeta) => invoke<ProjectView>("apply_overlay", overlayBody(meta, [rgba])),

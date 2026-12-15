@@ -2640,11 +2640,13 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "fast_image_resize",
+ "flate2",
  "gif 0.13.3",
  "half",
  "image",
  "imagequant",
  "lz4_flex",
+ "opencam-media",
  "parking_lot",
  "png",
  "rayon",
@@ -2659,6 +2661,10 @@ dependencies = [
  "webp-animation",
  "windows",
 ]
+
+[[package]]
+name = "opencam-media"
+version = "0.1.0"
 
 [[package]]
 name = "option-ext"

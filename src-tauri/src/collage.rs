@@ -75,46 +75,82 @@ fn cells(o: &CollageOptions) -> Vec<(u32, u32, u32, u32)> {
 }
 
 /// 바탕: 배경 이미지(있으면) 또는 배경색, 테두리를 그리면 칸 바깥은 선 색
-fn base_canvas(o: &CollageOptions, cells: &[(u32, u32, u32, u32)], bg_image: Option<&(u32, u32, Vec<u8>)>) -> Vec<u8> {
+fn base_canvas(o: &CollageOptions, cells: &[(u32, u32, u32, u32)], bg_image: Option<&(u32, u32, Vec<u8>)>) -> Result<Vec<u8>> {
     let (w, h) = (o.width, o.height);
     let mut px = match bg_image {
-        Some((bw, bh, img)) => fit_cover(*bw, *bh, img, w, h),
+        Some((bw, bh, img)) => fit_cover(*bw, *bh, img, w, h)?,
         None => {
             let [r, g, b] = o.background;
             [r, g, b, o.background_alpha].repeat((w * h) as usize)
         }
     };
-    if o.draw_border {
+    if o.draw_border && (o.gap != 0 || o.margin != 0) {
         let [r, g, b] = o.border_color;
-        let mut inside = vec![false; (w * h) as usize];
-        for &(x, y, cw, ch) in cells {
-            for yy in y..(y + ch).min(h) {
-                for xx in x..(x + cw).min(w) {
-                    inside[(yy * w + xx) as usize] = true;
+        let line = [r, g, b, 255];
+        let pitch = w as usize * 4;
+        let mut end = 0;
+        // cells는 왼쪽 위부터 한 줄씩 들어 있다. 칸 사이와 여백만 칠하면 화면 크기의 표시판이 필요 없다.
+        for band in cells.chunks(o.cols.clamp(1, 10) as usize) {
+            let (_, y, _, ch) = band[0];
+            let start = y as usize * pitch;
+            crate::simd::fill(&mut px[end..start], line);
+            end = (y + ch) as usize * pitch;
+            for row in px[start..end].chunks_exact_mut(pitch) {
+                let mut left = 0;
+                for &(x, _, cw, _) in band {
+                    crate::simd::fill(&mut row[left..x as usize * 4], line);
+                    left = (x + cw) as usize * 4;
                 }
+                crate::simd::fill(&mut row[left..], line);
             }
         }
-        for (i, p) in px.chunks_exact_mut(4).enumerate() {
-            if !inside[i] {
-                p.copy_from_slice(&[r, g, b, 255]);
-            }
-        }
+        crate::simd::fill(&mut px[end..], line);
     }
-    px
+    Ok(px)
 }
 
 /// 비율을 지키며 꽉 채우고 넘치는 부분은 잘라낸다 (배경 이미지용)
-fn fit_cover(w: u32, h: u32, px: &[u8], tw: u32, th: u32) -> Vec<u8> {
-    let s = (tw as f32 / w as f32).max(th as f32 / h as f32);
-    let (nw, nh) = (((w as f32 * s).ceil() as u32).max(tw), ((h as f32 * s).ceil() as u32).max(th));
-    let big = crate::project::resize_rgba(w, h, px, nw, nh, true);
-    let (ox, oy) = ((nw - tw) / 2, (nh - th) / 2);
-    let mut out = Vec::with_capacity((tw * th * 4) as usize);
-    for y in 0..th {
-        let s = (((oy + y) * nw + ox) * 4) as usize;
-        out.extend_from_slice(&big[s..s + (tw * 4) as usize]);
+fn fit_cover(w: u32, h: u32, px: &[u8], tw: u32, th: u32) -> Result<Vec<u8>> {
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
+    };
+    if crate::frame::import_rgba_len(w, h) != Some(px.len()) {
+        bail!("배경 그림 크기가 맞지 않습니다");
     }
-    out
+    let s = (tw as f32 / w as f32).max(th as f32 / h as f32);
+    let expanded = |size: u32, goal: u32| ((size as f32 * s).ceil() as u64).max(u64::from(goal));
+    let (nw, nh) = (expanded(w, tw), expanded(h, th));
+    // 평소에는 원래 방식대로 확대해야 가장자리의 반올림까지 이전과 같다.
+    if nw * nh <= (crate::frame::MAX_FRAME_BYTES / 4) as u64 {
+        let (nw, nh) = (nw as u32, nh as u32);
+        let big = crate::project::resize_rgba(w, h, px, nw, nh, true);
+        if (nw, nh) == (tw, th) {
+            return Ok(big);
+        }
+        let (ox, oy) = ((nw - tw) / 2, (nh - th) / 2);
+        let mut out = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            let start = (((oy + y) * nw + ox) * 4) as usize;
+            out.extend_from_slice(&big[start..start + (tw * 4) as usize]);
+        }
+        return Ok(out);
+    }
+    // 가늘고 긴 그림을 먼저 확대하면 바로 버릴 여백만 수십 GB가 될 수 있다.
+    // 확대 후 가운데를 잘라내던 위치를 원본 좌표로 환산해 필요한 부분만 만든다.
+    let crop = |size: u32, goal: u32, full: u64| {
+        let offset = (full - u64::from(goal)) / 2;
+        let start = offset as f64 * f64::from(size) / full as f64;
+        let len = f64::from(goal) * f64::from(size) / full as f64;
+        (start, len.min(f64::from(size) - start))
+    };
+    let (left, width) = crop(w, tw, nw);
+    let (top, height) = crop(h, th, nh);
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)).crop(left, top, width, height);
+    let src = ImageRef::new(w, h, px, PixelType::U8x4)?;
+    let mut dst = Image::new(tw, th, PixelType::U8x4);
+    Resizer::new().resize(&src, &mut dst, &options)?;
+    Ok(dst.into_vec())
 }
 
 /// 칸에 비율을 지켜 넣는다. 모서리 둥글기는 칸이 아니라 실제로 보이는 그림에 준다
@@ -132,19 +168,11 @@ fn fit_rounded(w: u32, h: u32, px: &[u8], cw: u32, ch: u32, radius: u32) -> Vec<
 
 /// 칸 그림(cw×ch)을 바탕 위에 알파 합성
 fn paste(dst: &mut [u8], dw: u32, src: &[u8], x: u32, y: u32, cw: u32, ch: u32) {
-    for yy in 0..ch {
-        for xx in 0..cw {
-            let s = ((yy * cw + xx) * 4) as usize;
-            let d = (((y + yy) * dw + x + xx) * 4) as usize;
-            let a = src[s + 3] as u32;
-            if a == 0 {
-                continue;
-            }
-            for k in 0..3 {
-                dst[d + k] = ((src[s + k] as u32 * a + dst[d + k] as u32 * (255 - a)) / 255) as u8;
-            }
-            dst[d + 3] = (a + dst[d + 3] as u32 * (255 - a) / 255).min(255) as u8;
-        }
+    let bytes = cw as usize * 4;
+    for yy in 0..ch as usize {
+        let s = yy * bytes;
+        let d = ((y as usize + yy) * dw as usize + x as usize) * 4;
+        crate::simd::over(&src[s..][..bytes], &mut dst[d..][..bytes]);
     }
 }
 
@@ -168,6 +196,49 @@ fn index_at(st: &[u64], local: u64) -> usize {
     st.partition_point(|&s| s <= local).saturating_sub(1)
 }
 
+/// 다음 장면이 시작되는 시각만 칸마다 하나씩 담는다.
+/// 짧은 움짤을 며칠짜리 영상에 맞춰 반복해도 모든 반복 시각을 미리 펼치지 않는다.
+fn scenes<'a>(
+    info: &'a [(Vec<u64>, u64)],
+    offsets: &'a [u64],
+    play: PlayMode,
+    total: u64,
+) -> impl Iterator<Item = (u64, u64)> + 'a {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let mut next = BinaryHeap::new();
+    for (i, &offset) in offsets.iter().enumerate() {
+        next.push(Reverse((if play == PlayMode::Sequence { offset } else { 0 }, i, 0usize)));
+    }
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while let Some(Reverse((t, i, k))) = next.pop() {
+            let (st, d) = &info[i];
+            if let Some(&s) = st.get(k + 1) {
+                let at = match play {
+                    // 재생 위치를 구할 때 내림하므로 반대로 시작 시각을 구할 때는 올린다.
+                    // 여기서도 내리면 아직 이전 장면을 가리켜 다음 장면이 빠진다.
+                    PlayMode::Sync => (u128::from(s) * u128::from(total)).div_ceil(u128::from(*d)) as u64,
+                    _ => t - st[k] + s,
+                };
+                if at < total {
+                    next.push(Reverse((at, i, k + 1)));
+                }
+            } else if play == PlayMode::Repeat && st.len() > 1 {
+                // 정지 그림은 반복해도 장면이 바뀌지 않는다.
+                let at = t - st[k] + d;
+                if at < total {
+                    next.push(Reverse((at, i, 0)));
+                }
+            }
+            // GIF는 10ms 단위라 너무 가까운 경계는 합친다.
+            if t >= start + 10 {
+                return Some((std::mem::replace(&mut start, t), t));
+            }
+        }
+        (start < total).then(|| (std::mem::replace(&mut start, total), total))
+    })
+}
+
 /// max_bytes: 결과가 쓸 수 있는 메모리(압축된 크기). 넘으면 만들지 않고 오류.
 pub fn make(
     clips: &[Vec<Frame>],
@@ -182,6 +253,9 @@ pub fn make(
     if o.width < 2 || o.height < 2 {
         bail!("캔버스가 너무 작습니다");
     }
+    if o.width > 8192 || o.height > 8192 {
+        bail!("콜라주 가로와 세로는 각각 8192픽셀까지 만들 수 있습니다");
+    }
     // 여백·선 폭이 캔버스를 다 차지하면 칸이 캔버스 밖으로 나간다 (칸마다 최소 1픽셀)
     let fits = |size: u32, n: u32| {
         let n = u64::from(n.clamp(1, 10));
@@ -192,7 +266,7 @@ pub fn make(
     }
     let cells = cells(o);
     let used = clips.len().min(cells.len());
-    let base = base_canvas(o, &cells, bg_image.as_ref());
+    let base = base_canvas(o, &cells, bg_image.as_ref())?;
 
     // 영상마다 칸 크기에 맞춘 그림을 미리 만들어 둔다 (모서리 둥글기도 여기서).
     // 풀어 둔 채로 다 들고 있으면 긴 영상에서 메모리가 모자라므로 압축해 두고 붙일 때만 푼다.
@@ -228,31 +302,6 @@ pub fn make(
         .collect();
     let total = if o.play == PlayMode::Sequence { info.iter().map(|(_, d)| d).sum() } else { longest };
 
-    // 어느 영상이든 장면이 바뀌는 시각을 모아 출력 프레임의 경계로 쓴다
-    let mut cuts = vec![0u64];
-    for (i, (st, d)) in info.iter().enumerate() {
-        match o.play {
-            PlayMode::Hold => cuts.extend(st.iter().copied()),
-            PlayMode::Sync => cuts.extend(st.iter().map(|&s| scale_time(s, longest, *d))),
-            PlayMode::Repeat => {
-                let mut k = 0;
-                while k * d < total {
-                    cuts.extend(st.iter().map(|&s| s + k * d).filter(|&t| t < total));
-                    k += 1;
-                }
-            }
-            PlayMode::Sequence => cuts.extend(st.iter().map(|&s| offsets[i] + s)),
-        }
-    }
-    cuts.sort_unstable();
-    // GIF는 10ms 단위라 너무 가까운 경계는 합친다
-    let mut merged: Vec<u64> = vec![];
-    for t in cuts {
-        if t < total && merged.last().is_none_or(|&l| t >= l + 10) {
-            merged.push(t);
-        }
-    }
-
     let frame_at = |i: usize, t: u64| -> usize {
         let (st, d) = &info[i];
         let local = match o.play {
@@ -267,32 +316,38 @@ pub fn make(
     // 결과가 메모리 한도를 넘으면 더 만들지 않는다 (짧은 영상을 긴 영상에 맞춰 반복하면 수만 장이 될 수 있다)
     let bytes = std::sync::atomic::AtomicUsize::new(0);
     let over = || bytes.load(std::sync::atomic::Ordering::Relaxed) > max_bytes;
-    let out: Vec<Frame> = merged
-        .par_iter()
-        .enumerate()
-        .map(|(k, &t)| {
-            if over() {
-                return None;
-            }
-            let end = merged.get(k + 1).copied().unwrap_or(total);
-            let mut px = base.clone();
-            for i in 0..used {
-                let (x, y, cw, ch) = cells[i];
-                paste(&mut px, o.width, &fitted[i][frame_at(i, t)].rgba(), x, y, cw, ch);
-            }
-            // 한 장의 시간은 들어온 프레임보다 거의 길어지지 않지만, 프레임 시간(u32 ms)을 넘지 않게 막아 둔다
-            let delay = u32::try_from((end - t).max(10)).unwrap_or(u32::MAX);
-            let f = Frame::from_rgba(o.width, o.height, &px, delay);
-            bytes.fetch_add(f.packed_bytes(), std::sync::atomic::Ordering::Relaxed);
-            Some(f)
-        })
-        .while_some()
-        .collect();
-    if over() || out.len() != merged.len() {
-        bail!(
-            "콜라주가 편집 메모리 한도를 넘어 만들지 않았습니다 ({}장). 캔버스 크기나 영상 길이를 줄이거나 설정에서 한도를 바꿔 주세요",
-            merged.len()
-        );
+    let mut out = Vec::new();
+    let mut times = scenes(&info, &offsets, o.play, total);
+    let batch_size = (crate::frame::MAX_FRAME_BYTES / base.len()).clamp(1, 128);
+    let mut batch = Vec::with_capacity(batch_size);
+    loop {
+        batch.clear();
+        batch.extend(times.by_ref().take(batch_size));
+        if batch.is_empty() {
+            break;
+        }
+        let frames: Vec<Frame> = batch
+            .par_iter()
+            .map(|&(t, end)| {
+                if over() {
+                    return None;
+                }
+                let mut px = base.clone();
+                for i in 0..used {
+                    let (x, y, cw, ch) = cells[i];
+                    paste(&mut px, o.width, &fitted[i][frame_at(i, t)].rgba(), x, y, cw, ch);
+                }
+                let delay = u32::try_from((end - t).max(10)).unwrap_or(u32::MAX);
+                let f = Frame::from_rgba(o.width, o.height, &px, delay);
+                bytes.fetch_add(f.packed_bytes(), std::sync::atomic::Ordering::Relaxed);
+                Some(f)
+            })
+            .while_some()
+            .collect();
+        if over() || frames.len() != batch.len() {
+            bail!("콜라주가 편집 메모리 한도를 넘어 만들지 않았습니다. 캔버스 크기나 영상 길이를 줄이거나 설정에서 한도를 바꿔 주세요");
+        }
+        out.extend(frames);
     }
     Ok(out)
 }
@@ -344,6 +399,104 @@ mod tests {
     }
 
     #[test]
+    fn cover_matches_the_center_of_the_resized_background() {
+        for (w, h, tw, th) in [
+            (5, 14, 7, 7),
+            (17, 3, 6, 8),
+            (41, 32, 30, 30),
+            (32, 41, 30, 30),
+            (13, 19, 13, 13),
+            (11, 17, 29, 31),
+        ] {
+            let px: Vec<u8> = (0..w * h * 4).map(|i| (i * 97 + i / 3) as u8).collect();
+            let s = (tw as f32 / w as f32).max(th as f32 / h as f32);
+            let (nw, nh) = (((w as f32 * s).ceil() as u32).max(tw), ((h as f32 * s).ceil() as u32).max(th));
+            let big = crate::project::resize_rgba(w, h, &px, nw, nh, true);
+            let got = fit_cover(w, h, &px, tw, th).unwrap();
+            for (y, row) in got.chunks_exact(tw as usize * 4).enumerate() {
+                let start = (((nh - th) / 2 + y as u32) * nw + (nw - tw) / 2) as usize * 4;
+                assert_eq!(row, &big[start..start + row.len()], "{w}×{h} → {tw}×{th} {y}번째 줄");
+            }
+        }
+    }
+
+    #[test]
+    fn thin_background_only_needs_the_visible_area() {
+        for (w, h) in [(8192, 1), (1, 8192)] {
+            let mut src = [10, 80, 90, 255].repeat(8192);
+            src[4090 * 4..4102 * 4].copy_from_slice(&[90, 60, 30, 255].repeat(12));
+            let out = fit_cover(w, h, &src, 256, 256).unwrap();
+            assert_eq!(out.len(), 256 * 256 * 4);
+            assert!(out.as_chunks::<4>().0.iter().all(|&p| p == [90, 60, 30, 255]));
+        }
+    }
+
+    #[test]
+    fn repeating_a_still_does_not_split_a_long_scene() {
+        let clips = [clip(1, 3_600_000, 10), clip(1, 100, 200)];
+        let out = make(&clips, &opts(PlayMode::Repeat), None, 1024).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].delay_ms, 3_600_000);
+        let mut options = opts(PlayMode::Repeat);
+        options.width = u32::MAX;
+        assert!(make(&clips, &options, None, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn long_repeats_stop_at_the_memory_limit_and_keep_frame_order_across_batches() {
+        let short = clip(2, 10, 200);
+        let options = opts(PlayMode::Repeat);
+        assert!(make(&[clip(1, u32::MAX, 10), short.clone()], &options, None, 512).is_err());
+        let out = make(&[clip(1, 3050, 10), short], &options, None, usize::MAX).unwrap();
+        assert_eq!(out.len(), 305);
+        for (i, f) in out.iter().enumerate() {
+            assert_eq!(f.delay_ms, 10);
+            assert_eq!(&f.rgba()[24..26], &[200, (i % 2) as u8]);
+        }
+    }
+
+    #[test]
+    fn sync_shows_the_next_frame_when_the_ratio_is_fractional() {
+        let clips = [clip(1, 333, 10), clip(2, 100, 200)];
+        let out = make(&clips, &opts(PlayMode::Sync), None, usize::MAX).unwrap();
+        assert_eq!(out.iter().map(|f| f.delay_ms).collect::<Vec<_>>(), [167, 166]);
+        assert_eq!(&out[0].rgba()[24..26], &[200, 0]);
+        assert_eq!(&out[1].rgba()[24..26], &[200, 1]);
+    }
+
+    #[test]
+    fn borders_leave_each_cell_and_its_alpha_intact() {
+        let mut o = opts(PlayMode::Hold);
+        o.width = 47;
+        o.height = 33;
+        o.background = [1, 2, 3];
+        o.background_alpha = 8;
+        o.border_color = [55, 29, 105];
+        let image = (47, 33, (0..47 * 33 * 4).map(|i| (i * 93) as u8).collect::<Vec<_>>());
+        for (cols, rows, margin, gap) in [(1, 1, 0, 0), (1, 3, 2, 4), (3, 2, 0, 5), (4, 7, 4, 0), (10, 10, 2, 2)] {
+            (o.cols, o.rows, o.margin, o.gap) = (cols, rows, margin, gap);
+            let layout = cells(&o);
+            for img in [None, Some(&image)] {
+                for border in [false, true] {
+                    o.draw_border = border;
+                    let actual = base_canvas(&o, &layout, img).unwrap();
+                    for (i, p) in actual.as_chunks::<4>().0.iter().enumerate() {
+                        let (x, y) = (i as u32 % o.width, i as u32 / o.width);
+                        let inside =
+                            layout.iter().any(|&(l, t, w, h)| (l..l + w).contains(&x) && (t..t + h).contains(&y));
+                        let expected: &[u8] = match (border && !inside, img) {
+                            (true, _) => &[55, 29, 105, 255],
+                            (false, Some(img)) => &img.2[i * 4..][..4],
+                            (false, None) => &[1, 2, 3, 8],
+                        };
+                        assert_eq!(p, expected, "{cols}×{rows} 중 ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn margin_or_gap_larger_than_canvas_is_an_error() {
         // 예전에는 칸이 캔버스 밖으로 나가 그리다가 프로그램이 꺼졌다
         let mut o = opts(PlayMode::Hold);
@@ -376,7 +529,9 @@ mod tests {
     fn play_modes_total_time() {
         let a = clip(4, 100, 10); // 400ms
         let b = clip(2, 100, 200); // 200ms
-        let total = |m| make(&[a.clone(), b.clone()], &opts(m), None, usize::MAX).unwrap().iter().map(|f| f.delay_ms).sum::<u32>();
+        let total = |m| {
+            make(&[a.clone(), b.clone()], &opts(m), None, usize::MAX).unwrap().iter().map(|f| f.delay_ms).sum::<u32>()
+        };
         assert_eq!(total(PlayMode::Hold), 400);
         assert_eq!(total(PlayMode::Repeat), 400);
         assert_eq!(total(PlayMode::Sync), 400);

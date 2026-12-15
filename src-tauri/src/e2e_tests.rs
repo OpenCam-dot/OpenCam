@@ -1,4 +1,4 @@
-//! 창 없이 파일 열기 → 붙이기 → 여섯 형식 저장 → 다시 읽기를 확인한다.
+//! 창 없이 파일 열기 → 붙이기 → 일곱 형식 저장 → 다시 읽기를 확인한다.
 
 use crate::export::{self, ExportOptions, Format};
 use crate::frame::Frame;
@@ -9,7 +9,7 @@ use crate::{AppendPermit, check_append_generation, collect_append_files, file_na
 use image::{AnimationDecoder, ImageDecoder, Rgba, RgbaImage};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const WIDTH: u32 = 64;
@@ -58,32 +58,26 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn ffmpeg_for_tests() -> Option<PathBuf> {
-    let ffmpeg = export::find_ffmpeg();
-    if ffmpeg.is_none() {
-        assert!(
-            std::env::var("OPENCAM_REQUIRE_FFMPEG").as_deref() != Ok("1")
-                && std::env::var("CI").as_deref() != Ok("true"),
-            "ffmpeg가 없습니다. CI의 동영상 e2e 테스트에는 ffmpeg가 꼭 필요합니다",
-        );
-        eprintln!("ffmpeg가 없어 동영상 e2e 테스트를 건너뜁니다 (그림 형식은 계속 확인합니다)");
-    }
-    ffmpeg
+fn ffmpeg_output(args: &[&str]) -> Output {
+    opencam_media::command().unwrap().args(args).stdin(Stdio::null()).output().expect("ffmpeg 실행 실패")
 }
 
-fn ffmpeg_output(ffmpeg: &Path, args: &[&str]) -> Output {
-    Command::new(ffmpeg).args(args).stdin(Stdio::null()).output().expect("ffmpeg 실행 실패")
-}
-
-fn ffmpeg_ok(ffmpeg: &Path, args: &[&str]) -> Output {
-    let out = ffmpeg_output(ffmpeg, args);
+fn ffmpeg_ok(args: &[&str]) -> Output {
+    let out = ffmpeg_output(args);
     assert!(out.status.success(), "ffmpeg 실패: {}", String::from_utf8_lossy(&out.stderr));
     out
 }
 
-fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
-    let out = ffmpeg_ok(ffmpeg, &["-hide_banner", "-encoders"]);
-    String::from_utf8_lossy(&out.stdout).lines().any(|line| line.split_whitespace().nth(1) == Some(name))
+#[test]
+fn bundled_encoders_work_without_an_external_program() {
+    let mut command = opencam_media::command().unwrap();
+    assert_eq!(command.get_program(), std::env::current_exe().unwrap().as_os_str());
+    let out = command.env_remove("PATH").args(["-hide_banner", "-encoders"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let list = String::from_utf8_lossy(&out.stdout);
+    for name in ["libx264", "aac", "libvpx-vp9", "libaom-av1", "h264_nvenc", "h264_qsv", "h264_amf"] {
+        assert!(list.lines().any(|line| line.split_whitespace().nth(1) == Some(name)), "{name} 누락");
+    }
 }
 
 fn blocks(left: [u8; 4], right: [u8; 4]) -> RgbaImage {
@@ -145,7 +139,7 @@ enum VideoFixture {
     CorruptAvi,
 }
 
-fn video_fixture(dir: &TempDir, ffmpeg: &Path, kind: VideoFixture) -> PathBuf {
+fn video_fixture(dir: &TempDir, kind: VideoFixture) -> PathBuf {
     // 왼쪽은 빨강·초록을 번갈아 쓰고, 오른쪽은 계속 파랑으로 둔다.
     let source = concat!(
         "color=c=red:s=64x32:r=10:d=0.5,",
@@ -160,16 +154,14 @@ fn video_fixture(dir: &TempDir, ffmpeg: &Path, kind: VideoFixture) -> PathBuf {
     let mut args = vec!["-y", "-v", "error", "-f", "lavfi", "-i", source];
     match kind {
         VideoFixture::Mp4 => {
-            let codec = if has_encoder(ffmpeg, "libx264") { "libx264" } else { "mpeg4" };
-            args.extend(["-c:v", codec, "-pix_fmt", "yuv420p"]);
+            args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
         }
         VideoFixture::NoDurationWebm => {
-            let codec = if has_encoder(ffmpeg, "libvpx-vp9") { "libvpx-vp9" } else { "libvpx" };
-            args.extend(["-c:v", codec, "-pix_fmt", "yuv420p", "-f", "webm", "pipe:1"]);
-            let out = ffmpeg_ok(ffmpeg, &args);
+            args.extend(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-f", "webm", "pipe:1"]);
+            let out = ffmpeg_ok(&args);
             std::fs::write(&path, out.stdout).unwrap();
             // 일반 파일에 바로 쓰면 ffmpeg가 길이를 기록하므로 반드시 파이프로 만든다.
-            let info = ffmpeg_output(ffmpeg, &["-hide_banner", "-i", &path_text(&path)]);
+            let info = ffmpeg_output(&["-hide_banner", "-i", &path_text(&path)]);
             let text = String::from_utf8_lossy(&info.stderr);
             assert!(text.contains("Duration: N/A"), "길이 정보 없는 테스트 파일이 아닙니다: {text}");
             return path;
@@ -178,7 +170,7 @@ fn video_fixture(dir: &TempDir, ffmpeg: &Path, kind: VideoFixture) -> PathBuf {
     }
     let name = path_text(&path);
     args.push(&name);
-    ffmpeg_ok(ffmpeg, &args);
+    ffmpeg_ok(&args);
     if matches!(kind, VideoFixture::CorruptAvi) {
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let len = file.metadata().unwrap().len();
@@ -186,7 +178,7 @@ fn video_fixture(dir: &TempDir, ffmpeg: &Path, kind: VideoFixture) -> PathBuf {
         // ffmpeg 7.1은 앞 4장을 읽고, 종료 코드 0이어도 잘린 프레임 오류를 stderr에 남긴다.
         file.set_len(len - u64::from(WIDTH * HEIGHT * 3 / 2)).unwrap();
         drop(file);
-        let decoded = ffmpeg_output(ffmpeg, &[
+        let decoded = ffmpeg_output(&[
             "-v", "error", "-i", &name, "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-",
         ]);
         let count = decoded.stdout.len() / (WIDTH * HEIGHT * 4) as usize;
@@ -199,11 +191,11 @@ fn video_fixture(dir: &TempDir, ffmpeg: &Path, kind: VideoFixture) -> PathBuf {
 
 /// 0~1초는 10fps, 1초 장면이 6초까지 그대로 머물고, 6~6.9초는 다시 10fps인 가변 FPS 영상.
 /// 화면이 멈춘 동안 프레임을 보내지 않는 녹화(브라우저 녹화 등)와 같은 모양이다.
-fn held_frame_video(dir: &TempDir, ffmpeg: &Path) -> PathBuf {
+fn held_frame_video(dir: &TempDir) -> PathBuf {
     let path = dir.path("held-frame.mkv");
     let name = path_text(&path);
     // ffv1은 ffmpeg에 늘 들어 있는 무손실 코덱이라 빌드마다 결과가 같다.
-    ffmpeg_ok(ffmpeg, &[
+    ffmpeg_ok(&[
         "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=32x24:rate=10:duration=2",
         "-vf", r"setpts='if(lte(N\,10)\,N/10\,6+(N-11)/10)/TB'", "-fps_mode", "passthrough",
         "-c:v", "ffv1", "-pix_fmt", "yuv420p", &name,
@@ -348,7 +340,7 @@ fn check_gif(path: &Path, expected: &[Frame]) {
     }
 }
 
-fn check_video(ffmpeg: &Path, path: &Path, format: Format, expected: &[Frame], settings: &Settings) {
+fn check_video(path: &Path, format: Format, expected: &[Frame], settings: &Settings) {
     let name = path_text(path);
     let info = import::probe_video(&name).unwrap();
     assert_eq!((info.width, info.height), BASE_SIZE);
@@ -363,8 +355,13 @@ fn check_video(ffmpeg: &Path, path: &Path, format: Format, expected: &[Frame], s
         // ffmpeg 기본 VP9 디코더는 알파를 버린다. libvpx로 읽어 저장된 알파도 확인한다.
         args.extend(["-c:v", "libvpx-vp9"]);
     }
-    args.extend(["-i", &name, "-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
-    let out = ffmpeg_ok(ffmpeg, &args);
+    args.extend(["-i", &name]);
+    if format == Format::Avif {
+        // 첫 번째 대표 그림 대신 움직이는 두 번째 줄기를 검사한다.
+        args.extend(["-map", "0:v:1"]);
+    }
+    args.extend(["-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+    let out = ffmpeg_ok(&args);
     let frame_bytes = (BASE_SIZE.0 * BASE_SIZE.1 * 4) as usize;
     assert_eq!(out.stdout.len() % frame_bytes, 0, "동영상의 끝 프레임이 잘렸습니다");
     let count = out.stdout.len() / frame_bytes;
@@ -377,7 +374,7 @@ fn check_video(ffmpeg: &Path, path: &Path, format: Format, expected: &[Frame], s
             end_ms += u64::from(f.delay_ms);
             at_ms < end_ms
         }).unwrap();
-        let source = if format == Format::Mp4 {
+        let source = if matches!(format, Format::Mp4 | Format::Avif) {
             let mut px = source.rgba();
             let color = if settings.mp4_replace_transparent {
                 let bgr = settings.transparent_replace_color;
@@ -401,15 +398,12 @@ fn check_video(ffmpeg: &Path, path: &Path, format: Format, expected: &[Frame], s
     }
 }
 
-fn export_and_check(dir: &TempDir, project: &Project, ffmpeg: Option<&Path>) {
+fn export_and_check(dir: &TempDir, project: &Project) {
     let settings = Settings::default();
-    for format in [Format::Gif, Format::Webp, Format::Apng, Format::Mp4, Format::Webm, Format::Png] {
-        if matches!(format, Format::Mp4 | Format::Webm) && ffmpeg.is_none() {
-            continue;
-        }
+    for format in [Format::Gif, Format::Webp, Format::Apng, Format::Mp4, Format::Webm, Format::Avif, Format::Png] {
         let opt = options(format);
         // 가공을 끈 옵션으로 장수·시간·픽셀이 모두 유지되는지 먼저 확인한다.
-        assert_frames(&export::prepare(&project.frames, &opt, &settings), &project.frames, 0, true);
+        assert_frames(&export::prepare(&project.frames, &opt, &settings).unwrap(), &project.frames, 0, true);
         let path = dir.path(&format!("saved_{format:?}.{}", format.ext()));
         let paths = export::export(&project.frames, &path, &opt, &settings, &quiet).unwrap();
         if format != Format::Png {
@@ -435,7 +429,7 @@ fn export_and_check(dir: &TempDir, project: &Project, ffmpeg: Option<&Path>) {
                 check_animation(decoder.apng().unwrap().into_frames().collect_frames().unwrap(),
                     &project.frames, PALETTE_TOLERANCE, "APNG");
             }
-            Format::Mp4 | Format::Webm => check_video(ffmpeg.unwrap(), &paths[0], format, &project.frames, &settings),
+            Format::Mp4 | Format::Webm | Format::Avif => check_video(&paths[0], format, &project.frames, &settings),
             Format::Png => {
                 assert_eq!(paths.len(), project.frames.len(), "PNG 연속 저장 장수");
                 for (i, (path, expected)) in paths.iter().zip(&project.frames).enumerate() {
@@ -446,27 +440,24 @@ fn export_and_check(dir: &TempDir, project: &Project, ffmpeg: Option<&Path>) {
                     assert_eq!(image.as_raw(), &expected.rgba(), "PNG {i}번 전체 픽셀");
                 }
             }
-            Format::Avif => unreachable!(),
         }
     }
 }
 
 fn image_flow(make: impl FnOnce(&TempDir) -> (PathBuf, Vec<Frame>)) {
     let dir = TempDir::new();
-    let ffmpeg = ffmpeg_for_tests();
     let (path, expected) = make(&dir);
     let loaded = import_fixture(&path);
     assert!(loaded.warning.is_none());
     assert!(!loaded.memory_limited);
     assert_frames(&loaded.frames, &expected, 0, true);
     let project = append_fixture(&path, &loaded.frames, None);
-    export_and_check(&dir, &project, ffmpeg.as_deref());
+    export_and_check(&dir, &project);
 }
 
 fn video_flow(kind: VideoFixture) {
-    let Some(ffmpeg) = ffmpeg_for_tests() else { return };
     let dir = TempDir::new();
-    let path = video_fixture(&dir, &ffmpeg, kind);
+    let path = video_fixture(&dir, kind);
     let loaded = import_fixture(&path);
     assert!(!loaded.memory_limited);
     let corrupt = matches!(kind, VideoFixture::CorruptAvi);
@@ -483,7 +474,7 @@ fn video_flow(kind: VideoFixture) {
     assert_frames(&loaded.frames, &expected, INPUT_VIDEO_TOLERANCE, false);
     let later = corrupt.then(|| png_fixture(&dir, true).0);
     let project = append_fixture(&path, &loaded.frames, later.as_deref());
-    export_and_check(&dir, &project, Some(&ffmpeg));
+    export_and_check(&dir, &project);
 }
 
 #[test]
@@ -520,9 +511,8 @@ fn corrupt_video_warns_and_appends_next_file_then_exports_all_formats() {
 fn video_range_ending_inside_held_frame_keeps_frame_count() {
     // 고른 구간(0~2초)의 끝이 1초부터 6초까지 머무는 장면 안에 있다.
     // 예전에는 그 장면의 원래 길이(6초)까지 복제 프레임이 나와 60장이 되고, 진행률이 99%에 오래 머물렀다.
-    let Some(ffmpeg) = ffmpeg_for_tests() else { return };
     let dir = TempDir::new();
-    let path = held_frame_video(&dir, &ffmpeg);
+    let path = held_frame_video(&dir);
     let name = path_text(&path);
     let info = import::probe_video(&name).unwrap();
     assert!((6000..=7500).contains(&info.duration_ms), "테스트 영상 길이: {}ms", info.duration_ms);

@@ -49,25 +49,34 @@ fn render(src: &[u8], src_n: i32, dst: &mut [u8], size: i32) {
     let c = size as f32 / 2.0;
     let r_out = c * c;
     let r_in = (c - BORDER as f32) * (c - BORDER as f32);
-    let mid = src_n / 2 * ZOOM;
-    for y in 0..size {
-        for x in 0..size {
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let d2 = dx * dx + dy * dy;
-            let o = ((y * size + x) * 4) as usize;
-            let px: [u8; 4] = if d2 > r_out {
-                [0; 4]
-            } else if d2 > r_in {
-                RING
-            } else if (x == mid - 1 || x == mid + ZOOM) && (mid - 1..=mid + ZOOM).contains(&y)
-                || (y == mid - 1 || y == mid + ZOOM) && (mid - 1..=mid + ZOOM).contains(&x)
-            {
-                MARK
-            } else {
-                let s = (((y / ZOOM) * src_n + x / ZOOM) * 4) as usize;
-                [src[s], src[s + 1], src[s + 2], 0xff]
-            };
-            dst[o..o + 4].copy_from_slice(&px);
+    let (n, size) = (src_n as usize, size as usize);
+    debug_assert!(n >= 11 && n % 2 == 1 && size == n * 3);
+    // 홀수 지름이라 픽셀 중심 사이 거리는 정수다. 각 줄에서 테두리 두 곳만 찾는다.
+    let mid = size / 2;
+    for (y, row) in dst.chunks_exact_mut(size * 4).enumerate() {
+        let dy2 = (y as f32 + 0.5 - c).powi(2);
+        let outer = mid - (r_out - dy2).sqrt() as usize;
+        let inner = if dy2 <= r_in { mid - (r_in - dy2).sqrt() as usize } else { mid + 1 };
+        if inner <= mid {
+            let offset = y / 3 * n * 4;
+            crate::simd::lens_row(&src[offset..][..n * 4], row);
+            crate::simd::fill(&mut row[outer * 4..inner * 4], RING);
+            crate::simd::fill(&mut row[(size - inner) * 4..(size - outer) * 4], RING);
+        } else {
+            crate::simd::fill(&mut row[outer * 4..(size - outer) * 4], RING);
+        }
+        row[..outer * 4].fill(0);
+        row[(size - outer) * 4..].fill(0);
+    }
+    // 확대된 중앙 픽셀(3×3)을 한 칸 두께로 둘러싼다.
+    for y in mid - 2..=mid + 2 {
+        let start = (y * size + mid - 2) * 4;
+        let mark = &mut dst[start..start + 20];
+        if y.abs_diff(mid) == 2 {
+            crate::simd::fill(mark, MARK);
+        } else {
+            mark[..4].copy_from_slice(&MARK);
+            mark[16..].copy_from_slice(&MARK);
         }
     }
 }
@@ -243,6 +252,33 @@ unsafe fn draw_loop(hwnd: HWND, src_n: i32, size: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lens_rows_match_pixel_distances_at_every_scale() {
+        for n in [11, 41, 81, 121, 161, 321] {
+            let size = n * ZOOM;
+            let src: Vec<_> = (0..n * n * 4).map(|i| (i * 97) as u8).collect();
+            let mut dst = vec![0x71; (size * size * 4) as usize];
+            render(&src, n, &mut dst, size);
+            let radius = size as f32 / 2.;
+            for (i, &p) in dst.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i as i32 % size, i as i32 / size);
+                let (dx, dy) = (x - size / 2, y - size / 2);
+                let d2 = (dx * dx + dy * dy) as f32;
+                let source = ((y / ZOOM * n + x / ZOOM) * 4) as usize;
+                let expected = if d2 > radius.powi(2) {
+                    [0u8; 4]
+                } else if d2 > (radius - BORDER as f32).powi(2) {
+                    RING
+                } else if dx.abs().max(dy.abs()) == 2 {
+                    MARK
+                } else {
+                    [src[source], src[source + 1], src[source + 2], 255]
+                };
+                assert_eq!(p, expected, "지름 {size} 위치 ({x}, {y})");
+            }
+        }
+    }
 
     #[test]
     fn lens_is_round_with_ring_and_marked_center() {
