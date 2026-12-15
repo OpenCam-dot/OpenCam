@@ -732,12 +732,14 @@ async fn rec_save_image(app: AppHandle) -> CmdResult<String> {
 }
 
 fn write_new_recording_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> CmdResult<()> {
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(err)?;
-    export::write_png_file(file, width, height, rgba).map_err(|e| {
-        // 이번에 새로 만든 파일만 지운다. 이미 있던 파일은 열기 단계에서 거절된다.
-        let _ = std::fs::remove_file(path);
-        err(e)
-    })
+    // 현재 화면도 다 쓴 뒤 빈 이름으로만 옮긴다. 쓰기 실패 때 원래 경로의 파일을 지우지 않는다.
+    export::write_files(
+        &[path.to_owned()],
+        Some(&export::Overwrites::new()),
+        || Ok(()),
+        |_, tmp| export::write_png(tmp, width, height, rgba),
+    )
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// 프로그램 끝내기 (편집 창을 닫을 때)

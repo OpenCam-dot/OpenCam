@@ -1955,22 +1955,26 @@ pub(crate) fn write_files(
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
         let mut backups = Vec::with_capacity(paths.len());
-        let result: Result<()> = temps.iter().zip(paths).try_for_each(|(src, dst)| {
+        let result: Result<()> = temps.iter().zip(paths).enumerate().try_for_each(|(index, (src, dst))| {
             check()?;
-            let index = backups.len();
-            let backup = replace_file(src, dst, &stage, index + 1 < paths.len(), originals[index])
+            // 다음 파일에서 실패하면 이번 파일을 되돌려야 한다. 내보낸 뒤 다른 곳에서 고친 파일은 건드리지 않는다.
+            let more = index + 1 < paths.len();
+            let written = if more { Some(FileState::of(&fs::metadata(src)?)) } else { None };
+            let backup = replace_file(src, dst, &stage, more, originals[index])
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
-            backups.push(backup);
+            if let Some(written) = written {
+                backups.push((backup, written));
+            }
             Ok(())
         });
         if let Err(error) = result {
             // 실제로 교체한 파일까지만 역순으로 되돌린다. 한 곳이 잠겨도 나머지는 계속 복원한다.
             let mut failed = None;
-            for (path, old) in paths.iter().zip(backups).rev() {
-                let restore = match old {
-                    Some(old) => fs::rename(old, path),
-                    None => fs::remove_file(path),
-                };
+            for (path, (old, written)) in paths.iter().zip(backups).rev() {
+                let restore = check_unchanged(path, Some(written)).and_then(|_| match old {
+                    Some(old) => Ok(fs::rename(old, path)?),
+                    None => Ok(fs::remove_file(path)?),
+                });
                 if let Err(e) = restore {
                     failed = Some(format!("{}을 되돌릴 수 없습니다 ({e})", path.display()));
                 }
@@ -2084,6 +2088,7 @@ fn replace_file(
             let old = stage.join(dst.file_name().context("파일 이름이 없습니다")?);
             if fs::hard_link(dst, &old).is_err() {
                 fs::copy(dst, &old)?;
+                check_unchanged(dst, before)?;
             }
             Some(old)
         }
@@ -2095,10 +2100,7 @@ fn replace_file(
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    write_png_file(std::fs::File::create(path)?, w, h, rgba)
-}
-
-pub(crate) fn write_png_file(file: std::fs::File, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    let file = std::fs::File::create(path)?;
     let mut enc = png::Encoder::new(BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
@@ -3687,6 +3689,40 @@ mod tests {
         assert!(!paths[1].exists());
         assert_eq!(std::fs::read(&paths[2])?, b"other program");
         assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_keeps_external_changes_to_already_published_images() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = image_test_dir("image_edited");
+        let paths = png_sequence_paths(&dir.join("그림.png"), 4);
+        std::fs::write(&paths[0], b"first")?;
+        std::fs::write(&paths[2], b"third")?;
+        let calls = AtomicUsize::new(0);
+        let err = write_files(
+            &paths,
+            None,
+            || {
+                // 세 장을 내보낸 뒤 다른 프로그램이 첫째와 둘째 그림을 고쳤다.
+                if calls.fetch_add(1, Ordering::SeqCst) == paths.len() + 3 {
+                    std::fs::write(&paths[0], b"edited first")?;
+                    std::fs::write(&paths[1], b"edited second")?;
+                    bail!(CANCEL_MESSAGE);
+                }
+                Ok(())
+            },
+            |_, temp| Ok(std::fs::write(temp, b"new")?),
+        )
+        .unwrap_err();
+        assert_eq!(std::fs::read(&paths[0])?, b"edited first");
+        assert_eq!(std::fs::read(&paths[1])?, b"edited second");
+        assert_eq!(std::fs::read(&paths[2])?, b"third");
+        assert!(!paths[3].exists());
+        let backup = std::fs::read_dir(&dir)?.flatten().find(|e| e.path().is_dir()).unwrap().path();
+        assert!(err.to_string().contains(backup.to_str().unwrap()));
+        assert_eq!(std::fs::read(backup.join("그림_0001.png"))?, b"first");
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
