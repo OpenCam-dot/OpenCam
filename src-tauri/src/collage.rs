@@ -318,10 +318,11 @@ pub fn make(
     let over = || bytes.load(std::sync::atomic::Ordering::Relaxed) > max_bytes;
     let mut out = Vec::new();
     let mut times = scenes(&info, &offsets, o.play, total);
-    let mut batch = Vec::with_capacity(128);
+    let batch_size = (crate::frame::MAX_FRAME_BYTES / base.len()).clamp(1, 128);
+    let mut batch = Vec::with_capacity(batch_size);
     loop {
         batch.clear();
-        batch.extend(times.by_ref().take(128));
+        batch.extend(times.by_ref().take(batch_size));
         if batch.is_empty() {
             break;
         }

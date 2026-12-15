@@ -36,8 +36,7 @@ impl Rect {
         if self.w <= 0 || self.h <= 0 || self.x.checked_add(self.w).is_none() || self.y.checked_add(self.h).is_none() {
             return Err(anyhow!("녹화 영역이 잘못됐습니다"));
         }
-        crate::frame::rgba_len(self.w as u32, self.h as u32)
-            .filter(|&n| n <= isize::MAX as usize)
+        crate::frame::packable_len(self.w as u32, self.h as u32)
             .map(|n| n / 4)
             .ok_or_else(|| anyhow!("녹화 영역이 너무 큽니다"))
     }
@@ -1464,6 +1463,8 @@ mod tests {
 
     #[test]
     fn size_mismatch_is_an_error_not_a_crash() {
+        let large = Rect { x: 0, y: 0, w: 32_768, h: 32_768 };
+        assert!(large.checked_pixels().is_err());
         // 예전에는 세로 모니터에서 가로 방향 이미지를 세로 크기로 읽어 범위를 벗어나 프로그램이 꺼졌다
         let (tw, th, px) = rotated_texture(3, 5, 1);
         let tex = Texture { px: &px, pitch: tw * 4, w: tw, h: th, bpp: 4, hdr: false };

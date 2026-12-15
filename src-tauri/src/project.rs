@@ -724,15 +724,20 @@ impl Project {
         }
     }
 
-    fn map_all(&mut self, f: impl Fn(u32, u32, Vec<u8>) -> (u32, u32, Vec<u8>) + Sync) {
+    fn map_all(&mut self, target: Option<(u32, u32)>, f: impl Fn(u32, u32, Vec<u8>) -> (u32, u32, Vec<u8>) + Sync) {
         self.checkpoint();
         let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
         for fr in &self.frames {
             uniq.entry(fr.packed_key()).or_insert(fr);
         }
         let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
-        let done: std::collections::HashMap<usize, Frame> =
-            reps.par_iter().map(|&(k, fr)| (k, fr.map_pixels(&f))).collect();
+        let original = self.frames.first().map(|fr| (fr.width, fr.height));
+        let bytes = original.into_iter().chain(target).filter_map(|(w, h)| crate::frame::rgba_len(w, h)).max().unwrap_or(0);
+        let done: std::collections::HashMap<usize, Frame> = reps
+            .par_iter()
+            .with_min_len(crate::frame::min_chunk_len(reps.len(), bytes))
+            .map(|&(k, fr)| (k, fr.map_pixels(&f)))
+            .collect();
         self.frames = self.frames.iter().map(|fr| fr.share_pixels_from(&done[&fr.packed_key()])).collect();
     }
 
@@ -745,7 +750,7 @@ impl Project {
         let y = y.min(fh.saturating_sub(1));
         let w = w.clamp(1, fw - x);
         let h = h.clamp(1, fh - y);
-        self.map_all(move |sw, _sh, px| {
+        self.map_all(None, move |sw, _sh, px| {
             let mut out = vec![0u8; (w * h * 4) as usize];
             for row in 0..h {
                 let src = (((y + row) * sw + x) * 4) as usize;
@@ -782,7 +787,7 @@ impl Project {
 
     pub fn resize(&mut self, w: u32, h: u32, smooth: bool) {
         let (w, h) = (w.max(1), h.max(1));
-        self.map_all(move |sw, sh, px| (w, h, resize_rgba(sw, sh, &px, w, h, smooth)));
+        self.map_all(Some((w, h)), move |sw, sh, px| (w, h, resize_rgba(sw, sh, &px, w, h, smooth)));
     }
 
     /// 2·3·4배 초해상도 (학습된 ESPCN 모델, `superres.rs`)
@@ -850,7 +855,7 @@ impl Project {
     }
 
     pub fn rotate(&mut self, r: Rotate) {
-        self.map_all(move |w, h, px| rotate_rgba(w, h, &px, r));
+        self.map_all(None, move |w, h, px| rotate_rgba(w, h, &px, r));
     }
 
     /// 크기 변경과 회전을 한 번에 수행해 되돌리기도 한 단계로 남긴다.
@@ -859,7 +864,7 @@ impl Project {
             return;
         }
         let target = w.zip(h).map(|(tw, th)| (tw.max(1), th.max(1)));
-        self.map_all(move |sw, sh, px| {
+        self.map_all(target, move |sw, sh, px| {
             let (cw, ch, mut cur) = match target {
                 Some((tw, th)) => (tw, th, resize_rgba(sw, sh, &px, tw, th, smooth)),
                 None => (sw, sh, px),
@@ -954,6 +959,12 @@ pub fn resize_rgba(sw: u32, sh: u32, px: &[u8], w: u32, h: u32, smooth: bool) ->
     }
     if !smooth && let Some(out) = crate::simd::reduce_pixels(px, (sw, sh), (w, h)) {
         return out;
+    }
+    // 부드럽게 바꿀 때는 세로부터 계산해 원본 폭 × 새 높이만큼 중간 그림을 만든다.
+    // 아주 넓은 그림을 세로로 길게 늘릴 때는 가로부터 줄여 이 중간 그림을 피한다.
+    if smooth && sw > w && sh < h && crate::frame::import_rgba_len(sw, h).is_none() {
+        let narrow = resize_rgba(sw, sh, px, w, sh, true);
+        return resize_rgba(w, sh, &narrow, w, h, true);
     }
     // 크기 변경은 원본을 읽기만 하므로 한 장을 통째로 복사할 필요가 없다.
     let src = ImageRef::new(sw, sh, px, PixelType::U8x4).expect("bad source image");
@@ -1453,6 +1464,14 @@ mod tests {
         p.crop(1, 0, 2, 2);
         assert_eq!((p.frames[0].width, p.frames[0].height), (2, 2));
         assert_eq!(p.frames[0].rgba()[0], 1);
+    }
+
+    #[test]
+    fn stretching_a_wide_strip_does_not_need_a_giant_intermediate_image() {
+        let px = [72, 89, 185, 255].repeat(16_384);
+        let out = resize_rgba(16_384, 1, &px, 32, 16_384, true);
+        assert_eq!(out.len(), 32 * 16_384 * 4);
+        assert!(out.chunks_exact(4).all(|p| p == [72, 89, 185, 255]));
     }
 
     #[test]

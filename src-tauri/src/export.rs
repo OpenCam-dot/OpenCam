@@ -403,6 +403,25 @@ fn check_cancel() -> Result<()> {
     Ok(())
 }
 
+fn scaled_size(w: u32, h: u32, scale: u32) -> (u32, u32) {
+    // 가로가 아주 길면 100으로 나누기 전의 값이 u32를 넘을 수 있다.
+    let side = |n| (u64::from(n) * u64::from(scale) / 100).clamp(1, u64::from(u32::MAX)) as u32;
+    (side(w), side(h))
+}
+
+/// 확대할 그림을 만들기 전에 크기와 파일 형식을 확인한다.
+fn check_export_size(w: u32, h: u32, opt: &ExportOptions) -> Result<()> {
+    let (w, h) = scaled_size(w, h, opt.resize_percent.clamp(1, 400));
+    if crate::frame::packable_len(w, h).is_none() {
+        bail!("저장할 그림 한 장이 너무 큽니다 ({w}×{h}). 이미지 크기 비율을 줄여 주세요");
+    }
+    match opt.format {
+        Format::Gif if w.max(h) > u32::from(u16::MAX) => bail!("GIF는 가로와 세로가 각각 1~65535픽셀이어야 합니다"),
+        Format::Webp if w.max(h) > 16383 => bail!("WebP는 가로와 세로가 각각 1~16383픽셀이어야 합니다"),
+        _ => Ok(()),
+    }
+}
+
 /// 저장 전 가공. 원본 프로젝트는 건드리지 않는다.
 pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame> {
     let mut out: Vec<Frame> = frames.to_vec();
@@ -451,7 +470,10 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
     // 전체 시간은 u32를 넘을 수 있다 (600초 프레임 7200장이면 43억 ms)
     let total: u64 = out.iter().map(|f| u64::from(f.delay_ms)).sum();
     let progress = opt.embed_progress && total >= u64::from(s.embed_progress_min_sec) * 1000;
-    if scale != 100 || progress {
+    if (scale != 100 || progress) && let Some(first) = out.first() {
+        let (w, h) = (first.width, first.height);
+        let (nw, nh) = scaled_size(w, h, scale);
+        let bytes = crate::frame::rgba_len(w.max(nw), h.max(nh)).unwrap_or(usize::MAX);
         if scale != 100 && !progress {
             let mut uniq: std::collections::HashMap<usize, &Frame> = std::collections::HashMap::new();
             for f in &out {
@@ -460,10 +482,10 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
             let reps: Vec<(usize, &Frame)> = uniq.into_iter().collect();
             let resized: std::collections::HashMap<usize, Frame> = reps
                 .par_iter()
+                .with_min_len(crate::frame::min_chunk_len(reps.len(), bytes))
                 .map(|&(key, f)| {
                     let nf = f.map_pixels(|w, h, px| {
-                        let nw = (w * scale / 100).max(1);
-                        let nh = (h * scale / 100).max(1);
+                        let (nw, nh) = scaled_size(w, h, scale);
                         (nw, nh, resize_rgba(w, h, &px, nw, nh, true))
                     });
                     (key, nf)
@@ -482,12 +504,12 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
             out = out
                 .par_iter()
                 .zip(starts.par_iter())
+                .with_min_len(crate::frame::min_chunk_len(out.len(), bytes))
                 .map(|(f, &start)| {
                     f.map_pixels(|w, h, px| {
                         let (mut w, mut h, mut px) = (w, h, px);
                         if scale != 100 {
-                            let nw = (w * scale / 100).max(1);
-                            let nh = (h * scale / 100).max(1);
+                            let (nw, nh) = scaled_size(w, h, scale);
                             px = resize_rgba(w, h, &px, nw, nh, true);
                             (w, h) = (nw, nh);
                         }
@@ -534,8 +556,12 @@ pub fn export_checked(
     confirmed: Option<&Overwrites>,
     progress: Progress,
 ) -> Result<Vec<PathBuf>> {
-    if frames.is_empty() {
+    let Some(first) = frames.first() else {
         bail!("저장할 프레임이 없습니다");
+    };
+    check_export_size(first.width, first.height, opt)?;
+    if frames.iter().any(|f| (f.width, f.height) != (first.width, first.height)) {
+        bail!("프레임 크기가 서로 달라 저장할 수 없습니다");
     }
     progress(0.0, "준비 중");
     if opt.format == Format::Png {
@@ -1589,8 +1615,7 @@ impl Mp4Stream {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let rgba_bytes =
-            crate::frame::rgba_len(w, h).filter(|&n| n != 0).ok_or_else(|| anyhow!("녹화 크기가 잘못됐습니다"))?;
+        let rgba_bytes = crate::frame::packable_len(w, h).ok_or_else(|| anyhow!("녹화 크기가 잘못됐습니다"))?;
         let frame_bytes = rgba_bytes / 4 * format.bytes();
         let input = match format {
             CaptureFormat::Rgb24 => "rgb24",
@@ -3399,6 +3424,31 @@ mod tests {
         assert_eq!(first.iter().map(|f| u32::from(f.delay_cs)).sum::<u32>(), 65_536);
         assert!(first.iter().all(|f| f.canvas == red.rgba() && f.delay_cs >= 2));
         Ok(())
+    }
+
+    #[test]
+    fn export_checks_scaled_dimensions_before_allocating_or_writing() {
+        let mut opt = opts(Format::Png);
+        opt.resize_percent = 400;
+        assert_eq!(scaled_size(30_000_000, 1, 400), (120_000_000, 4));
+        assert_eq!(scaled_size(1, 1, 1), (1, 1));
+        assert!(check_export_size(3840, 2160, &opt).is_ok());
+        assert!(check_export_size(8192, 8192, &opt).is_err());
+        opt.format = Format::Gif;
+        assert!(check_export_size(16_383, 1, &opt).is_ok());
+        assert!(check_export_size(16_384, 1, &opt).is_err());
+        opt.format = Format::Webp;
+        assert!(check_export_size(4095, 1, &opt).is_ok());
+        let input = [Frame::from_rgba(4096, 1, &vec![0; 4096 * 4], 100)];
+        let dir = image_test_dir("scaled_size");
+        assert!(Mp4Stream::start(&dir.join("large.mp4"), 32_768, 32_768, 10, 90, true).is_err());
+        assert!(dir.read_dir().unwrap().next().is_none());
+        let path = dir.join("기존.webp");
+        std::fs::write(&path, b"original").unwrap();
+        let err = export(&input, &path, &opt, &Settings::default(), &|_, _| panic!("크기 확인이 먼저")).unwrap_err();
+        assert!(err.to_string().contains("16383"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

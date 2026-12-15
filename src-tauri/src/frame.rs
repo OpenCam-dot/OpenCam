@@ -45,6 +45,17 @@ pub fn rgba_len(width: u32, height: u32) -> Option<usize> {
     usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)
 }
 
+/// 프레임 압축 파일의 첫 네 바이트에 원본 크기가 들어간다. 4GiB부터는 0으로 돌아간다.
+pub fn packable_len(width: u32, height: u32) -> Option<usize> {
+    rgba_len(width, height).filter(|&n| n != 0 && n <= u32::MAX as usize)
+}
+
+/// 큰 그림은 동시에 처리하는 수를 줄인다. 한 장이 한도보다 크면 한 번에 한 장씩 처리한다.
+pub fn min_chunk_len(count: usize, frame_bytes: usize) -> usize {
+    let parallel = (MAX_FRAME_BYTES / frame_bytes.max(1)).max(1);
+    count.div_ceil(parallel).max(1)
+}
+
 /// 불러올 RGBA 버퍼 크기. 빈 그림이나 메모리 한도를 넘는 그림은 받지 않는다.
 pub fn import_rgba_len(width: u32, height: u32) -> Option<usize> {
     if width == 0 || height == 0 {
@@ -205,6 +216,17 @@ mod tests {
         assert_eq!(rgba_len(65535, 65535), Some(65535usize * 65535 * 4));
         #[cfg(target_pointer_width = "32")]
         assert_eq!(rgba_len(65535, 65535), None);
+    }
+
+    #[test]
+    fn packed_frames_must_fit_in_the_length_field() {
+        assert_eq!(packable_len(32_768, 32_768), None);
+        assert_eq!(packable_len(32_768, 32_767), Some(32_768 * 32_767 * 4));
+        assert_eq!(packable_len(0, 1), None);
+        assert_eq!(packable_len(u32::MAX, u32::MAX), None);
+        assert_eq!(min_chunk_len(15, 1024), 1);
+        assert_eq!(min_chunk_len(15, MAX_FRAME_BYTES / 2), 8);
+        assert_eq!(min_chunk_len(15, MAX_FRAME_BYTES * 2), 15);
     }
 
     #[test]

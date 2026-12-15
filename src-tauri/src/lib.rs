@@ -996,6 +996,12 @@ fn project_view(state: State<AppState>) -> ProjectView {
 
 #[tauri::command]
 async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
+    // 화면에서 확인한 크기를 실제로 메모리를 잡기 전에도 검사한다.
+    if let EditOp::Resize { w, h, .. } | EditOp::ResizeRotate { w: Some(w), h: Some(h), .. } = &op
+        && (!(1..=16384).contains(w) || !(1..=16384).contains(h))
+    {
+        return Err("가로와 세로는 각각 1~16384픽셀로 입력해 주세요".into());
+    }
     // 크기 바꾸기 같은 무거운 편집이 화면을 멈추지 않게 따로 돌린다
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
