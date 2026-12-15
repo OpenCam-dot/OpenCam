@@ -1584,7 +1584,7 @@ fn queue_frames(frame_bytes: usize) -> usize {
 
 /// 녹화하면서 MP4로 바로 저장. 프레임은 다른 스레드에서 ffmpeg로 보낸다.
 pub struct Mp4Stream {
-    pub path: PathBuf,
+    target: RecordingTemp,
     pub format: CaptureFormat,
     child: std::process::Child,
     frame_bytes: usize,
@@ -1630,33 +1630,35 @@ impl Mp4Stream {
         }
         cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         // 두 창에서 같은 시각에 녹화해도 다른 창의 영상을 덮어쓰지 않는다.
-        std::fs::File::create_new(path).context("새 MP4 파일을 만들 수 없습니다")?;
-        let mut child = cmd
-            .spawn()
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(path);
-            })
-            .context("ffmpeg 실행 실패")?;
+        let target = RecordingTemp::create(path).context("새 MP4 파일을 만들 수 없습니다")?;
+        let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
         let mut stdin = BufWriter::new(child.stdin.take().unwrap());
         // 녹화가 잠깐 밀려도 버틸 만큼만 쌓아 둔다 (너무 밀리면 녹화가 기다린다)
         let (tx, rx) = std::sync::mpsc::sync_channel::<(std::sync::Arc<Vec<u8>>, u32)>(queue_frames(frame_bytes));
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = failed.clone();
-        let writer = std::thread::spawn(move || {
-            for (px, copies) in rx {
-                for _ in 0..copies {
-                    if stdin.write_all(&px).is_err() {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return;
+        let writer = std::thread::Builder::new()
+            .name("opencam-mp4".into())
+            .spawn(move || {
+                for (px, copies) in rx {
+                    for _ in 0..copies {
+                        if stdin.write_all(&px).is_err() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
                     }
                 }
-            }
-            if stdin.flush().is_err() {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        });
+                if stdin.flush().is_err() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .inspect_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+            .context("MP4 기록을 시작할 수 없습니다")?;
         Ok(Mp4Stream {
-            path: path.to_path_buf(),
+            target,
             format,
             child,
             frame_bytes,
@@ -1664,6 +1666,10 @@ impl Mp4Stream {
             writer: Some(writer),
             failed,
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.target.path()
     }
 
     /// 더 저장할 수 없게 됐나 (디스크가 가득 참 등). 녹화하는 쪽이 보고 녹화를 멈춘다.
@@ -1689,11 +1695,18 @@ impl Mp4Stream {
         {
             self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let status = self.child.wait()?;
-        if !status.success() || self.failed() {
-            bail!("MP4 바로 저장 실패 (ffmpeg 종료 코드 {:?})", status.code());
+        let status = self.child.wait().inspect_err(|_| {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        });
+        if status.as_ref().is_ok_and(|s| s.success()) && !self.failed() {
+            return Ok(self.target.keep());
         }
-        Ok(self.path.clone())
+        // 기록이 중간에 끊겨도 이미 담은 영상은 복구할 수 있다. 빈 파일만 지운다.
+        if !self.target.path().metadata().is_ok_and(|m| m.len() == 0) {
+            self.target.keep();
+        }
+        bail!("MP4 바로 저장 실패 (ffmpeg 종료 코드 {:?})", status?.code())
     }
 }
 
@@ -1710,16 +1723,33 @@ impl Drop for Mp4Stream {
         if let Some(w) = self.writer.take() {
             let _ = w.join();
         }
-        let _ = std::fs::remove_file(&self.path);
+        // 인코더가 파일을 놓은 뒤 target이 정리한다.
     }
 }
 
 /// 영상과 같은 폴더에서 이번 녹화에 쓸 빈 파일을 먼저 확보한다.
 /// 이전 녹화의 파일이 남아 있으면 다른 이름으로 다시 시도한다.
 #[derive(Debug)]
-pub(crate) struct RecordingTemp(PathBuf);
+pub(crate) struct RecordingTemp {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
 
 impl RecordingTemp {
+    fn create(path: &Path) -> std::io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            // 코덱이 읽고 쓸 수 있게 하되 이름 바꾸기와 삭제는 파일을 놓을 때까지 막는다.
+            // 이름만 기억했다가 취소하면 그 자리에 새로 들어온 다른 파일을 지울 수 있다.
+            options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+        }
+        Ok(Self { path: path.to_owned(), file: Some(options.open(path)?) })
+    }
+
     fn reserve(video: &Path, kind: &str) -> Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1729,8 +1759,8 @@ impl RecordingTemp {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!(".opencam-{}-{seq}.{kind}.tmp", std::process::id());
             let path = dir.join(name);
-            match std::fs::File::create_new(&path) {
-                Ok(_) => return Ok(Self(path)),
+            match Self::create(&path) {
+                Ok(temp) => return Ok(temp),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e).context("녹화용 임시 파일을 만들 수 없습니다"),
             }
@@ -1742,14 +1772,19 @@ impl RecordingTemp {
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    fn keep(&mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
     }
 }
 
 impl Drop for RecordingTemp {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.0);
+        drop(self.file.take());
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -1769,10 +1804,25 @@ pub(crate) fn aac_encoder(audio: &RecordingTemp, rate: u32) -> Result<std::proce
     cmd.spawn().context("ffmpeg 실행 실패")
 }
 
+/// 녹화가 끝난 직후의 영상이다. 소리 입력을 기다리거나 합치는 사이에 바뀌면 덮어쓰지 않는다.
+pub(crate) struct VideoForMux<'a> {
+    path: &'a Path,
+    original: FileState,
+}
+
+impl<'a> VideoForMux<'a> {
+    pub(crate) fn new(path: &'a Path) -> Result<Self> {
+        let meta = file_state(path)?.filter(|m| m.is_file()).context("녹화한 영상을 찾을 수 없습니다")?;
+        Ok(Self { path, original: FileState::of(&meta) })
+    }
+}
+
 /// 소리와 함께 녹화한 MP4를 마무리한다: 소리 파일(`aac_encoder`가 만든 것)이 있으면 넣고,
 /// 파일 정보를 앞쪽으로 옮긴다(faststart). 영상도 소리도 다시 만들지 않고 그대로 옮긴다.
 /// 소리가 영상보다 조금 길 수 있어 영상 길이(total)에서 자른다. 실패하면 원래 MP4는 그대로 남는다.
-pub fn finish_mp4(video: &Path, audio: Option<&Path>, total: std::time::Duration) -> Result<()> {
+pub(crate) fn finish_mp4(input: &VideoForMux<'_>, audio: Option<&Path>, total: std::time::Duration) -> Result<()> {
+    let video = input.path;
+    check_unchanged(video, Some(input.original))?;
     let mut cmd = ffmpeg()?;
     // 새 파일로 만든 뒤 성공했을 때만 원래 파일과 바꾼다
     let mut tmp = RecordingTemp::reserve(video, "mux")?;
@@ -1792,15 +1842,18 @@ pub fn finish_mp4(video: &Path, audio: Option<&Path>, total: std::time::Duration
         bail!("ffmpeg 종료 코드 {:?}", status.code());
     }
     // 막 만든 MP4는 백신 같은 다른 프로그램이 잠깐 잡고 있을 수 있어, 바꾸기를 몇 번 다시 해 본다
-    let mut tries = 0;
-    while let Err(e) = std::fs::rename(tmp.path(), video) {
-        tries += 1;
-        if tries >= 5 {
-            return Err(e).context("마무리한 파일로 바꾸지 못했습니다");
+    drop(tmp.file.take());
+    for attempt in 1..=5 {
+        check_unchanged(video, Some(input.original))?;
+        match std::fs::rename(tmp.path(), video) {
+            Ok(()) => {
+                tmp.keep(); // 이동을 끝냈으므로 이전 경로를 지우지 않는다.
+                break;
+            }
+            Err(e) if attempt == 5 => return Err(e).context("마무리한 파일로 바꾸지 못했습니다"),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    tmp.0.clear(); // 이동을 끝냈으므로 이전 경로를 지우지 않는다.
     Ok(())
 }
 
@@ -2260,6 +2313,55 @@ mod tests {
     }
 
     #[test]
+    fn failed_encoder_does_not_leave_an_empty_recording() {
+        let dir = image_test_dir("empty_recording");
+        let path = dir.join("빈 영상.mp4");
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
+        // 첫 장을 쓰기 전에 인코더가 종료된 상황을 재현한다.
+        stream.child.kill().unwrap();
+        assert!(stream.finish().is_err());
+        assert!(!path.exists());
+        // 도중에 멈춘 경우에는 사용자가 복구할 수 있는 데이터를 남겨 둔다.
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
+        stream.child.kill().unwrap();
+        stream.child.wait().unwrap();
+        std::fs::write(&path, b"partial").unwrap();
+        assert!(stream.finish().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_cannot_take_over_a_pending_recording_name() {
+        let dir = image_test_dir("recording_names");
+        let video = dir.join("영상.mp4");
+        let stream = Mp4Stream::start(&video, 16, 16, 10, 80, true).unwrap();
+        let temp = RecordingTemp::audio(&video).unwrap();
+        let sound = temp.path().to_owned();
+        let moved = dir.join("이동");
+        let mut replaced = Vec::new();
+        for path in [&sound, &video] {
+            if std::fs::rename(path, &moved).is_ok() {
+                std::fs::File::create_new(path).unwrap().write_all(b"another file").unwrap();
+                replaced.push(path);
+                let _ = std::fs::remove_file(&moved);
+            }
+        }
+        drop(temp);
+        drop(stream);
+        for path in [&sound, &video] {
+            if replaced.contains(&path) {
+                assert_eq!(std::fs::read(path).unwrap(), b"another file");
+            } else {
+                assert!(!path.exists());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn abandoned_direct_mp4_leaves_no_file() {
         let dir = std::env::temp_dir().join(format!("opencam_mp4_drop_{}", std::process::id()));
         let path = dir.join("v.mp4");
@@ -2307,7 +2409,8 @@ mod tests {
             .collect();
         encoder.stdin.take().unwrap().write_all(&pcm).unwrap();
         assert!(encoder.wait().unwrap().success());
-        finish_mp4(&video, Some(audio.path()), std::time::Duration::from_secs(1)).unwrap();
+        let capture = VideoForMux::new(&video).unwrap();
+        finish_mp4(&capture, Some(audio.path()), std::time::Duration::from_secs(1)).unwrap();
         drop(audio);
         let (has_audio, secs) = probe_audio(&video);
         assert!(has_audio);
@@ -2326,11 +2429,14 @@ mod tests {
         assert!((0.46..0.54).contains(&(onset as f64 / 48000.0)), "음이 시작한 때 {}초", onset as f64 / 48000.0);
         // 소리 파일이 없으면 실패하고, 원래 영상은 그대로 남는다
         let kept = std::fs::read(&video).unwrap();
-        assert!(finish_mp4(&video, Some(&dir.join("none.tmp")), std::time::Duration::from_secs(1)).is_err());
+        // 소리를 기다리는 동안 같은 자리에 다른 영상이 들어오면 재시도해도 바꾸지 않는다.
+        assert!(finish_mp4(&capture, None, std::time::Duration::from_secs(1)).is_err());
+        let updated = VideoForMux::new(&video).unwrap();
+        assert!(finish_mp4(&updated, Some(&dir.join("none.tmp")), std::time::Duration::from_secs(1)).is_err());
         assert_eq!(std::fs::read(&video).unwrap(), kept);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         // 소리 없이 마무리만 해도 된다
-        finish_mp4(&video, None, std::time::Duration::from_secs(1)).unwrap();
+        finish_mp4(&updated, None, std::time::Duration::from_secs(1)).unwrap();
         assert!(probe_audio(&video).0, "이미 들어 있는 소리는 그대로");
         assert_eq!(std::fs::read(&old_audio).unwrap(), b"old audio");
         assert_eq!(std::fs::read(&old_mux).unwrap(), b"old mux");

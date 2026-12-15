@@ -246,8 +246,8 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     // MP4에 넣을 소리. 녹화 시간이 흐르기 시작한 때와 멈춘 때를 알려 줘 영상과 맞춘다.
     let audio = opts.audio.take();
     let space = direct.as_ref().and_then(|out| {
-        let files = audio.as_ref().map(|a| storage::MuxFiles { video: out.path.clone(), audio: a.path().to_owned() });
-        storage::Watch::start(out.path.parent()?.to_owned(), files)
+        let files = audio.as_ref().map(|a| storage::MuxFiles { video: out.path().to_owned(), audio: a.path().to_owned() });
+        storage::Watch::start(out.path().parent()?.to_owned(), files)
     });
     // MP4에 넣은 프레임 수. 녹화 시간 × FPS만큼 되도록 맞춰 넣는다.
     let mut written = 0u64;
@@ -448,23 +448,25 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
 /// 소리 길이를 영상 길이(total)에 맞춰 마무리하고 MP4에 넣는다. 문제가 있었으면 사용자에게 알릴 말을 돌려준다.
 /// 소리와 함께 녹화한 MP4는 마무리(faststart)를 미뤄 두었으므로, 소리를 못 넣어도 여기서 마무리한다.
 fn finish_sound(audio: AudioCapture, saved: &Result<PathBuf, String>, total: Duration) -> Option<String> {
-    let mut file = match audio.finish(total) {
+    let video = saved.as_ref().ok().map(|path| crate::export::VideoForMux::new(path));
+    let result = audio.finish(total);
+    let video = match video? {
+        Ok(video) => video,
+        Err(e) => return Some(format!("소리를 넣을 영상을 확인하지 못했습니다 ({e:#})")),
+    };
+    let mut file = match result {
         Ok(file) => file,
         Err(e) => {
-            if let Ok(path) = saved {
-                let _ = crate::export::finish_mp4(path, None, total);
-            }
+            let _ = crate::export::finish_mp4(&video, None, total);
             return Some(format!("소리를 녹음하지 못했습니다 ({e:#})"));
         }
     };
-    // 영상을 저장하지 못했으면 할 일이 없다
-    let path = saved.as_ref().ok()?;
     let sound = (file.frames > 0).then_some(file.path());
-    match crate::export::finish_mp4(path, sound, total) {
+    match crate::export::finish_mp4(&video, sound, total) {
         Ok(()) => file.warning.take(),
         Err(e) => {
             // 소리 없이라도 파일 마무리는 해 둔다 (실패해도 MP4는 재생된다)
-            let _ = crate::export::finish_mp4(path, None, total);
+            let _ = crate::export::finish_mp4(&video, None, total);
             Some(format!("소리를 영상에 넣지 못했습니다 ({e:#})"))
         }
     }
