@@ -2,17 +2,9 @@
 
 2026-12-14에 어셈블리 실험판 `0d13444`에서 분리한 로컬 브랜치 `experiment/gpu-native-performance`의 안내다. 0.2.8 정식판과 버전 번호가 같다. 실행 파일은 서명하지 않았다.
 
-## 실행 파일 선택
+## OpenCam 녹화 설정
 
-| 실행 파일 | 쓰임 | 필요한 것 |
-| --- | --- | --- |
-| `OpenCam.exe` | 영역·창·전체 화면 녹화, 편집, GIF와 동영상 저장 | WebView2 Runtime. LLVM-MinGW 조립판은 동봉한 로더도 필요 |
-| `OpenCam-native.exe` | 모니터 하나를 골라 MP4로 바로 저장하는 Win32 실험판 | 녹화할 모니터와 저장 공간 |
-| `mp4-bench.exe` | 녹화 없이 같은 영상을 여러 번 저장해 시간과 압축 메모리를 비교하는 콘솔 도구 | 임시 파일을 만들 공간 |
-
-세 실행 파일에는 각각 [FFmpeg와 코덱](../media/README.md)이 들어 있다. 일반 앱은 정식판과 설정·복구 위치를 공유하므로 기존 작업을 먼저 저장하고 한 버전씩 실행한다. 네이티브 창은 일반 앱 설정을 읽기만 한다.
-
-### 일반 앱
+설치판과 포터블판 모두 `OpenCam.exe` 하나로 녹화와 편집을 한다. [FFmpeg와 코덱](../media/README.md)은 앱에 들어 있다. WebView2 Runtime이 필요하고 LLVM-MinGW 조립판은 동봉한 로더도 필요하다. 정식판과 설정·복구 위치를 공유하므로 기존 작업을 먼저 저장하고 한 버전씩 실행한다.
 
 1. 설정 → 녹화의 **녹화와 편집 저장에 GPU 우선 사용**은 기본으로 켜져 있다. 이전 설정에 선택이 저장돼 있다면 그 값을 유지한다. 이 설정은 MP4에만 적용된다.
 2. 녹화 중 바로 저장하려면 **녹화 중 MP4로 바로 저장하기**를 켠다. 긴 영상이 필요하고 편집을 하지 않을 때 **MP4만 저장하고 편집용 프레임은 모으지 않기**도 켤 수 있다.
@@ -20,7 +12,7 @@
 
 MP4만 저장하면 편집 복사본이 없다. 디스크 공간과 첫 시험 파일의 재생 여부를 확인하는 것이 좋다. 바로 저장 자체를 끄면 편집용 프레임 수집이 다시 켜진다.
 
-#### MP4를 1분 넘게 녹화하려면
+### MP4를 1분 넘게 녹화하려면
 
 이 실험판은 **일반 녹화와 MP4 모두 기본 무제한**이다. 예전에 설정한 녹화 시간 제한은 적용하지 않는다. MP4 파일로 저장하려면 녹화창에서 **MP4 저장**을 켠다. 창이 좁으면 **☰** 메뉴에서 켤 수 있다.
 
@@ -36,13 +28,13 @@ MP4만 저장하면 편집 복사본이 없다. 디스크 공간과 첫 시험 �
 
 **MP4만 저장하고 편집용 프레임은 모으지 않기**를 켜면 캡처부터 FFmpeg 입력까지 픽셀당 4바이트 중 투명도 1바이트를 뺀다. 한 장의 전송량이 25% 줄어든다. 1080p 8장 또는 4K 2장이 대기 중이면 원본 픽셀은 약 47.5MiB다. 캡처 버퍼, 인코더, 앱 자체의 메모리는 따로 필요하다. 압축된 파일 크기는 내용과 화질에 따라 달라진다.
 
-#### 편집 메모리 한도
+### 편집 메모리 한도
 
 설정 → 녹화에서 **자동**과 **직접 입력**을 고른다. 자동은 녹화나 파일 불러오기 등 작업을 시작할 때 [Windows가 알려 주는 메모리](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex)를 확인한다. 전체 RAM의 1/8과 사용 가능한 RAM의 절반 중 작은 값을 64~65536MB 범위로 맞춘다. 예를 들어 RAM이 16GB이고 6GB가 남으면 약 2GB, 2GB가 남으면 약 1GB다. 정보를 받지 못하면 1024MB를 쓴다.
 
 설정에 표시한 값은 그때의 예상치다. 작업을 시작할 때 한도를 정하면 도중에 바뀌지 않는다. 편집용 프레임을 쌓는 양을 제한하며 화면 표시, 인코더, 편집 기록 등에도 메모리가 필요하다. 자동으로 쓰다가 직접 입력으로 돌아가면 이전 입력값이 남아 있다. 이전 버전에 저장한 4096MB는 옛 기본값이라 자동으로 바뀐다. 다른 숫자는 직접 입력으로 유지한다.
 
-#### 저장 공간 경고
+### 저장 공간 경고
 
 MP4를 저장할 드라이브의 남은 공간을 확인한다. 녹화 중에는 일시정지를 포함해 약 2초마다 확인한다. **PC 소리**를 녹음하면 마무리 때 필요한 공간을 현재 영상과 소리 파일 크기의 합으로 예상해 미리 뺀다.
 
@@ -54,17 +46,9 @@ MP4를 저장할 드라이브의 남은 공간을 확인한다. 녹화 중에는
 | 256MB 미만 | 공간이 매우 부족하다는 긴급 안내 |
 | 소리를 합칠 예상 공간도 부족 | 저장 공간 확보 요청 |
 
-화면에서 1MB는 1,048,576바이트, 1GB는 1024MB로 센다. 안내를 눌러 닫아도 녹화 버튼에 경고 표시가 남고, 충분한 공간이 생기면 사라진다. Win32 녹화기에서는 아래쪽에 안내가 나온다. 경고가 떠도 자동으로 멈추거나 파일을 나누지 않는다. 여유가 부족해지면 일찍 저장하거나 공간을 확보한다.
+화면에서 1MB는 1,048,576바이트, 1GB는 1024MB로 센다. 안내를 눌러 닫아도 녹화 버튼에 경고 표시가 남고, 충분한 공간이 생기면 사라진다. 경고가 떠도 자동으로 멈추거나 파일을 나누지 않는다. 여유가 부족해지면 일찍 저장하거나 공간을 확보한다.
 
 무제한 녹화 중에도 디스크가 가득 차거나 인코더가 중단되면 저장에 실패할 수 있다. 같은 장면과 설정으로 짧게 시험 녹화해서 필요한 용량을 가늠한다. 예를 들어 평균 10Mbps라면 한 시간에 약 4.5GB다. PC 소리를 넣으면 마지막에 원래 영상과 소리, 합친 파일이 함께 있으므로 예상 완성 파일 크기의 두 배 이상에 여유를 둔다.
-
-### 네이티브 녹화기
-
-모니터와 15·24·30·50·60 FPS 중 하나를 고른다. 커서, PC 소리, GPU를 선택한 뒤 **녹화 시작**을 누른다. 소리 녹음은 새 창을 열 때마다 꺼져 있다. 창에 표시된 폴더·품질과 파일명 규칙은 기존 설정을 따른다. 모니터가 바뀌면 **새로 고침**을 누른다.
-
-**녹화 타이머**는 기본 무제한이다. 목록에서 고르거나 `0:05:00`처럼 시:분:초로 입력한다. `05:00`처럼 분:초로 적어도 된다. 녹화 중에는 인코더와 함께 녹화 시간 또는 타이머의 남은 시간이 보인다. 녹화를 끝내면 무제한으로 돌아간다. **정지 및 저장**을 누르거나 창을 닫으면 파일 마무리를 기다린다. 준비 중에는 취소할 수 있다. 다른 창에서 같은 이름의 파일을 만들었으면 그 파일을 덮어쓰지 않는다. Windows에서 녹화 창을 캡처에서 제외할 수 없으면 시작을 중단한다.
-
-Win32로 먼저 분리한 범위는 녹화 창이다. 편집, 효과 타임라인, 영역 선택, 전역 단축키는 일반 앱에 남겼다. 두 실행 파일은 캡처·녹화·소리·저장 코드를 공유한다. 네이티브 창은 Tauri와 WebView2를 로드하지 않는다. 편집 화면까지 옮길지는 실제 PC에서 창별 메모리와 시작 시간을 비교하고 결정할 수 있다.
 
 ## 바뀐 동작
 
@@ -81,33 +65,46 @@ Windows용 Rust 도구 모음과 Node.js 24를 쓴다. 어셈블리 재조립은
 npm ci
 npm run media:build
 npm run build
-npm run native:build
 rustup target add x86_64-pc-windows-gnullvm
 npm run asm:build
-npm run asm:native
 npm run asm:test -- --no-run
 npm run asm:check
 npm run asm:compare
 npm run perf:mp4
 ```
 
-`native:build`는 기본 대상의 `native/target/release/opencam-native.exe`를 만든다. `CARGO_TARGET_DIR`를 정했으면 그 폴더를 쓴다. 어셈블리 묶음은 명령마다 출력 경로가 따로 찍힌다. `asm:test`의 `--no-run`은 검사 파일만 만든다. Windows에서 이 옵션을 빼면 PC 소리를 받는 검사도 실행된다.
+어셈블리 묶음은 명령마다 출력 경로가 따로 찍힌다. `asm:test`의 `--no-run`은 검사 파일만 만든다. Windows에서 이 옵션을 빼면 PC 소리를 받는 검사도 실행된다.
 
 `npm run perf:mp4`는 촬영과 소리 없이 1280×720 합성 화면 120장을 60 FPS로 저장하고 크기와 길이를 다시 읽어 확인한다. 예열 한 번을 빼고 순서를 바꿔 다섯 번 잰 중앙값을 출력한다. 편집용 압축을 포함하는 RGBA와 MP4만 내보내는 RGBA·RGB24를 비교한다. 입력 그림은 측정 전에 준비한다. GPU를 사용할 수 있으면 GPU에서도 두 입력 형식을 비교한다. 이 도구도 Windows x64에서 실행한다.
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
-cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored d3d_crop --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored bench_static_frame_sharing --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored bench_capture_comparison --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored default_mp4_keeps_recording_past_one_minute --nocapture
-cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --ignored native_tests --nocapture
 ```
 
-처음 두 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. 조립한 검사 파일도 출력 폴더에서 `.\OpenCam-tests.exe --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1`로 실행하면 같은 검사를 뺀다.
+첫 번째 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. 조립한 검사 파일도 출력 폴더에서 `.\OpenCam-tests.exe --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1`로 실행하면 같은 검사를 뺀다.
 
-Win32 검사는 실제 컨트롤에 가짜 녹화 작업을 붙인다. D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
+D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
+
+### 개발용 네이티브 녹화기 실험
+
+일반 빌드와 배포에서 제외한다. 이 창을 따로 시험할 때만 `npm run native:build` 또는 재조립용 `npm run asm:native`를 실행한다. 기본 빌드 경로는 `native/target/release/opencam-native.exe`다. `CARGO_TARGET_DIR`를 정했으면 그 폴더를 쓴다. 일반 앱 설정은 읽기만 한다.
+
+모니터와 15·24·30·50·60 FPS 중 하나를 고른다. 커서, PC 소리, GPU를 선택한 뒤 **녹화 시작**을 누른다. 소리 녹음은 새 창을 열 때마다 꺼져 있다. 창에 표시된 폴더·품질과 파일명 규칙은 기존 설정을 따른다. 모니터가 바뀌면 **새로 고침**을 누른다.
+
+**녹화 타이머**는 기본 무제한이다. 목록에서 고르거나 `0:05:00`처럼 시:분:초로 입력한다. `05:00`처럼 분:초로 적어도 된다. 녹화 중에는 인코더와 함께 녹화 시간 또는 타이머의 남은 시간이 보인다. 녹화를 끝내면 무제한으로 돌아간다. **정지 및 저장**을 누르거나 창을 닫으면 파일 마무리를 기다린다. 준비 중에는 취소할 수 있다. 다른 창에서 같은 이름의 파일을 만들었으면 그 파일을 덮어쓰지 않는다. Windows에서 녹화 창을 캡처에서 제외할 수 없으면 시작을 중단한다.
+
+Win32로 먼저 분리한 범위는 녹화 창이다. 편집, 효과 타임라인, 영역 선택, 전역 단축키는 일반 앱에 남겼다. 두 실행 파일은 캡처·녹화·소리·저장 코드를 공유한다. 네이티브 창은 Tauri와 WebView2를 로드하지 않는다. 편집 화면까지 옮길지는 실제 PC에서 창별 메모리와 시작 시간을 비교하고 결정할 수 있다.
+
+Win32 검사는 실제 컨트롤에 가짜 녹화 작업을 붙인다.
+
+```sh
+cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
+cargo test --manifest-path native/Cargo.toml --bin opencam-native -- --ignored native_tests --nocapture
+```
 
 ## 이전 측정 결과
 

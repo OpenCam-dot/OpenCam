@@ -8,13 +8,13 @@
 >
 > 새 설정에서는 MP4를 저장할 때 사용할 수 있는 GPU를 먼저 찾고, 편집용 메모리 한도는 PC에 맞춰 자동으로 정합니다. 두 항목 모두 **설정 → 녹화**에서 바꿀 수 있습니다. 파일 관리에서 큰 동영상은 첫 장면으로 미리 볼 수 있습니다.
 >
-> [긴 녹화 설정과 저장 공간 경고](docs/performance.md#mp4를-1분-넘게-녹화하려면) · [GPU와 네이티브 녹화기](docs/performance.md) · [어셈블리 실험](docs/assembly.md) · [다시 조립하는 법](scripts/asm/REBUILD.md)
+> [긴 녹화 설정과 저장 공간 경고](docs/performance.md#mp4를-1분-넘게-녹화하려면) · [GPU 가속과 녹화 설정](docs/performance.md) · [어셈블리 실험](docs/assembly.md) · [다시 조립하는 법](scripts/asm/REBUILD.md)
 >
 > 아래 다운로드는 정식판입니다.
 
 ## 다운로드
 
-[Releases](https://github.com/OpenCam-dot/OpenCam/releases) 페이지에서 받으세요.
+[Releases](https://github.com/OpenCam-dot/OpenCam/releases)에서 설치판과 포터블판 중 하나만 받으세요. 두 버전 모두 녹화와 편집을 지원합니다.
 
 - `OpenCam_x.y.z_x64-setup.exe`: 설치 파일. 시작 메뉴에 등록되고 "앱 및 기능"에서 지울 수 있습니다.
 - `OpenCam_x.y.z_x64_portable.zip`: 설치 없이 압축만 풀어 실행하는 버전.

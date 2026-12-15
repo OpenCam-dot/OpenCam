@@ -19,8 +19,7 @@ npm ci
 npm run media:build
 npm run build
 cargo build --release --locked --manifest-path src-tauri/Cargo.toml --bin opencam --features tauri/custom-protocol
-npm run native:build
-npm run media:check -- src-tauri/target/release/opencam.exe native/target/release/opencam-native.exe
+npm run media:check
 ```
 
 - [packages.json](packages.json)의 원본과 도구를 받아 SHA-256을 확인한다. 다운로드는 `src-tauri/target/media/archives`, 구성마다 다른 빌드 폴더는 `src-tauri/target/media-*`, 연결할 라이브러리는 `src-tauri/target/media/out`에 둔다. 처음 한 번과 구성 변경 또는 빌드 폴더 정리 후에 `npm run media:build`를 실행한다. 확인한 다운로드가 있으면 다시 받지 않는다.
