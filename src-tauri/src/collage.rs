@@ -84,21 +84,27 @@ fn base_canvas(o: &CollageOptions, cells: &[(u32, u32, u32, u32)], bg_image: Opt
             [r, g, b, o.background_alpha].repeat((w * h) as usize)
         }
     };
-    if o.draw_border {
+    if o.draw_border && (o.gap != 0 || o.margin != 0) {
         let [r, g, b] = o.border_color;
-        let mut inside = vec![false; (w * h) as usize];
-        for &(x, y, cw, ch) in cells {
-            for yy in y..(y + ch).min(h) {
-                for xx in x..(x + cw).min(w) {
-                    inside[(yy * w + xx) as usize] = true;
+        let line = [r, g, b, 255];
+        let pitch = w as usize * 4;
+        let mut end = 0;
+        // cells는 왼쪽 위부터 한 줄씩 들어 있다. 칸 사이와 여백만 칠하면 화면 크기의 표시판이 필요 없다.
+        for band in cells.chunks(o.cols.clamp(1, 10) as usize) {
+            let (_, y, _, ch) = band[0];
+            let start = y as usize * pitch;
+            crate::simd::fill(&mut px[end..start], line);
+            end = (y + ch) as usize * pitch;
+            for row in px[start..end].chunks_exact_mut(pitch) {
+                let mut left = 0;
+                for &(x, _, cw, _) in band {
+                    crate::simd::fill(&mut row[left..x as usize * 4], line);
+                    left = (x + cw) as usize * 4;
                 }
+                crate::simd::fill(&mut row[left..], line);
             }
         }
-        for (i, p) in px.chunks_exact_mut(4).enumerate() {
-            if !inside[i] {
-                p.copy_from_slice(&[r, g, b, 255]);
-            }
-        }
+        crate::simd::fill(&mut px[end..], line);
     }
     px
 }
@@ -108,6 +114,9 @@ fn fit_cover(w: u32, h: u32, px: &[u8], tw: u32, th: u32) -> Vec<u8> {
     let s = (tw as f32 / w as f32).max(th as f32 / h as f32);
     let (nw, nh) = (((w as f32 * s).ceil() as u32).max(tw), ((h as f32 * s).ceil() as u32).max(th));
     let big = crate::project::resize_rgba(w, h, px, nw, nh, true);
+    if (nw, nh) == (tw, th) {
+        return big;
+    }
     let (ox, oy) = ((nw - tw) / 2, (nh - th) / 2);
     let mut out = Vec::with_capacity((tw * th * 4) as usize);
     for y in 0..th {
@@ -336,6 +345,38 @@ mod tests {
     }
 
     #[test]
+    fn borders_leave_each_cell_and_its_alpha_intact() {
+        let mut o = opts(PlayMode::Hold);
+        o.width = 47;
+        o.height = 33;
+        o.background = [1, 2, 3];
+        o.background_alpha = 8;
+        o.border_color = [55, 29, 105];
+        let image = (47, 33, (0..47 * 33 * 4).map(|i| (i * 93) as u8).collect::<Vec<_>>());
+        for (cols, rows, margin, gap) in [(1, 1, 0, 0), (1, 3, 2, 4), (3, 2, 0, 5), (4, 7, 4, 0), (10, 10, 2, 2)] {
+            (o.cols, o.rows, o.margin, o.gap) = (cols, rows, margin, gap);
+            let layout = cells(&o);
+            for img in [None, Some(&image)] {
+                for border in [false, true] {
+                    o.draw_border = border;
+                    let actual = base_canvas(&o, &layout, img);
+                    for (i, p) in actual.as_chunks::<4>().0.iter().enumerate() {
+                        let (x, y) = (i as u32 % o.width, i as u32 / o.width);
+                        let inside =
+                            layout.iter().any(|&(l, t, w, h)| (l..l + w).contains(&x) && (t..t + h).contains(&y));
+                        let expected: &[u8] = match (border && !inside, img) {
+                            (true, _) => &[55, 29, 105, 255],
+                            (false, Some(img)) => &img.2[i * 4..][..4],
+                            (false, None) => &[1, 2, 3, 8],
+                        };
+                        assert_eq!(p, expected, "{cols}×{rows} 중 ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn margin_or_gap_larger_than_canvas_is_an_error() {
         // 예전에는 칸이 캔버스 밖으로 나가 그리다가 프로그램이 꺼졌다
         let mut o = opts(PlayMode::Hold);
@@ -368,7 +409,9 @@ mod tests {
     fn play_modes_total_time() {
         let a = clip(4, 100, 10); // 400ms
         let b = clip(2, 100, 200); // 200ms
-        let total = |m| make(&[a.clone(), b.clone()], &opts(m), None, usize::MAX).unwrap().iter().map(|f| f.delay_ms).sum::<u32>();
+        let total = |m| {
+            make(&[a.clone(), b.clone()], &opts(m), None, usize::MAX).unwrap().iter().map(|f| f.delay_ms).sum::<u32>()
+        };
         assert_eq!(total(PlayMode::Hold), 400);
         assert_eq!(total(PlayMode::Repeat), 400);
         assert_eq!(total(PlayMode::Sync), 400);

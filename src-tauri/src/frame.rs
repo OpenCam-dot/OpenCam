@@ -30,10 +30,9 @@ impl CaptureFormat {
         if self == Self::Rgba {
             return pixels;
         }
-        let mut rgba = Vec::with_capacity(pixels.len() / 3 * 4);
-        for &[r, g, b] in pixels.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
+        let n = pixels.len() / 3;
+        let mut rgba = vec![0; n * 4];
+        crate::simd::unpack_rgb(&pixels[..n * 3], &mut rgba, false);
         Arc::new(rgba)
     }
 }

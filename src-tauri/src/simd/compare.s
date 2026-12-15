@@ -49,6 +49,41 @@ oc_equal:
     vzeroupper
     ret
 
+# 영상 요약은 한 줄의 표본만 읽는다. 인덱스는 픽셀 단위다.
+.p2align 5
+.Lsample_order:
+    .long 0, 1, 2, 3, 4, 5, 6, 7
+.Lsample_threshold:
+    .fill 32, 1, 20
+.globl oc_sampled
+oc_sampled:
+    vmovd xmm0, r9d
+    vpbroadcastd ymm0, xmm0
+    vpmulld ymm0, ymm0, [rip + .Lsample_order]
+    shl r9, 5
+    vpxor ymm5, ymm5, ymm5
+    xor eax, eax
+.Lsample_next:
+    vpcmpeqd ymm1, ymm1, ymm1
+    vmovdqa ymm2, ymm1
+    vpgatherdd ymm3, [rcx + ymm0 * 4], ymm1
+    vpgatherdd ymm4, [rdx + ymm0 * 4], ymm2
+    vpsubusb ymm1, ymm3, ymm4
+    vpsubusb ymm2, ymm4, ymm3
+    vpor ymm1, ymm1, ymm2
+    vpsubusb ymm1, ymm1, [rip + .Lsample_threshold]
+    vpcmpeqd ymm1, ymm1, ymm5
+    vmovmskps r10d, ymm1
+    xor r10d, 255
+    popcnt r10d, r10d
+    add rax, r10
+    add rcx, r9
+    add rdx, r9
+    sub r8, 8
+    jnz .Lsample_next
+    vzeroupper
+    ret
+
 # R9D는 채널 기준, 다섯 번째 인자는 네 채널 합 기준, 여섯 번째 인자는 허용 픽셀 수
 .p2align 4
 .globl oc_changed

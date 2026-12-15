@@ -1,5 +1,49 @@
 use super::prefix;
 
+/// 위나 아래 한 줄만 칠해져 있으면 그 줄의 이웃 세 칸으로 색과 투명도를 정한다.
+pub fn spread_row(src: &[u8], dst: &mut [u8]) {
+    assert!(dst.len().checked_add(8) == Some(src.len()));
+    let n = prefix::<16>(dst.len());
+    avx2!({
+        if n != 0 {
+            // 네 픽셀마다 양옆을 더해 여섯 픽셀을 읽고 가운데 네 픽셀만 쓴다.
+            unsafe { super::x64::oc_spread(src.as_ptr(), dst.as_mut_ptr(), n) };
+        }
+    });
+    for (i, d) in dst.iter_mut().enumerate().skip(n) {
+        *d = ((u16::from(src[i]) + u16::from(src[i + 4]) + u16::from(src[i + 8])) / 3) as u8;
+    }
+}
+
+/// 지운 영역만 이웃 아홉 칸의 평균으로 바꾼다. 투명도는 바꾸지 않는다.
+pub fn smooth_row(rows: [&[u8]; 3], dst: &mut [u8], span: std::ops::Range<usize>) {
+    let w = dst.len() / 4;
+    assert!(rows.iter().all(|r| r.len() == dst.len()) && span.end <= w);
+    if span.is_empty() {
+        return;
+    }
+    let start = span.start.max(1);
+    let n = prefix::<4>(span.end.min(w - 1).saturating_sub(start));
+    avx2!({
+        if n > 0 {
+            // 세 줄에서 처리 구간 좌우로 한 픽셀을 더 읽는다. 출력은 구간 안에서만 쓴다.
+            let [a, b, c] = rows.map(|r| r[(start - 1) * 4..].as_ptr());
+            unsafe { super::x64::oc_smooth(a, b, c, dst[start * 4..].as_mut_ptr(), n * 4) };
+        }
+    });
+    for x in (span.start..start).chain(start + n..span.end) {
+        let mut sums = [0u16; 3];
+        for row in rows {
+            for j in [x.saturating_sub(1), x, (x + 1).min(w - 1)] {
+                for c in 0..3 {
+                    sums[c] += u16::from(row[j * 4 + c]);
+                }
+            }
+        }
+        dst[x * 4..x * 4 + 3].copy_from_slice(&sums.map(|s| (s / 9) as u8));
+    }
+}
+
 /// 밝기 변화가 기준값을 넘는 곳에 검은 윤곽선을 긋는다. 알파는 유지한다.
 pub fn outline(lum: &[f32], px: &mut [u8], w: usize, h: usize, threshold: f32) {
     assert_eq!(w.checked_mul(h), Some(lum.len()));

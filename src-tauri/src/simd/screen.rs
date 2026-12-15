@@ -1,6 +1,62 @@
 //! 모니터에서 받은 화면을 녹화에 쓸 방향과 색 순서로 바꾼다.
 use super::prefix;
 
+/// 돋보기에서 BGRA 한 칸을 불투명한 세 칸으로 늘린다.
+pub fn lens_row(src: &[u8], dst: &mut [u8]) {
+    assert!(src.len().is_multiple_of(4) && src.len().checked_mul(3) == Some(dst.len()));
+    let n = prefix::<32>(src.len());
+    avx2!({
+        if n > 0 {
+            // 32바이트를 읽고 출력에 96바이트를 쓴다.
+            unsafe { super::x64::oc_lens(src.as_ptr(), dst.as_mut_ptr(), n) };
+        }
+    });
+    for (p, out) in src[n..].as_chunks::<4>().0.iter().zip(dst[n * 3..].as_chunks_mut::<12>().0) {
+        let cell = [p[0], p[1], p[2], 255];
+        for d in out.as_chunks_mut::<4>().0 {
+            d.copy_from_slice(&cell);
+        }
+    }
+}
+
+/// 픽셀을 섞지 않고 가로와 세로를 정확히 1/2, 1/3, 1/4로 줄인다.
+pub fn reduce_pixels(src: &[u8], (sw, sh): (u32, u32), (w, h): (u32, u32)) -> Option<Vec<u8>> {
+    let width = (w as usize).checked_mul(4)?;
+    let n = prefix::<32>(width);
+    let size = width.checked_mul(h as usize)?;
+    // 큰 출력에서는 기존 크기 변경 함수보다 빨라지지 않는 경우가 있었다.
+    if n == 0 || size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    let k = sw / w;
+    if !matches!(k, 2..=4) || w * k != sw || h.checked_mul(k)? != sh {
+        return None;
+    }
+    let pitch = (sw as usize).checked_mul(4)?;
+    if pitch.checked_mul(sh as usize)? != src.len() {
+        return None;
+    }
+    let mut out = Vec::<u8>::with_capacity(size);
+    let k = k as usize;
+    // 각 사각형의 가운데 칸을 선택한다. 짝수 폭이면 오른쪽 아래 칸이다.
+    let mid = k / 2;
+    for lines in src.chunks_exact(pitch * k) {
+        let row = &lines[mid * pitch..][..pitch];
+        avx2!({
+            // 한 줄의 앞 n × k바이트만 읽고, 확보한 공간에 n바이트를 남김없이 쓴다.
+            // n은 출력 한 줄보다 길지 않고 전체 줄 수와 용량은 위에서 확인했다.
+            unsafe {
+                super::x64::oc_reduce(row.as_ptr(), out.spare_capacity_mut().as_mut_ptr().cast(), n, k);
+                out.set_len(out.len() + n);
+            }
+        });
+        for p in row[n * k..].chunks_exact(4 * k) {
+            out.extend_from_slice(&p[mid * 4..][..4]);
+        }
+    }
+    Some(out)
+}
+
 /// MP4만 저장할 때 알파를 빼고 바로 RGB를 만든다. 크기가 맞지 않으면 쓰지 않는다.
 pub fn pack_rgb(src: &[u8], dst: &mut [u8], bgra: bool) {
     assert!(src.len().is_multiple_of(4) && dst.len() == src.len() / 4 * 3);
@@ -14,6 +70,22 @@ pub fn pack_rgb(src: &[u8], dst: &mut [u8], bgra: bool) {
     let (r, b) = if bgra { (2, 0) } else { (0, 2) };
     for (p, d) in src[n..].as_chunks::<4>().0.iter().zip(dst[n / 4 * 3..].as_chunks_mut::<3>().0) {
         *d = [p[r], p[1], p[b]];
+    }
+}
+
+/// RGB를 PNG의 RGBA 또는 커서용 BGRA로 바꾼다.
+pub fn unpack_rgb(src: &[u8], dst: &mut [u8], bgra: bool) {
+    assert!(dst.len().is_multiple_of(4) && src.len() == dst.len() / 4 * 3);
+    let n = prefix::<48>(src.len());
+    avx2!({
+        if n != 0 {
+            // 입력 48바이트마다 출력에 64바이트를 확보했다.
+            unsafe { super::x64::oc_unpack_rgb(src.as_ptr(), dst.as_mut_ptr(), n, bgra as u32) };
+        }
+    });
+    let (r, b) = if bgra { (2, 0) } else { (0, 2) };
+    for (p, d) in src[n..].as_chunks::<3>().0.iter().zip(dst[n / 3 * 4..].as_chunks_mut::<4>().0) {
+        *d = [p[r], p[1], p[b], 255];
     }
 }
 

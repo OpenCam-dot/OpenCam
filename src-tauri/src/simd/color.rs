@@ -1,6 +1,22 @@
 //! 색상 표와 밝기 변환. 그림의 알파와 마지막 픽셀 뒤의 바이트는 바꾸지 않는다.
 use super::prefix;
 
+/// 글자 모양에 따라 원본 투명도 위에 검정 또는 글자색을 쓴다.
+pub fn glyph_row(px: &mut [u8], mask: &[u8], ink: [u8; 3]) {
+    assert_eq!(mask.len().checked_mul(4), Some(px.len()));
+    let n = prefix::<4>(mask.len());
+    avx2!({
+        if n > 0 {
+            let [r, g, b] = ink;
+            // 마스크 한 칸마다 픽셀 네 바이트를 읽고 쓴다.
+            unsafe { super::x64::oc_glyph(px.as_mut_ptr(), mask.as_ptr(), n, u32::from_le_bytes([r, g, b, 0])) };
+        }
+    });
+    for (p, &m) in px[n * 4..].as_chunks_mut::<4>().0.iter_mut().zip(&mask[n..]) {
+        p[..3].copy_from_slice(if m >= 128 { &ink } else { &[0; 3] });
+    }
+}
+
 pub fn fill(px: &mut [u8], color: [u8; 4]) {
     let n = prefix::<32>(px.len());
     avx2!({

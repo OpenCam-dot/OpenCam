@@ -96,6 +96,7 @@ fn main() {
         for i in (0..=520).chain([1023, 1024, 4095, 4096, 4097, 8192, 8193, 12353, 16383]) {
             let x = a.buffer(i, left);
             let y = b.buffer(i, left);
+            simd::spread_row(c.buffer(i + 8, left), y);
             let z = c.buffer(i * 2, left);
             for (j, v) in x.iter_mut().enumerate() {
                 *v = (j * 419 + 247) as u8;
@@ -103,6 +104,9 @@ fn main() {
             y.copy_from_slice(x);
             std::hint::black_box(simd::equal(x, y));
             std::hint::black_box(simd::changed_pixels(x, y, 5, 7, usize::MAX));
+            for step in [1, 2, 3, 7, 12, 29, 127] {
+                std::hint::black_box(simd::sampled_changes(x, y, step));
+            }
             std::hint::black_box(simd::visible_span(x));
             std::hint::black_box(simd::compare::disposal_span(x, y));
             std::hint::black_box(simd::sum(x, simd::Weight::Alpha));
@@ -123,6 +127,45 @@ fn main() {
                 let out = c.buffer(i / 4 * 3, left);
                 simd::pack_rgb(x, out, true);
                 simd::pack_rgb(x, out, false);
+                simd::unpack_rgb(out, y, true);
+                simd::unpack_rgb(out, y, false);
+                let w = i / 4;
+                if w >= 2 {
+                    simd::corner_rows(x, y, w / 2, 0);
+                    simd::corner_rows(x, y, w / 2, w / 2 - 1);
+                }
+                if w > 0 && w <= 200 {
+                    let block = c.buffer(3 * i + 6, left);
+                    for weight in [simd::Weight::All, simd::Weight::Alpha] {
+                        std::hint::black_box(simd::cell_sum(block, i + 3, w, 3, weight));
+                    }
+                }
+                x.fill(0);
+                let colors = x.as_chunks::<4>().0;
+                std::hint::black_box(simd::prefer_gif_edges(colors));
+                assert_eq!(simd::gif_edges(colors).last().unwrap_or(0), colors.len());
+                std::hint::black_box(simd::palette_map(
+                    x.as_chunks::<4>().0,
+                    y.as_chunks::<4>().0,
+                ));
+                for k in [2, 3, 4] {
+                    let size = (w as u32, 1);
+                    let large = (w as u32 * k, k);
+                    if i * k as usize * k as usize <= PAGE {
+                        let src = c.buffer(i * k as usize * k as usize, left);
+                        let _ = std::hint::black_box(simd::reduce_pixels(src, large, size));
+                    }
+                }
+                simd::lens_row(x, c.buffer(3 * i, left));
+                simd::glyph_row(x, c.buffer(w, left), [42, 127, 255]);
+                std::hint::black_box(simd::key_mask(x, [5, 19, 65], 11.));
+                simd::smooth_row([x, x, x], y, 0..w);
+                let dx = c.floats(w, left);
+                dx.fill(0.3);
+                simd::restore_color(y, dx);
+                simd::shade_row(y, None, dx, 0.2, simd::Shade::Vignette(1., 0.6));
+                simd::shade_row(y, Some(x), dx, 0.8, simd::Shade::Iris(0.35));
+                simd::shade_row(y, None, dx, 0.1, simd::Shade::Shadow(5., 0.23));
             }
             bgra::bgra_row_to_rgba(x, y);
             assert_eq!(simd::same_bgra(x, y), i % 4 == 0);
@@ -137,6 +180,11 @@ fn main() {
             simd::grayscale(x, Some(123.));
             simd::table(x, &lut);
             simd::stereo16(x, &mut vec![1]);
+            for (bytes, float) in [(2, false), (3, false), (4, false), (4, true)] {
+                for channels in 1..=8 {
+                    simd::pcm_blocks(x, channels, bytes, float, &mut vec![1]);
+                }
+            }
             for m in [
                 simd::Mix::Fade(255),
                 simd::Mix::Rgb(y),
@@ -232,7 +280,23 @@ fn main() {
                 }
             }
         }
-        for channels in [1, 4, 32, 64] {
+        for (cin, cout) in [(64, 32), (32, 16), (32, 9), (32, 4)] {
+            for w in [3, 4, 5, 32, 64, 155] {
+                let acc = a.floats(w * cout, left);
+                let input = b.floats(w * cin, left);
+                let kernel = c.floats(cin * cout * 3, left);
+                input.fill(1.);
+                kernel.fill(1.);
+                acc.fill(0.);
+                if simd::conv_three(acc, input, kernel, cin, cout) {
+                    assert_eq!(acc[0], (cin * 2) as f32);
+                    assert_eq!(acc[cout], (cin * 3) as f32);
+                    assert_eq!(acc[w * cout - 1], (cin * 2) as f32);
+                }
+                cases += 1;
+            }
+        }
+        for channels in [1, 2, 3, 4, 5, 32, 64, 96, 192] {
             for width in [4, 9, 16, 32, 64] {
                 let acc = a.floats(width, left);
                 let input = b.floats(channels, left);

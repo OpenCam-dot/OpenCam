@@ -320,6 +320,8 @@ fn to_stereo16(fmt: &Format, data: &[u8], out: &mut Vec<u8>) {
         return crate::simd::stereo16(data, out);
     }
     let n = fmt.sample_bytes();
+    let used = crate::simd::pcm_blocks(data, fmt.channels, n, fmt.sample == Sample::F32, out);
+    let data = &data[used..];
     let read = |frame: &[u8], ch: usize| -> f32 {
         let b = &frame[ch * n..];
         match fmt.sample {
@@ -674,6 +676,38 @@ mod tests {
         track.put(1000 * 10_000, &bytes(&[5, 5])).unwrap();
         assert_eq!(track.frames, 1001);
         assert_eq!(&samples(&track.out)[2000..], &[5, 5]);
+    }
+
+    #[test]
+    fn stereo_blocks_match_one_frame_at_a_time() {
+        let mut state = 0x7125_9863u32;
+        let input: Vec<_> = (0..32 * 1024 + 11)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        for channels in 1..=8 {
+            for sample in [Sample::F32, Sample::I16, Sample::I24, Sample::I32] {
+                let fmt = Format { sample, channels, rate: 48000 };
+                let stride = fmt.block();
+                for len in [0, 3 * stride + 1, 4 * stride, 9 * stride - 1, input.len() - 3] {
+                    let data = &input[3..][..len];
+                    let mut want = vec![5, 9, 1];
+                    let mut actual = want.clone();
+                    for frame in data.chunks_exact(stride) {
+                        to_stereo16(&fmt, frame, &mut want);
+                    }
+                    to_stereo16(&fmt, data, &mut actual);
+                    assert_eq!(actual.len(), want.len());
+                    if let Some(i) = want.iter().zip(&actual).position(|(x, y)| x != y) {
+                        panic!("{sample:?} {channels}채널 {len}바이트 중 {i}번 값이 다릅니다");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

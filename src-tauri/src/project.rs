@@ -884,16 +884,12 @@ pub fn change_ratio(a: &[u8], b: &[u8], w: u32, h: u32) -> f32 {
         let changed = crate::simd::changed_pixels(&a[..n * 4], &b[..n * 4], 20, 1020, usize::MAX);
         return changed as f32 / n.max(1) as f32;
     }
-    let (mut changed, mut total) = (0u32, 0u32);
-    for y in (0..h).step_by(step as usize) {
-        for x in (0..w).step_by(step as usize) {
-            let i = ((y * w + x) * 4) as usize;
-            total += 1;
-            // 비슷한 프레임 판정과 같은 허용치(20)
-            if (0..4).any(|k| (a[i + k] as i32 - b[i + k] as i32).abs() > 20) {
-                changed += 1;
-            }
-        }
+    let mut changed = 0;
+    let pitch = w as usize * 4;
+    let total = w.div_ceil(step) * h.div_ceil(step);
+    for y in (0..h as usize).step_by(step as usize) {
+        let range = y * pitch..(y + 1) * pitch;
+        changed += crate::simd::sampled_changes(&a[range.clone()], &b[range], step as usize);
     }
     changed as f32 / total.max(1) as f32
 }
@@ -949,11 +945,18 @@ pub fn find_similar(
 }
 
 pub fn resize_rgba(sw: u32, sh: u32, px: &[u8], w: u32, h: u32, smooth: bool) -> Vec<u8> {
-    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image};
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
+    };
     if (sw, sh) == (w, h) {
         return px.to_vec();
     }
-    let src = Image::from_vec_u8(sw, sh, px.to_vec(), PixelType::U8x4).expect("bad source image");
+    if !smooth && let Some(out) = crate::simd::reduce_pixels(px, (sw, sh), (w, h)) {
+        return out;
+    }
+    // 크기 변경은 원본을 읽기만 하므로 한 장을 통째로 복사할 필요가 없다.
+    let src = ImageRef::new(sw, sh, px, PixelType::U8x4).expect("bad source image");
     let mut dst = Image::new(w, h, PixelType::U8x4);
     let alg = if smooth { ResizeAlg::Convolution(FilterType::Lanczos3) } else { ResizeAlg::Nearest };
     Resizer::new().resize(&src, &mut dst, &ResizeOptions::new().resize_alg(alg)).expect("resize failed");

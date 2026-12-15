@@ -732,12 +732,17 @@ fn write_gif<W: Write>(
                 // 바뀐 곳이 없으면 1×1 투명 프레임으로 시간만 잇는다
                 (x0, y0, x1, y1) = (0, 0, 1, 1);
             }
-            // 바뀌지 않은 픽셀은 알파 0으로 넣어 투명 색 하나로 모이게 한다
-            let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0));
-            for y in y0..y1 {
-                let row = &px[(y * w + x0) * 4..(y * w + x1) * 4];
-                rgba.extend(row.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| imagequant::RGBA::new(r, g, b, a)));
-            }
+            // 전체를 쓸 때는 위에서 투명도까지 정리한 그림을 그대로 넘긴다.
+            // 일부만 바뀐 장은 필요한 사각형만 남겨 큰 원본을 계속 들고 있지 않게 한다.
+            let rgba = if (x0, y0, x1, y1) == (0, 0, w, h) {
+                px
+            } else {
+                let mut area = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+                for y in y0..y1 {
+                    area.extend_from_slice(&px[(y * w + x0) * 4..(y * w + x1) * 4]);
+                }
+                area
+            };
             if dispose == gif::DisposalMethod::Background {
                 // 다음 장은 표시 뒤 사각형 전체가 지워진 상태를 기준으로 판단한다.
                 for y in y0..y1 {
@@ -757,7 +762,8 @@ fn write_gif<W: Write>(
                 let mut attr = imagequant::new();
                 attr.set_quality(0, quality.clamp(1, 100))?;
                 // 팔레트를 다듬을 때도 원본이 필요하다. 색을 줄일 때 잠깐 빌려서 한 장 더 복사하지 않는다.
-                let mut img = attr.new_image_borrowed(&px, bw, bh, 0.0)?;
+                let px = rgba_colors(&px);
+                let mut img = attr.new_image_borrowed(px, bw, bh, 0.0)?;
                 for &[r, g, b] in colors.iter().take(255) {
                     img.add_fixed_color(imagequant::RGBA::new(r, g, b, 255))?;
                 }
@@ -767,12 +773,12 @@ fn write_gif<W: Write>(
                 drop(res);
                 drop(img);
                 check_cancel()?;
-                refine_nearest(&px, &mut palette, &mut indices, colors, 3);
+                refine_nearest(px, &mut palette, &mut indices, colors, 3);
                 if s.gif_dither {
                     // 다듬은 팔레트로 디더링만 다시 한다
                     let mut res = imagequant::QuantizationResult::from_palette(&attr, &palette, 0.0)?;
                     res.set_dithering_level(1.0)?;
-                    (palette, indices) = res.remapped(&mut attr.new_image(px, bw, bh, 0.0)?)?;
+                    (palette, indices) = res.remapped(&mut attr.new_image_borrowed(px, bw, bh, 0.0)?)?;
                 }
                 let mut frame = gif::Frame {
                     left: x0 as u16,
@@ -907,35 +913,96 @@ impl GifRun {
     }
 }
 
+// RGBA 한 개와 바이트 네 개는 빈틈 없이 같은 순서로 놓이고 정렬도 같다.
+const _: () = {
+    use imagequant::RGBA;
+    assert!(size_of::<RGBA>() == 4 && align_of::<RGBA>() == 1);
+    assert!(std::mem::offset_of!(RGBA, r) == 0 && std::mem::offset_of!(RGBA, g) == 1);
+    assert!(std::mem::offset_of!(RGBA, b) == 2 && std::mem::offset_of!(RGBA, a) == 3);
+};
+
+fn rgba_colors(px: &[u8]) -> &[imagequant::RGBA] {
+    assert!(px.len().is_multiple_of(4));
+    // 위에서 확인한 u8 네 개는 모든 비트 조합이 유효하다. 원본 수명 동안 읽기만 한다.
+    unsafe { std::slice::from_raw_parts(px.as_ptr().cast(), px.len() / 4) }
+}
+
+fn rgba_bytes(px: &[imagequant::RGBA]) -> &[[u8; 4]] {
+    // 위와 같은 배치이며 수명과 픽셀 개수는 그대로다.
+    unsafe { std::slice::from_raw_parts(px.as_ptr().cast(), px.len()) }
+}
+
+const GIF_PREFIX: usize = 16_384;
+const GIF_COLOR_LIMIT: usize = 12_288;
+
+/// 처음 16,384픽셀에서 빨강과 초록만 봐도 색이 너무 많으면 색 목록을 만들지 않는다.
+/// 파랑이 달라 실제 색이 더 많은 경우는 원래 검사에서 잡는다. 투명 픽셀의 숨은 색은 세지 않는다.
+fn too_many_gif_colors(px: &[imagequant::RGBA]) -> bool {
+    if px.len() <= GIF_COLOR_LIMIT {
+        return false;
+    }
+    let mut seen = [0u64; 1024];
+    for p in px.iter().take(GIF_PREFIX) {
+        if p.a != 0 {
+            let rg = u16::from_le_bytes([p.r, p.g]) as usize;
+            seen[rg / 64] |= 1 << (rg % 64);
+        }
+    }
+    seen.iter().map(|v| v.count_ones()).sum::<u32>() > GIF_COLOR_LIMIT as u32
+}
+
 /// 팔레트를 바꿔도 같은 원본 색은 항상 같은 번호를 받는다. 묶음과 개수를 한 번만 구한다.
 fn group_colors(px: &[imagequant::RGBA]) -> Option<(Vec<GifColor>, Vec<GifRun>)> {
-    use std::collections::hash_map::{Entry, HashMap};
     if px.len() > 32 * 1024 * 1024 {
         return None;
     }
+    if crate::simd::prefer_gif_edges(rgba_bytes(px)) {
+        collect_runs::<true>(px)
+    } else if too_many_gif_colors(px) {
+        None
+    } else {
+        collect_runs::<false>(px)
+    }
+}
+
+/// 어느 쪽을 쓸지 한 장에 한 번만 정한다. 4,096칸이 넘는 구간은 같은 번호로 나눠 적는다.
+fn collect_runs<const BATCH: bool>(px: &[imagequant::RGBA]) -> Option<(Vec<GifColor>, Vec<GifRun>)> {
+    use std::collections::hash_map::{Entry, HashMap};
     let mut map: HashMap<u32, u32, std::hash::BuildHasherDefault<ColorHasher>> = HashMap::default();
     let mut colors = Vec::new();
     let mut runs = Vec::with_capacity(px.len().min(262_144));
+    let mut edges = crate::simd::gif_edges(rgba_bytes(px));
+    let mut next = 0;
     let mut first = 0;
     while first < px.len() {
         let p = px[first];
         let stop = (first + GifRun::MAX_LEN).min(px.len());
         let mut end = first + 1;
+        if BATCH {
+            if first == next {
+                next = edges.next().expect("마지막 구간은 그림 끝까지 이어집니다");
+            }
+            end = stop.min(next);
+        }
         if p.a == 0 {
-            while end < stop && px[end].a == 0 {
-                end += 1;
+            if !BATCH {
+                while end < stop && px[end].a == 0 {
+                    end += 1;
+                }
             }
             runs.push(GifRun::new(GifRun::TRANSPARENT, end - first));
         } else {
-            while end < stop && px[end] == p {
-                end += 1;
+            if !BATCH {
+                while end < stop && px[end] == p {
+                    end += 1;
+                }
             }
-            let key = u32::from(p.r) << 16 | u32::from(p.g) << 8 | u32::from(p.b);
+            let key = u32::from_le_bytes([p.r, p.g, p.b, 0]);
             let id = match map.entry(key) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
                     // 처음부터 색이 대부분 다르거나 목록이 너무 크면 직접 찾는다.
-                    if (first < 16_384 && colors.len() >= 12_288) || colors.len() == GifRun::TRANSPARENT as usize {
+                    if (first < GIF_PREFIX && colors.len() >= GIF_COLOR_LIMIT) || colors.len() == GifRun::TRANSPARENT as usize {
                         return None;
                     }
                     let id = colors.len() as u32;
@@ -966,7 +1033,7 @@ impl std::hash::Hasher for ColorHasher {
         }
     }
     fn write_u32(&mut self, v: u32) {
-        // 곱한 값의 아래 비트는 입력의 아래 비트(파랑)에만 달려 있어서 위 비트를 섞어 내린다
+        // 곱한 값의 아래 비트는 입력의 아래 비트에만 달려 있어서 위 비트를 섞어 내린다
         let h = u64::from(v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = h ^ (h >> 29);
     }
@@ -1106,23 +1173,28 @@ fn quantize_shared(frames: &[Frame], quality: u8) -> Result<(Vec<u8>, Vec<u8>, V
     let mut attr = imagequant::new();
     attr.set_quality(0, quality.clamp(1, 100))?;
     let mut hist = imagequant::Histogram::new(&attr);
-    let to_img = |f: &Frame| -> Result<imagequant::Image<'static>> {
-        let px: Vec<imagequant::RGBA> =
-            f.rgba().chunks_exact(4).map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3])).collect();
-        Ok(attr.new_image(px, f.width as usize, f.height as usize, 0.0)?)
-    };
+    // 팔레트를 만들 때와 색 번호를 매길 때 모두 압축을 푼 메모리를 그대로 빌려 쓴다.
+    let mut pixels = Vec::new();
     for f in frames {
         check_cancel()?;
-        hist.add_image(&attr, &mut to_img(f)?)?;
+        f.decode_into(&mut pixels);
+        let mut img = attr.new_image_borrowed(rgba_colors(&pixels), f.width as usize, f.height as usize, 0.0)?;
+        hist.add_image(&attr, &mut img)?;
     }
+    drop(pixels);
     let mut res = hist.quantize(&attr)?;
     res.set_dithering_level(1.0)?;
     let mapped = frames
         .par_iter()
-        .map_init(|| res.clone(), |res, f| -> Result<_> {
-            check_cancel()?;
-            Ok(res.remapped(&mut to_img(f)?)?)
-        })
+        .map_init(
+            || (res.clone(), Vec::new()),
+            |(res, pixels), f| -> Result<_> {
+                check_cancel()?;
+                f.decode_into(pixels);
+                let mut img = attr.new_image_borrowed(rgba_colors(pixels), f.width as usize, f.height as usize, 0.0)?;
+                Ok(res.remapped(&mut img)?)
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
     // 파일에는 팔레트가 하나만 들어간다. 그런데 색 번호를 매길 때마다 팔레트가 조금씩 다듬어져
     // 프레임마다 팔레트가 다를 수 있다. 마지막 프레임 것을 쓰되, 팔레트가 다른 프레임은
@@ -1148,15 +1220,7 @@ fn quantize_shared(frames: &[Frame], quality: u8) -> Result<(Vec<u8>, Vec<u8>, V
 
 /// from 팔레트의 색 번호를 to 팔레트에서 가장 가까운 색의 번호로 바꾸는 표
 fn palette_map(from: &[imagequant::RGBA], to: &[imagequant::RGBA]) -> [u8; 256] {
-    let mut table = [0u8; 256];
-    for (i, c) in from.iter().enumerate().take(256) {
-        let dist = |t: &imagequant::RGBA| {
-            let d = |a: u8, b: u8| (a as i32 - b as i32).pow(2);
-            d(c.r, t.r) + d(c.g, t.g) + d(c.b, t.b) + d(c.a, t.a) * 2
-        };
-        table[i] = to.iter().enumerate().min_by_key(|(_, t)| dist(t)).map_or(0, |(k, _)| k as u8);
-    }
-    table
+    crate::simd::palette_map(rgba_bytes(from), rgba_bytes(to))
 }
 
 /// APNG 프레임 시간은 "분자/분모 초"이고 둘 다 u16이다.
@@ -2759,6 +2823,51 @@ mod tests {
         assert_eq!(gif_batch(3840 * 2160, 24), 6);
         assert_eq!(gif_batch(7680 * 4320, 24), 1);
         assert_eq!(gif_batch(9999 * 9999, 24), 1);
+    }
+
+    #[test]
+    fn gif_color_limit_skips_only_definitely_distinct_visible_colors() {
+        use imagequant::RGBA;
+        let mut px: Vec<_> = (0..GIF_COLOR_LIMIT)
+            .map(|i| RGBA::new(i as u8, (i >> 8) as u8, 42, 255))
+            .collect();
+        assert!(!too_many_gif_colors(&px));
+        assert!(group_colors(&px).is_some());
+        let extra = RGBA::new(255, 255, 0, 255);
+        px.push(extra);
+        assert!(too_many_gif_colors(&px));
+        assert!(group_colors(&px).is_none());
+        px[GIF_COLOR_LIMIT].a = 0;
+        assert!(!too_many_gif_colors(&px));
+        assert!(group_colors(&px).is_some());
+        // 빨강·초록이 같고 파랑만 다른 색까지는 원래 검사가 구분한다.
+        px[GIF_COLOR_LIMIT] = RGBA::new(0, 0, 43, 255);
+        assert!(!too_many_gif_colors(&px));
+        assert!(group_colors(&px).is_none());
+        px[GIF_COLOR_LIMIT] = px[0];
+        px.resize(GIF_PREFIX, px[0]);
+        px.push(extra);
+        assert!(!too_many_gif_colors(&px));
+        assert!(group_colors(&px).is_some());
+    }
+
+    #[test]
+    fn gif_both_groupings_split_runs_in_the_same_place() {
+        use imagequant::RGBA;
+        let mut px = Vec::new();
+        for span in [1, 2, 4, 5, 8, 64, 65, 4095, 4096, 4097, 12453] {
+            px.extend((0..span).map(|i| RGBA::new(i as u8, 22, 33, 0)));
+            for alpha in [1, 125, 255] {
+                px.extend(std::iter::repeat_n(RGBA::new(span as u8, 40, 53, alpha), span));
+            }
+        }
+        let (a, seq) = collect_runs::<false>(&px).unwrap();
+        let (b, batch) = collect_runs::<true>(&px).unwrap();
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(x, y)| x.color == y.color && x.count == y.count));
+        assert_eq!(seq.len(), batch.len());
+        assert!(seq.iter().zip(&batch).all(|(x, y)| x.0 == y.0));
+        assert_eq!(batch.iter().map(GifRun::len).sum::<usize>(), px.len());
     }
 
     #[test]

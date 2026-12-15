@@ -4,11 +4,6 @@
 use crate::effects::{Region, Rgb, box_blur, clamp8, luma};
 use crate::simd::{Mix, mix};
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// 배경 흐림: 타원 안은 또렷하고 밖으로 갈수록 흐리게. 위치·크기는 프레임에 대한 %
 #[allow(clippy::too_many_arguments)]
 pub fn iris_blur(px: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, rx: f32, ry: f32, radius: u32, feather: f32) {
@@ -17,7 +12,8 @@ pub fn iris_blur(px: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, rx: f32, ry: f
     let (cx, cy) = (w as f32 * cx / 100.0, h as f32 * cy / 100.0);
     let (rx, ry) = ((w as f32 * rx / 100.0).max(1.0), (h as f32 * ry / 100.0).max(1.0));
     let f = (feather / 100.0).max(0.01);
-    crate::effects::radial_mask(px, Some(&soft), w, h, (cx, cy), (rx, ry), |d| smoothstep(1., 1. + f, d));
+    let width = ((1. + f) - 1.0).max(1e-6);
+    crate::effects::radial_mask(px, Some(&soft), w, h, (cx, cy), (rx, ry), crate::simd::Shade::Iris(width));
 }
 
 /// 색상 곡선: (0,0) (64,어두운 곳) (128,중간) (192,밝은 곳) (255,255)을 지나는 부드러운 곡선.
@@ -131,42 +127,54 @@ const ASCII_GLYPHS: [[u8; 7]; 10] = [
     [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01111], // '@'
 ];
 
+/// 글자 10개의 가로줄을 셀 너비에 맞춰 둔다. 마지막 한 줄은 글자 위아래의 빈칸이다.
+fn glyph_rows(width: usize) -> Vec<u8> {
+    let mut rows = vec![0; (ASCII_GLYPHS.len() * 7 + 1) * width];
+    for x in 0..width {
+        let gx = ((x as f32 + 0.5) / width as f32 * 7.0 - 1.0).floor();
+        if (0.0..5.0).contains(&gx) {
+            for (i, &bits) in ASCII_GLYPHS.iter().flatten().enumerate() {
+                if bits & (0b10000 >> gx as u32) != 0 {
+                    rows[i * width + x] = 255;
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// 아스키 아트: cell 크기 칸마다 밝기에 맞는 글자를 그린다. color면 글자를 그 칸의 평균 색으로
 pub fn ascii(px: &mut [u8], w: u32, h: u32, cell: u32, color: bool) {
     let cell = cell.clamp(4, 64);
-    let src = px.to_vec();
-    for p in px.chunks_exact_mut(4) {
-        p[..3].fill(0);
-    }
+    let full = glyph_rows(cell as usize);
+    let last = glyph_rows((w % cell) as usize);
     for by in (0..h).step_by(cell as usize) {
+        let y1 = (by + cell).min(h);
+        let mut lines = [0i32; 64];
+        for y in by..y1 {
+            lines[(y - by) as usize] = (((y - by) as f32 + 0.5) / (y1 - by) as f32 * 9.0 - 1.0).floor() as i32;
+        }
         for bx in (0..w).step_by(cell as usize) {
-            let (x1, y1) = ((bx + cell).min(w), (by + cell).min(h));
-            let mut sum = [0u64; 4];
-            for y in by..y1 {
-                let row = &src[((y * w + bx) * 4) as usize..((y * w + x1) * 4) as usize];
-                for (s, v) in sum.iter_mut().zip(crate::simd::sum(row, crate::simd::Weight::All)) {
-                    *s += v;
-                }
-            }
-            let [r, g, b, n] = sum;
+            let x1 = (bx + cell).min(w);
+            let width = (x1 - bx) as usize;
+            let rows = if x1 - bx == cell { &full } else { &last };
+            // 칸끼리 겹치지 않으므로 이 칸의 평균을 구한 뒤 바로 덮어써도 된다.
+            let [r, g, b, n] = crate::simd::cell_sum(
+                &px[((by * w + bx) * 4) as usize..],
+                w as usize * 4,
+                width,
+                (y1 - by) as usize,
+                crate::simd::Weight::All,
+            );
             let avg = [r, g, b].map(|s| (s / n.max(1)) as u8);
             let l = luma(&[avg[0], avg[1], avg[2], 255]);
-            let glyph = &ASCII_GLYPHS[((l / 256.0) * 10.0) as usize];
+            let index = ((l / 256.0) * 10.0) as usize;
             let ink = if color { avg } else { [255, 255, 255] };
-            // 5×7 글자를 칸 크기에 맞게 늘린다 (둘레는 조금 비운다)
-            let (gw, gh) = ((x1 - bx) as f32, (y1 - by) as f32);
             for y in by..y1 {
-                for x in bx..x1 {
-                    let gx = (((x - bx) as f32 + 0.5) / gw * 7.0 - 1.0).floor();
-                    let gy = (((y - by) as f32 + 0.5) / gh * 9.0 - 1.0).floor();
-                    if !(0.0..5.0).contains(&gx) || !(0.0..7.0).contains(&gy) {
-                        continue;
-                    }
-                    if glyph[gy as usize] & (0b10000 >> gx as u32) != 0 {
-                        let i = ((y * w + x) * 4) as usize;
-                        px[i..i + 3].copy_from_slice(&ink);
-                    }
-                }
+                let line = lines[(y - by) as usize];
+                let i = if (0..7).contains(&line) { index * 7 + line as usize } else { ASCII_GLYPHS.len() * 7 };
+                let row = &mut px[((y * w + bx) * 4) as usize..][..width * 4];
+                crate::simd::glyph_row(row, &rows[i * width..][..width], ink);
             }
         }
     }
@@ -188,50 +196,54 @@ pub fn chroma_key(px: &mut [u8], w: u32, h: u32, key: Rgb, range: f32, adjacent:
     if !adjacent {
         return crate::simd::chroma(px, key, r, replace);
     }
-    let dist = |p: &[u8]| crate::simd::key_distance(p, key);
-    let n = (w * h) as usize;
-    let mut hit = vec![false; n];
-    // 가장자리에서 시작해 이어진 key 색만 (넓이 우선 탐색)
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut pending = crate::simd::key_mask(px, key, r);
+    // 한 줄에서 이어지는 구간을 통째로 처리한다. 그 구간과 맞닿은 위아래만 다음에 검사한다.
     let mut queue = std::collections::VecDeque::new();
-    let wi = w as usize;
-    for i in 0..n {
-        let (x, y) = (i % wi, i / wi);
-        if (x == 0 || y == 0 || x == wi - 1 || y == h as usize - 1) && dist(&px[i * 4..i * 4 + 4]) <= r {
-            hit[i] = true;
-            queue.push_back(i);
+    let mut visit = |y: usize, from: usize, to: usize, queue: &mut std::collections::VecDeque<_>| {
+        let row = &mut pending[y * w..][..w];
+        let mut x = from;
+        while x < to {
+            if row[x] == 0 {
+                x += 1;
+                continue;
+            }
+            let mut left = x;
+            while left > 0 && row[left - 1] != 0 {
+                left -= 1;
+            }
+            while x < w && row[x] != 0 {
+                x += 1;
+            }
+            row[left..x].fill(0);
+            let pixels = &mut px[(y * w + left) * 4..(y * w + x) * 4];
+            if let Some([r, g, b]) = replace {
+                crate::simd::fill(pixels, [r, g, b, 255]);
+            } else {
+                for p in pixels.as_chunks_mut::<4>().0 {
+                    p[3] = 0;
+                }
+            }
+            queue.push_back((y, left, x));
+        }
+    };
+    for y in 0..h {
+        if y == 0 || y + 1 == h {
+            visit(y, 0, w, &mut queue);
+        } else {
+            visit(y, 0, 1, &mut queue);
+            visit(y, w - 1, w, &mut queue);
         }
     }
-    while let Some(i) = queue.pop_front() {
-        let (x, y) = (i % wi, i / wi);
-        let mut visit = |j: usize| {
-            if !hit[j] && dist(&px[j * 4..j * 4 + 4]) <= r {
-                hit[j] = true;
-                queue.push_back(j);
-            }
-        };
-        if x > 0 {
-            visit(i - 1);
-        }
-        if x + 1 < wi {
-            visit(i + 1);
-        }
+    while let Some((y, start, end)) = queue.pop_front() {
         if y > 0 {
-            visit(i - wi);
+            visit(y - 1, start, end, &mut queue);
         }
-        if y + 1 < h as usize {
-            visit(i + wi);
-        }
-    }
-    for (i, p) in px.chunks_exact_mut(4).enumerate() {
-        if !hit[i] {
-            continue;
-        }
-        match replace {
-            Some(c) => {
-                p[..3].copy_from_slice(&c);
-                p[3] = 255;
-            }
-            None => p[3] = 0,
+        if y + 1 < h {
+            visit(y + 1, start, end, &mut queue);
         }
     }
 }
@@ -240,109 +252,101 @@ pub fn chroma_key(px: &mut [u8], w: u32, h: u32, key: Rgb, range: f32, adjacent:
 pub fn eraser(px: &mut [u8], w: u32, h: u32, region: Region) {
     let (wi, hi) = (w as i32, h as i32);
     let (x0, y0) = (region.x.max(0), region.y.max(0));
-    let (x1, y1) = ((region.x + region.w).min(wi), (region.y + region.h).min(hi));
+    let (x1, y1) = (region.x.saturating_add(region.w).min(wi), region.y.saturating_add(region.h).min(hi));
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let inside = |x: i32, y: i32| {
-        if !region.ellipse {
-            return x >= x0 && x < x1 && y >= y0 && y < y1;
-        }
-        let rx = region.w as f32 / 2.0;
-        let ry = region.h as f32 / 2.0;
-        let dx = (x as f32 + 0.5 - region.x as f32 - rx) / rx;
-        let dy = (y as f32 + 0.5 - region.y as f32 - ry) / ry;
-        dx * dx + dy * dy <= 1.0
-    };
-    let mut known = vec![true; (w * h) as usize];
-    let mut todo = 0;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            if inside(x, y) {
-                known[(y * wi + x) as usize] = false;
-                todo += 1;
-            }
-        }
+    // 사각형과 타원 모두 줄마다 지울 범위가 한 구간이다. 두 번 부드럽게 할 때도 같은 구간을 쓴다.
+    let spans: Vec<_> =
+        (y0..y1).filter_map(|y| region.row_span(y, wi).map(|(a, b)| (y as usize, a as usize..b as usize))).collect();
+    let pitch = w as usize * 4;
+    // 방금 칠한 색은 다음 겹부터 읽어야 하므로 위쪽 줄의 원래 범위를 기억한다.
+    let (w, h) = (w as usize, h as usize);
+    let mut blank = vec![0..0; h];
+    for (y, span) in &spans {
+        blank[*y] = span.clone();
     }
-    // 바깥에서 안으로 한 겹씩. 겹마다 영역 전체를 다시 훑으면 큰 영역에서 수백 번을 훑게 되므로,
-    // 이번 겹에서 채울 픽셀(아는 픽셀과 맞닿은 곳)만 목록으로 들고 다닌다. 결과는 전체를 훑을 때와 같다.
-    let neighbors = |i: usize| {
-        let (x, y) = ((i as i32) % wi, (i as i32) / wi);
-        (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (x + dx, y + dy, dx, dy))).filter_map(move |(xx, yy, dx, dy)| {
-            ((dx, dy) != (0, 0) && xx >= 0 && yy >= 0 && xx < wi && yy < hi).then(|| (yy * wi + xx) as usize)
-        })
-    };
-    // 목록에 이미 넣었나 (같은 픽셀을 두 번 넣지 않게)
-    let mut queued = vec![false; (w * h) as usize];
-    let mut frontier: Vec<usize> = vec![];
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let i = (y * wi + x) as usize;
-            if !known[i] && neighbors(i).any(|j| known[j]) {
-                queued[i] = true;
-                frontier.push(i);
+    let mut rows = y0 as usize..y1 as usize;
+    while !rows.is_empty() {
+        let mut above = 0..0;
+        let mut remaining = h..0;
+        let mut changed = false;
+        for y in rows {
+            let span = blank[y].clone();
+            if span.is_empty() {
+                above = span;
+                continue;
             }
-        }
-    }
-    // 목록이 비면 끝 (프레임 전체가 영역이면 채울 수 없다)
-    while todo > 0 && !frontier.is_empty() {
-        let layer: Vec<(usize, [u8; 4])> = frontier
-            .iter()
-            .map(|&i| {
+            // 위아래 세 줄이 모두 비어 있는 구간에서 양옆 한 칸씩을 빼면 다음 겹만 남는다.
+            // 화면 밖에는 참고할 색이 없어 그 방향으로는 줄이지 않는다.
+            let around = y.saturating_sub(1)..(y + 2).min(h);
+            let before = |v: usize| if v < y { &above } else { &blank[v] };
+            let mut inner = span.clone();
+            for v in around.clone() {
+                let near = before(v);
+                inner.start = inner.start.max(near.start);
+                inner.end = inner.end.min(near.end);
+            }
+            inner.start += usize::from(inner.start > 0);
+            inner.end = inner.end.saturating_sub(usize::from(inner.end < w));
+            if inner.is_empty() {
+                inner = span.start..span.start;
+            } else {
+                remaining.start = remaining.start.min(y);
+                remaining.end = y + 1;
+            }
+            changed |= inner != span;
+            // 한쪽 줄만 모두 채워져 있으면 양 끝을 뺀 부분은 한 번에 계산한다.
+            let mut done = inner.clone();
+            if span.len() >= 6 && inner.is_empty() && y > 0 && y + 1 < h {
+                let below = &blank[y + 1];
+                let covers = |r: &std::ops::Range<usize>| r.start <= span.start && r.end >= span.end;
+                let top = above.is_empty() && covers(below);
+                if top || (below.is_empty() && covers(&above)) {
+                    let (a, b) = px.split_at_mut(if top { y * pitch } else { (y + 1) * pitch });
+                    let offset = a.len() - pitch;
+                    let a = &mut a[offset..];
+                    let (src, dst) = if top { (a, b) } else { (b, a) };
+                    done = span.start + 1..span.end - 1;
+                    crate::simd::spread_row(&src[4 * span.start..4 * span.end], &mut dst[4 * done.start..4 * done.end]);
+                }
+            }
+            for x in (span.start..done.start).chain(done.end..span.end) {
                 let mut sum = [0u32; 4];
-                let mut n = 0;
-                for j in neighbors(i).filter(|&j| known[j]) {
-                    for c in 0..4 {
-                        sum[c] += px[j * 4 + c] as u32;
-                    }
-                    n += 1;
-                }
-                (i, sum.map(|s| (s / n.max(1)) as u8))
-            })
-            .collect();
-        for &(i, c) in &layer {
-            px[i * 4..i * 4 + 4].copy_from_slice(&c);
-            known[i] = true;
-            todo -= 1;
-        }
-        // 다음 겹: 방금 채운 픽셀과 맞닿은, 아직 모르는 픽셀 (훑는 순서를 지키려고 번호순으로)
-        let mut next = vec![];
-        for &(i, _) in &layer {
-            for j in neighbors(i) {
-                if !known[j] && !queued[j] {
-                    queued[j] = true;
-                    next.push(j);
-                }
-            }
-        }
-        next.sort_unstable();
-        frontier = next;
-    }
-    // 채운 곳의 얼룩을 조금 부드럽게
-    for _ in 0..2 {
-        let src = px.to_vec();
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if !inside(x, y) {
-                    continue;
-                }
-                let mut sum = [0u32; 3];
-                let mut n = 0;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let (xx, yy) = ((x + dx).clamp(0, wi - 1), (y + dy).clamp(0, hi - 1));
-                        let j = ((yy * wi + xx) * 4) as usize;
-                        for c in 0..3 {
-                            sum[c] += src[j + c] as u32;
+                let mut count = 0;
+                for v in around.clone() {
+                    for u in x.saturating_sub(1)..(x + 2).min(w) {
+                        if !before(v).contains(&u) {
+                            let i = (v * w + u) * 4;
+                            for c in 0..4 {
+                                sum[c] += u32::from(px[i + c]);
+                            }
+                            count += 1;
                         }
-                        n += 1;
                     }
                 }
-                let i = ((y * wi + x) * 4) as usize;
-                for c in 0..3 {
-                    px[i + c] = (sum[c] / n) as u8;
-                }
+                let i = (y * w + x) * 4;
+                px[i..i + 4].copy_from_slice(&sum.map(|s| (s / count) as u8));
             }
+            above = span;
+            blank[y] = inner;
+        }
+        if !changed {
+            break; // 화면 전체를 지우면 가져올 색이 없다.
+        }
+        rows = remaining;
+    }
+    // 매번 지운 곳과 그 위아래 한 줄만 복사한다.
+    let first = y0.saturating_sub(1).max(0) as usize;
+    let end = (y1 as usize + 1).min(h);
+    let mut src = Vec::with_capacity((end - first) * pitch);
+    for _ in 0..2 {
+        src.clear();
+        src.extend_from_slice(&px[first * pitch..end * pitch]);
+        let row = |y: usize| &src[(y - first) * pitch..][..pitch];
+        for (y, span) in &spans {
+            let rows = [row(y.saturating_sub(1)), row(*y), row((y + 1).min(end - 1))];
+            crate::simd::smooth_row(rows, &mut px[y * pitch..][..pitch], span.clone());
         }
     }
 }

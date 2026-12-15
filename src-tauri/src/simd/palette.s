@@ -1,4 +1,65 @@
 .text
+# 이웃한 65픽셀 사이에서 색이 달라진 곳을 비트 64개로 돌려준다.
+# 모두 투명한 두 픽셀은 RGB 값이 달라도 같은 구간이다.
+.p2align 4
+.globl oc_gif_edges
+oc_gif_edges:
+    vpxor ymm4, ymm4, ymm4
+    xor eax, eax
+    .irp offset, 224, 192, 160, 128, 96, 64, 32, 0
+    vmovdqu ymm0, [rcx+\offset]
+    vmovdqu ymm1, [rcx+\offset+4]
+    vpcmpeqd ymm2, ymm0, ymm1
+    vpor ymm0, ymm0, ymm1
+    vpsrld ymm0, ymm0, 24
+    vpcmpeqd ymm0, ymm0, ymm4
+    vpor ymm2, ymm2, ymm0
+    vmovmskps edx, ymm2
+    shl rax, 8
+    or rax, rdx
+    .endr
+    not rax
+    vzeroupper
+    ret
+
+# APNG 팔레트에서 거리 제곱이 가장 작은 색을 찾는다.
+.p2align 4
+.globl oc_rgba_nearest
+oc_rgba_nearest:
+    vmovd xmm0, r8d
+    vpbroadcastd ymm0, xmm0
+    shr r8, 32
+    vmovd xmm1, r8d
+    vpbroadcastd ymm1, xmm1
+    vpcmpeqd ymm3, ymm3, ymm3
+.Lrgba_nearest:
+    vpsubw ymm4, ymm0, [rcx]
+    vpsubw ymm5, ymm1, [rcx + 32]
+    # 파랑·알파 차이 중 알파만 한 번 더 제곱해 더한다.
+    vpsrld ymm2, ymm5, 16
+    vpmaddwd ymm4, ymm4, ymm4
+    vpmaddwd ymm5, ymm5, ymm5
+    vpmaddwd ymm2, ymm2, ymm2
+    vpaddd ymm4, ymm4, ymm5
+    vpaddd ymm4, ymm4, ymm2
+    vpslld ymm4, ymm4, 8
+    vpor ymm4, ymm4, [rcx + 64]
+    vpminud ymm3, ymm3, ymm4
+    add rcx, 96
+    dec rdx
+    jnz .Lrgba_nearest
+    vextracti128 xmm4, ymm3, 1
+    vpminud xmm3, xmm3, xmm4
+    vpshufd xmm4, xmm3, 0x4e
+    vpminud xmm3, xmm3, xmm4
+    vpshufd xmm4, xmm3, 0xb1
+    vpminud xmm3, xmm3, xmm4
+    vmovd eax, xmm3
+    and eax, 255
+    vzeroupper
+    ret
+
+
 .p2align 4
 .globl oc_nearest
 oc_nearest:

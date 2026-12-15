@@ -1,4 +1,91 @@
-//! GIF 팔레트에서 가장 가까운 색을 고른다. 거리가 같으면 원래 초록 순 탐색에서 먼저 만나는 색이 이긴다.
+//! GIF와 APNG의 색 묶기와 팔레트 검색.
+
+/// 이웃한 64쌍 중 색이 달라진 곳을 표시한다. 마지막 묶음은 프레임 끝도 표시한다.
+fn edge_bits(px: &[[u8; 4]]) -> u64 {
+    avx2!({
+        if px.len() >= 65 {
+            // 처음 64칸과 한 칸씩 옮긴 64칸을 비교한다. 마지막 읽기는 65번째 픽셀까지다.
+            return unsafe { super::x64::oc_gif_edges(px.as_ptr()) };
+        }
+    });
+    let mut bits = if (1..=64).contains(&px.len()) { 1 << (px.len() - 1) } else { 0 };
+    for (i, pair) in px.windows(2).take(64).enumerate() {
+        if pair[0] != pair[1] && (pair[0][3] | pair[1][3]) != 0 {
+            bits |= 1 << i;
+        }
+    }
+    bits
+}
+
+/// 짧은 구간이 많으면 직접 찾는 쪽이 빠르다. 여덟 곳에서 평균 다섯 칸 이상 이어지는지 살핀다.
+pub fn prefer_gif_edges(px: &[[u8; 4]]) -> bool {
+    if super::prefix::<256>(px.len()) == 0 {
+        return false;
+    }
+    let step = (px.len() - 65) / 7;
+    let mut changes = 0;
+    for k in 0..8 {
+        changes += edge_bits(&px[k * step..]).count_ones();
+        if changes > 8 * 64 / 5 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 같은 색 구간마다 끝 다음 위치를 돌려준다. 긴 구간도 표시용 정수 하나만 쓴다.
+pub fn gif_edges(px: &[[u8; 4]]) -> impl Iterator<Item = usize> + '_ {
+    let mut start = 0;
+    let mut bits = 0u64;
+    std::iter::from_fn(move || {
+        while bits == 0 {
+            if start >= px.len() {
+                return None;
+            }
+            bits = edge_bits(&px[start..]);
+            start += 64;
+        }
+        let end = start - 64 + bits.trailing_zeros() as usize + 1;
+        bits &= bits - 1;
+        Some(end)
+    })
+}
+
+/// APNG는 투명도 차이에 가중치 2를 주고, 거리가 같으면 앞에 있는 색을 고른다.
+pub fn palette_map(from: &[[u8; 4]], to: &[[u8; 4]]) -> [u8; 256] {
+    let mut result = [0; 256];
+    avx2!({
+        if (8..=256).contains(&to.len()) && from.len() >= 8 {
+            let mut blocks = [[0u32; 24]; 32];
+            for (k, group) in to.chunks(8).enumerate() {
+                let block = &mut blocks[k];
+                // 마지막 묶음에서 모자란 칸은 어떤 거리보다도 큰 값으로 표시한다.
+                block[16..].fill(u32::MAX);
+                for (i, &[r, g, b, a]) in group.iter().enumerate() {
+                    block[i] = u32::from(r) | (u32::from(g) << 16);
+                    block[i + 8] = u32::from(b) | (u32::from(a) << 16);
+                    block[i + 16] = (8 * k + i) as u32;
+                }
+            }
+            for (d, &c) in result.iter_mut().zip(from) {
+                let key = c.into_iter().rev().fold(0u64, |v, n| (v << 16) | u64::from(n));
+                // 색 8개당 96바이트가 준비되어 있고, 묶음 수는 1~32다.
+                *d = unsafe { super::x64::oc_rgba_nearest(blocks.as_ptr(), to.len().div_ceil(8), key) } as u8;
+            }
+            return result;
+        }
+    });
+    for (d, c) in result.iter_mut().zip(from) {
+        let dist = |t: &[u8; 4]| {
+            let delta = |i: usize| (i32::from(c[i]) - i32::from(t[i])).pow(2);
+            delta(0) + delta(1) + delta(2) + delta(3) * 2
+        };
+        *d = to.iter().enumerate().min_by_key(|(_, t)| dist(t)).map_or(0, |(k, _)| k as u8);
+    }
+    result
+}
+
+/// GIF는 거리가 같으면 원래 초록 순 탐색에서 먼저 만나는 색이 이긴다.
 pub struct Palette {
     by_g: Vec<(i32, i32, i32, u8)>,
     starts: [u16; 256],

@@ -15,12 +15,57 @@
 .Lalpha_strip:
     .byte 0,1,2,4,5,6,8,9,10,12,13,14,128,128,128,128
 .p2align 5
+# 1/255 = 1/256 + 1/65280. 8비트 알파 256개에서 나눈 값과 비트까지 같다.
+.Lalpha_256:
+    .fill 8, 4, 0x3b800000
+.Lalpha_delta:
+    .fill 8, 4, 0x37808081
 .Lalpha_scale:
     .fill 8, 4, 0x437f0000
 .Lalpha_one:
     .fill 8, 4, 0x3f800000
 .Lalpha_half:
     .fill 8, 4, 0x3f000000
+
+# 두 출력 칸에 필요한 왼쪽 또는 오른쪽 색을 가져온다. 색을 섞기 전에 투명도를 곱한다.
+.macro oc_scale_sample reg, low, pos
+    mov eax, [rdx + \pos]
+    mov r10d, [rdx + 12 + \pos]
+    vmovd \low, [rcx + rax * 4]
+    vpinsrd \low, \low, [rcx + r10 * 4], 1
+    vpmovzxbd \reg, \low
+    vcvtdq2ps \reg, \reg
+    vpermilps ymm2, \reg, 255
+    vmulps ymm3, ymm2, [rip + .Lalpha_delta]
+    vmulps ymm2, ymm2, ymm4
+    vaddps ymm2, ymm2, ymm3
+    vblendps \reg, \reg, ymm5, 0x88
+    vmulps \reg, \reg, ymm2
+.endm
+.p2align 4
+.globl oc_scale_line
+oc_scale_line:
+    vmovaps ymm4, [rip + .Lalpha_256]
+    vmovaps ymm5, [rip + .Lalpha_one]
+.Lscale_line:
+    oc_scale_sample ymm0, xmm0, 0
+    oc_scale_sample ymm1, xmm1, 4
+    vbroadcastss ymm2, [rdx + 8]
+    vbroadcastss ymm3, [rdx + 20]
+    vblendps ymm2, ymm2, ymm3, 0xf0
+    vsubps ymm1, ymm1, ymm0
+    vmulps ymm1, ymm1, ymm2
+    vaddps ymm0, ymm0, ymm1
+    vpsrad ymm2, ymm2, 31
+    vandnps ymm0, ymm2, ymm0
+    vmovups [r8], ymm0
+    add rdx, 24
+    add r8, 32
+    sub r9, 2
+    jnz .Lscale_line
+    vzeroupper
+    ret
+.purgem oc_scale_sample
 
 # RCX의 32바이트 묶음 중 알파가 255가 아닌 픽셀이 하나라도 있는지 확인한다.
 .p2align 4

@@ -182,13 +182,30 @@ fn compare_gif(a_path: &Path, b_path: &Path) {
     println!("동일한 GIF {count}개 / {total}바이트");
 }
 
+fn rounds() -> usize {
+    if std::env::args().any(|s| s == "--repeat") {
+        30
+    } else {
+        10
+    }
+}
+
+fn median(mut times: Vec<f64>) -> f64 {
+    times.sort_by(f64::total_cmp);
+    let mid = times.len() / 2;
+    (times[mid - 1] + times[mid]) * 0.5
+}
+
 fn compare_overlays() {
-    println!("1920×1080 12장 편집, 한 번 예열 후 순서를 바꿔 10회씩 측정");
+    println!(
+        "1920×1080 12장 편집, 한 번 예열 후 순서를 바꿔 {}회씩 측정",
+        rounds()
+    );
     for case in ["부분", "전체", "불투명", "투명", "복제", "페이드", "확대"] {
         let mut old = original::cases::overlay_case(1920, 1080, 12, case);
         let mut new = trial::cases::overlay_case(1920, 1080, 12, case);
         let mut times = [vec![], vec![]];
-        for i in 0..=10 {
+        for i in 0..=rounds() {
             let ((ta, a), (tb, b)) = if i % 2 == 0 {
                 (old(), new())
             } else {
@@ -208,10 +225,7 @@ fn compare_overlays() {
                 times[1].push(tb);
             }
         }
-        let [a, b] = times.map(|mut v| {
-            v.sort_by(f64::total_cmp);
-            (v[4] + v[5]) / 2.
-        });
+        let [a, b] = times.map(median);
         println!(
             "편집 {case} 중앙값 원본 {a:.3}ms 실험 {b:.3}ms {:.2}배",
             a / b
@@ -220,7 +234,6 @@ fn compare_overlays() {
 }
 
 fn main() {
-    let source = make_frames();
     let dir = std::env::current_dir().unwrap();
     println!("결과 위치 {}", dir.display());
     let (a, b) = (dir.join("original.gif"), dir.join("experiment.gif"));
@@ -230,42 +243,82 @@ fn main() {
         compare_overlays();
     }
     compare_gif(&a, &b);
+    let source = make_frames();
     println!(
-        "합성 화면 {W}×{H} {N}장, 흑백·오른쪽 90도 회전 적용 여부에 따라 각각 한 번 예열 후 10회 측정"
+        "합성 화면 {W}×{H} {N}장, 흑백·오른쪽 90도 회전 적용 여부에 따라 각각 한 번 예열 후 {}회 측정",
+        rounds()
     );
-    for edit in [false, true] {
-        let mut samples = [vec![], vec![]];
-        let mut sizes = 0;
-        for i in 0..11 {
-            let (old, new) = if i % 2 == 0 {
-                let first = original::cases::pipeline(&source, edit, &a, W, H);
-                (first, trial::cases::pipeline(&source, edit, &b, W, H))
-            } else {
-                let second = trial::cases::pipeline(&source, edit, &b, W, H);
-                (original::cases::pipeline(&source, edit, &a, W, H), second)
-            };
-            let original = std::fs::read(&a).unwrap();
-            let trial = std::fs::read(&b).unwrap();
-            sizes = original.len();
-            assert!(original == trial, "GIF 파일이 서로 다릅니다");
-            if i > 0 {
-                samples[0].push(old);
-                samples[1].push(new);
-                println!("편집={edit} 회차={i} 원본={old:.3?} 변환={new:.3?}");
+    measure_export(&source, W, H, &a, &b, false);
+    measure_export(&source, W, H, &a, &b, true);
+    if std::env::args().any(|s| s == "--apng") {
+        println!("256색 APNG {W}×{H} {N}장");
+        measure_export(
+            &source,
+            W,
+            H,
+            &a.with_extension("png"),
+            &b.with_extension("png"),
+            false,
+        );
+    }
+    if std::env::args().any(|s| s == "--wide-gif") {
+        // 한쪽 모서리만 바뀌는 경우와 달리, 프레임마다 화면 전체의 색을 줄여야 한다.
+        let (w, h, n) = (1280u32, 720u32, 12);
+        let mut frames = Vec::new();
+        for i in 0..n {
+            let mut image = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = ((x / 80 + y / 45 + i) % 13) as u8;
+                    let ink = y % 45 < 4 && x % 20 < 14;
+                    let pixel = if ink {
+                        [40, 43, 61, 255]
+                    } else {
+                        [230 - 15 * v, 110 + 8 * v, 63 + 13 * v, 255]
+                    };
+                    image.extend_from_slice(&pixel);
+                }
             }
+            frames.push(image);
         }
-        for (k, items) in samples.iter().enumerate() {
-            let medians: Vec<_> = (0..3)
-                .map(|index| {
-                    let mut vals: Vec<_> = items.iter().map(|s| s[index]).collect();
-                    vals.sort_by(f64::total_cmp);
-                    (vals[4] + vals[5]) * 0.5
-                })
-                .collect();
-            let name = if k == 0 { "원본" } else { "실험" };
-            println!(
-                "중앙값 편집={edit} {name} GIF={sizes}바이트 [프레임 준비,저장,전체] ms={medians:.3?}"
-            );
+        println!("전체가 바뀌는 합성 화면 {w}×{h} {n}장");
+        measure_export(&frames, w, h, &a, &b, false);
+    }
+}
+
+fn measure_export(source: &[Vec<u8>], w: u32, h: u32, a: &Path, b: &Path, edit: bool) {
+    let kind = if a.extension().is_some_and(|s| s == "png") {
+        "APNG"
+    } else {
+        "GIF"
+    };
+    let mut samples = [vec![], vec![]];
+    let mut sizes = 0;
+    for i in 0..=rounds() {
+        let (old, new) = if i % 2 == 0 {
+            let first = original::cases::pipeline(source, edit, a, w, h);
+            (first, trial::cases::pipeline(source, edit, b, w, h))
+        } else {
+            let second = trial::cases::pipeline(source, edit, b, w, h);
+            (original::cases::pipeline(source, edit, a, w, h), second)
+        };
+        let original = std::fs::read(a).unwrap();
+        let trial = std::fs::read(b).unwrap();
+        sizes = original.len();
+        assert!(original == trial, "{kind} 파일이 서로 다릅니다");
+        if i > 0 {
+            samples[0].push(old);
+            samples[1].push(new);
+            println!("편집={edit} 회차={i} 원본={old:.3?} 변환={new:.3?}");
         }
+    }
+    for (k, items) in samples.iter().enumerate() {
+        let medians: Vec<_> = (0..3)
+            .map(|index| median(items.iter().map(|s| s[index]).collect()))
+            .collect();
+        let name = if k == 0 { "원본" } else { "실험" };
+        println!(
+            "중앙값 편집={edit} {name} {kind}={sizes}바이트 [프레임 준비,저장,전체] ms={medians:.3?}"
+        );
     }
 }

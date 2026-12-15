@@ -1,4 +1,100 @@
 .text
+# 둥근 모서리의 바깥에서 안으로 여덟 칸씩 이동한다. RGB는 그대로 두고 알파만 바꾼다.
+.p2align 5
+.Lcorner_x:
+    .long 0, 1, 2, 3, 4, 5, 6, 7
+.Lcorner_flip:
+    .long 7, 6, 5, 4, 3, 2, 1, 0
+.macro oc_corner row
+    vmovdqu ymm1, [\row]
+    vpsrld ymm2, ymm1, 24
+    vcvtdq2ps ymm2, ymm2
+    vmulps ymm2, ymm2, ymm0
+    vcvttps2dq ymm2, ymm2
+    vpslld ymm2, ymm2, 24
+    vpblendvb ymm1, ymm1, ymm2, ymm5
+    vmovdqu [\row], ymm1
+.endm
+.globl oc_corners
+oc_corners:
+    lea r10, [rcx + r8 - 32]
+    lea r11, [rdx + r8 - 32]
+    xor eax, eax
+    vbroadcastss ymm4, [r9 + 12]
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpslld ymm5, ymm5, 24
+.Lcorner_next:
+    vmovd xmm0, eax
+    vpbroadcastd ymm0, xmm0
+    vpaddd ymm0, ymm0, [rip + .Lcorner_x]
+    vcvtdq2ps ymm0, ymm0
+    vbroadcastss ymm1, [r9 + 8]
+    vbroadcastss ymm2, [r9]
+    vbroadcastss ymm3, [r9 + 4]
+    vaddps ymm0, ymm0, ymm1
+    vsubps ymm0, ymm0, ymm2
+    vmulps ymm0, ymm0, ymm0
+    vaddps ymm0, ymm0, ymm3
+    vsqrtps ymm0, ymm0
+    vsubps ymm0, ymm2, ymm0
+    vaddps ymm0, ymm0, ymm1
+    vpxor ymm1, ymm1, ymm1
+    vmaxps ymm0, ymm0, ymm1
+    vminps ymm0, ymm0, ymm4
+    vcmpps ymm1, ymm0, ymm4, 0
+    vmovmskps r8d, ymm1
+    cmp r8d, 255
+    je .Lcorner_done
+    oc_corner rcx
+    oc_corner rdx
+    vmovdqa ymm3, [rip + .Lcorner_flip]
+    vpermps ymm0, ymm3, ymm0
+    oc_corner r10
+    oc_corner r11
+    add rcx, 32
+    add rdx, 32
+    sub r10, 32
+    sub r11, 32
+    add rax, 8
+    cmp rax, [rsp + 40]
+    jb .Lcorner_next
+.Lcorner_done:
+    vzeroupper
+    ret
+.purgem oc_corner
+
+# 셀이 작은 경우를 위해 4칸짜리 끝부분도 한 번에 쓴다.
+.p2align 4
+.globl oc_glyph
+oc_glyph:
+    vmovd xmm2, r9d
+    vpbroadcastd ymm2, xmm2
+    vpcmpeqd ymm3, ymm3, ymm3
+    vpslld ymm3, ymm3, 24
+.Lglyph:
+    cmp r8, 8
+    jb .Lglyph_end
+    vpmovsxbd ymm0, qword ptr [rdx]
+    vpsrad ymm0, ymm0, 31
+    vpand ymm0, ymm0, ymm2
+    vpand ymm1, ymm3, [rcx]
+    vpor ymm0, ymm0, ymm1
+    vmovdqu [rcx], ymm0
+    add rdx, 8
+    add rcx, 32
+    sub r8, 8
+    jne .Lglyph
+    jmp .Lglyph_done
+.Lglyph_end:
+    vpmovsxbd xmm0, dword ptr [rdx]
+    vpsrad xmm0, xmm0, 31
+    vpand xmm0, xmm0, xmm2
+    vpand xmm1, xmm3, [rcx]
+    vpor xmm0, xmm0, xmm1
+    vmovdqu [rcx], xmm0
+.Lglyph_done:
+    vzeroupper
+    ret
 .p2align 5
 .Lcolor_rgb:
     .fill 8, 4, 0x00ffffff

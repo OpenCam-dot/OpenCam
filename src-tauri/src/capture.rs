@@ -761,6 +761,40 @@ fn blend_circle(
     ring: bool,
 ) {
     let (w, h) = (region.w, region.h);
+    // 강조 원은 색이나 위치가 바뀌어도 모양과 세기가 같다. 클릭 테두리는 직접 그릴 때 더 빠르다.
+    if !ring && r == 22 && alpha == 0.35 {
+        let left = (cx - r).max(0);
+        let right = (cx + r + 1).min(w);
+        if left >= right {
+            return;
+        }
+        static DISK: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+        let mask = DISK.get_or_init(|| {
+            let mut weights = Vec::with_capacity((2 * r as usize + 1).pow(2));
+            for y in -r..=r {
+                for x in -r..=r {
+                    let d = ((x * x + y * y) as f32).sqrt();
+                    weights.push(alpha * (r as f32 + 0.5 - d).clamp(0., 1.));
+                }
+            }
+            weights
+        });
+        let color = [bgr as u8, (bgr >> 8) as u8, (bgr >> 16) as u8].map(f32::from);
+        let width = (right - left) as usize;
+        for y in (cy - r).max(0)..(cy + r + 1).min(h) {
+            let start = (y as usize * w as usize + left as usize) * bytes;
+            let offset = ((y - cy + r) * (2 * r + 1) + left - cx + r) as usize;
+            let row = &mut buf[start..][..width * bytes];
+            for (p, &a) in row.chunks_exact_mut(bytes).zip(&mask[offset..][..width]) {
+                if a > 0. {
+                    for c in 0..3 {
+                        p[c] = (p[c] as f32 * (1. - a) + color[c] * a) as u8;
+                    }
+                }
+            }
+        }
+        return;
+    }
     let (cr, cg, cb) = ((bgr & 0xff) as f32, ((bgr >> 8) & 0xff) as f32, ((bgr >> 16) & 0xff) as f32);
     for y in (cy - r).max(0)..(cy + r + 1).min(h) {
         for x in (cx - r).max(0)..(cx + r + 1).min(w) {
@@ -895,9 +929,7 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: Capture
                     (CaptureFormat::Rgb24, false) => crate::simd::pack_rgb(t, c, true),
                     (CaptureFormat::Rgb24, true) => {
                         // MP4용 그림은 커서가 덮는 작은 부분만 GDI의 4바이트 형식으로 바꾼다.
-                        for (&[r, g, b], d) in c.as_chunks::<3>().0.iter().zip(t.as_chunks_mut::<4>().0) {
-                            *d = [b, g, r, 255];
-                        }
+                        crate::simd::unpack_rgb(c, t, true);
                     }
                 }
             }
@@ -1279,6 +1311,27 @@ mod tests {
         assert_eq!(canvas.clean, last);
         assert!(!Arc::ptr_eq(&canvas.clean, &last));
         Ok(())
+    }
+
+    #[test]
+    fn highlight_matches_circle_at_clipped_edges() {
+        let region = Rect { x: 0, y: 0, w: 51, h: 49 };
+        for bytes in [3, 4] {
+            for (cx, cy) in [(-22, -2), (0, 0), (25, 25), (48, 51), (73, 11)] {
+                let mut got: Vec<_> = (0..51 * 49 * bytes).map(|i| (i * 113) as u8).collect();
+                let mut expected = got.clone();
+                blend_circle(&mut got, region, bytes, (cx, cy), 22, 0x1d9fee, 0.35, false);
+                for (i, p) in expected.chunks_exact_mut(bytes).enumerate() {
+                    let dx = i as i32 % 51 - cx;
+                    let dy = i as i32 / 51 - cy;
+                    let a = (22.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0., 1.) * 0.35;
+                    for (v, color) in p.iter_mut().zip([238., 159., 29.]) {
+                        *v = (*v as f32 * (1. - a) + color * a) as u8;
+                    }
+                }
+                assert!(got == expected, "강조 원 ({cx}, {cy}), {bytes}바이트");
+            }
+        }
     }
 
     #[test]

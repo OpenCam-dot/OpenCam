@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const base = "bc44b6f81e8ace73a1556fa59dd7f34ff9c2dd0d";
+const recent = process.argv.includes("--recent");
+const base = recent ? "26387bc44aebf85c1ea9cbebdde3e8cb8889e311" : "bc44b6f81e8ace73a1556fa59dd7f34ff9c2dd0d";
+const original = recent ? "previous" : "original";
 const parts = ["project", "import", "export", "collage", "filters", "effects", "frame", "superres", "settings"];
 const work = mkdtempSync(join(tmpdir(), "opencam-compare-"));
 const source = join(root, "src-tauri");
@@ -45,8 +47,9 @@ function buffers(name, dir) {
   const capture = section(read("capture.rs"), "struct Texture<'a>", "fn blend_circle(");
   const sound = section(read("audio.rs"), "enum Sample {", "unsafe fn mix_format(", true);
   if (name === "trial") copyFileSync(join(source, "src/capture/bgra.rs"), join(dir, "src/bgra.rs"));
+  else if (recent) copyFromBase("src/capture/bgra.rs", join(dir, "src/bgra.rs"));
   writeFileSync(join(dir, "src/buffers.rs"), [
-    "use anyhow::{anyhow, Result};", name === "trial" ? "use crate::bgra::bgra_row_to_rgba;" : "",
+    "use anyhow::{anyhow, Result};", name === "trial" || recent ? "use crate::bgra::bgra_row_to_rgba;" : "",
     capture, sound, readFileSync(join(cases, "buffers.rs"), "utf8"),
   ].join("\n"));
 }
@@ -58,10 +61,20 @@ for (const name of ["original", "trial"]) {
   mkdirSync(join(dir, "models"));
   const modules = [...parts, "cases", "buffers"];
   buffers(name, dir);
+  if (name === "trial" || recent) modules.push("simd", "bgra", "h264");
   if (name === "trial") {
-    modules.push("simd", "bgra", "h264");
     copyFileSync(join(source, "src/h264.rs"), join(dir, "src/h264.rs"));
     cpSync(join(source, "src/simd"), join(dir, "src/simd"), { recursive: true });
+  } else if (recent) {
+    // 지난 실험판에서 이미 쓰던 어셈블리와 내장 코덱도 켠 채 이번 변경만 비교한다.
+    copyFromBase("src/h264.rs", join(dir, "src/h264.rs"));
+    mkdirSync(join(dir, "src/simd"));
+    const files = execFileSync("git", ["ls-tree", "--name-only", base + ":src-tauri/src/simd"], { cwd: root, encoding: "utf8" });
+    for (const f of files.trim().split(/\r?\n/)) {
+      // 두 버전을 하나의 검사 파일에 연결하므로 기준판의 외부 함수 이름만 구별한다.
+      const code = execFileSync("git", ["show", base + ":src-tauri/src/simd/" + f], { cwd: root, encoding: "utf8" });
+      writeFileSync(join(dir, "src/simd", f), code.replace(/\boc_/g, "previous_oc_"));
+    }
   }
   copyFileSync(join(cases, "cases.rs"), join(dir, "src/cases.rs"));
   for (const file of [...parts.map((s) => "src/" + s + ".rs"), ...[2, 3, 4].map((n) => "models/espcn_x" + n + ".bin")]) {
@@ -74,9 +87,9 @@ for (const name of ["original", "trial"]) {
   }
   writeFileSync(join(dir, "src/lib.rs"), modules.map((m) => "pub mod " + m + ";").join("\n") + "\n");
   writeFileSync(join(dir, "Cargo.toml"), [
-    "[package]", 'name = "' + name + '"', 'version = "0.0.0"', 'edition = "2024"', "publish = false",
+    "[package]", 'name = "' + (name === "trial" ? name : original) + '"', 'version = "0.0.0"', 'edition = "2024"', "publish = false",
     "[features]", "force-rust = []", "[dependencies]", deps,
-    name === "trial" ? `opencam-media = { path = ${JSON.stringify(join(root, "media"))} }` : "",
+    name === "trial" || recent ? `opencam-media = { path = ${JSON.stringify(join(root, "media"))} }` : "",
   ].join("\n"));
 }
 copyFileSync(join(source, "Cargo.lock"), join(work, "Cargo.lock"));
@@ -84,7 +97,7 @@ copyFileSync(join(cases, "main.rs"), join(work, "main.rs"));
 writeFileSync(join(work, "Cargo.toml"), [
   "[package]", 'name = "opencam-compare"', 'version = "0.0.0"', 'edition = "2024"', "publish = false",
   "[[bin]]", 'name = "compare"', 'path = "main.rs"',
-  "[dependencies]", 'original = { path = "original" }', 'trial = { path = "trial" }', "",
+  "[dependencies]", `original = { package = "${original}", path = "original" }`, 'trial = { path = "trial" }', "",
 ].join("\n"));
 const env = {
   ...process.env,
@@ -95,5 +108,6 @@ const env = {
 };
 const args = ["run", "--release"];
 if (process.argv.includes("--force-rust")) args.push("--features", "trial/force-rust");
-if (process.argv.includes("--overlays")) args.push("--", "--overlays");
+const options = ["--overlays", "--wide-gif", "--apng", "--repeat"].filter((s) => process.argv.includes(s));
+if (options.length) args.push("--", ...options);
 execFileSync("cargo", args, { cwd: work, stdio: "inherit", env });

@@ -13,6 +13,27 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
     a == b
 }
 
+/// 영상 요약에서 일정 간격으로 살펴보는 칸 중 한 채널이라도 20 넘게 달라진 칸의 수.
+pub fn sampled_changes(a: &[u8], b: &[u8], step: usize) -> usize {
+    assert!(step > 0 && a.len() == b.len());
+    let len = (a.len() / 4).div_ceil(step);
+    let mut changed = 0;
+    #[allow(unused_mut)] // Rust만 쓰는 빌드에서는 처음부터 비교한다.
+    let mut done = 0;
+    avx2!({
+        // 두 줄의 마지막 표본까지 4바이트가 있고, 여덟 번째 칸의 번호도 i32에 들어간다.
+        if step <= i32::MAX as usize / 7 && len >= 8 && std::is_x86_feature_detected!("popcnt") {
+            done = len / 8 * 8;
+            changed = unsafe { super::x64::oc_sampled(a.as_ptr(), b.as_ptr(), done, step) };
+        }
+    });
+    for x in done..len {
+        let i = x * step * 4;
+        changed += usize::from((0..4).any(|k| a[i + k].abs_diff(b[i + k]) > 20));
+    }
+    changed
+}
+
 /// 채널 하나 또는 네 채널의 차이 합이 기준을 넘은 픽셀 수. limit을 넘는 순간부터는 세지 않아도 된다.
 pub fn changed_pixels(a: &[u8], b: &[u8], channel: u8, sum: i32, limit: usize) -> usize {
     let mut changed = 0;

@@ -15,6 +15,34 @@ pub fn edits(src: &[u8], other: &[u8], w: u32, h: u32, level: f32) -> Vec<(Strin
     });
     let color = [13, 211, 55];
     let blue = [111, 70, 186];
+    {
+        use crate::{
+            collage::{self, CollageOptions, PlayMode},
+            frame::Frame,
+        };
+        let blank = collage::blank(w, h, 10., 0.1, [3, 2, 45, level as u8]).unwrap();
+        result.push(("단색 영상".into(), blank[0].rgba()));
+        let clips = [vec![Frame::from_rgba(w, h, src, 100)], blank];
+        for picture in [false, true] {
+            let options = CollageOptions {
+                cols: 3,
+                rows: 2,
+                width: w + 19,
+                height: h + 15,
+                margin: 2,
+                gap: 5,
+                roundness: 9,
+                background: color,
+                background_alpha: 81,
+                draw_border: true,
+                border_color: blue,
+                play: PlayMode::Hold,
+            };
+            let background = picture.then(|| (w, h, other.to_vec()));
+            let frames = collage::make(&clips, &options, background, usize::MAX).unwrap();
+            result.push((format!("테두리와 바탕 그림 {picture}"), frames[0].rgba()));
+        }
+    }
     for filter in [
         Brightness { value: level },
         Contrast { value: level },
@@ -122,6 +150,60 @@ pub fn edits(src: &[u8], other: &[u8], w: u32, h: u32, level: f32) -> Vec<(Strin
         let mut out = src.to_vec();
         apply_filter(&mut out, w, h, &filter);
         result.push((format!("{filter:?}"), out));
+    }
+    // 지운 부분이 화면 전체나 한쪽 변에 닿으면 바깥에 이웃 픽셀이 없다.
+    let (wi, hi) = (w as i32, h as i32);
+    for ellipse in [false, true] {
+        for (x, y, rw, rh) in [
+            (0, 0, wi, hi),
+            (1, 1, wi - 2, hi - 2),
+            (-2, -1, wi + 1, hi),
+            (wi / 2, hi / 2, wi, hi),
+            (0, hi / 3, wi, 1),
+            (wi / 2, 0, 1, hi),
+            (0, 0, wi, hi - 1),
+            (1, 0, wi, hi),
+        ] {
+            let region = Region {
+                x,
+                y,
+                w: rw.max(1),
+                h: rh.max(1),
+                ellipse,
+            };
+            let mut out = src.to_vec();
+            filters::eraser(&mut out, w, h, region);
+            result.push((format!("지우개 {region:?}"), out));
+        }
+    }
+    for factor in 2..=4 {
+        let big = resize_rgba(w, h, src, w * factor, h * factor, false);
+        result.push((
+            format!("픽셀 축소 {factor}"),
+            resize_rgba(w * factor, h * factor, &big, w, h, false),
+        ));
+        result.push((format!("픽셀 확대 {factor}"), big));
+    }
+    for r in [0, 1, 3, 8, 17, 70, 500] {
+        let mut out = src.to_vec();
+        round_corners(&mut out, w, h, r);
+        result.push((format!("둥근 모서리 {r}"), out));
+    }
+    // 같은 색이 대각선으로만 닿거나 좁은 길로 이어진 구간에서 안쪽까지 지우지 않는지 비교한다.
+    for threshold in [64, 137, 211] {
+        let mut mask = src.to_vec();
+        for p in mask.chunks_exact_mut(4) {
+            if p[0] <= threshold {
+                p[..3].copy_from_slice(&color);
+            } else {
+                p[..3].copy_from_slice(&blue);
+            }
+        }
+        for replacement in [None, Some([9, 8, 7])] {
+            let mut out = mask.clone();
+            filters::chroma_key(&mut out, w, h, color, 0., true, replacement);
+            result.push((format!("연결된 색 {threshold}, {replacement:?}"), out));
+        }
     }
     use TransitionKind::*;
     for kind in [
@@ -381,7 +463,7 @@ pub fn gif(w: u32, h: u32, case: u32, outpath: &Path) -> Vec<u8> {
     std::fs::read(outpath).unwrap()
 }
 
-/// 프레임을 만들고 GIF로 저장한다. 출력 파일을 비교하는 시간은 넣지 않는다.
+/// 프레임을 만들고 GIF 또는 256색 APNG로 저장한다. 출력 파일을 비교하는 시간은 넣지 않는다.
 pub fn pipeline(source: &[Vec<u8>], edit: bool, path: &Path, w: u32, h: u32) -> [f64; 3] {
     use crate::{
         effects::{Filter, apply_filter},
@@ -390,9 +472,13 @@ pub fn pipeline(source: &[Vec<u8>], edit: bool, path: &Path, w: u32, h: u32) -> 
         project::{Rotate, rotate_rgba},
         settings::Settings,
     };
-    let settings = Settings::default();
+    let apng = path.extension().is_some_and(|s| s == "png");
+    let settings = Settings {
+        apng_256_colors: apng,
+        ..Settings::default()
+    };
     let opt = ExportOptions {
-        format: Format::Gif,
+        format: if apng { Format::Apng } else { Format::Gif },
         quality: 80,
         limit_fps: None,
         skip_similar: None,

@@ -6,6 +6,7 @@ global_asm!(include_str!("compare.s"), options(raw));
 
 unsafe extern "win64" {
     pub(super) fn oc_equal(a: *const u8, b: *const u8, bytes: usize) -> u32;
+    pub(super) fn oc_sampled(a: *const u8, b: *const u8, count: usize, step: usize) -> usize;
     pub(super) fn oc_changed(a: *const u8, b: *const u8, bytes: usize, channel: u32, sum: i32, limit: usize) -> usize;
     pub(super) fn oc_visible(row: *const u8, bytes: usize, next: *const u8) -> u64;
     pub(super) fn oc_gif_update(px: *mut u8, sent: *mut u8, next: *const u8, bytes: usize, tol: u32) -> u64;
@@ -20,6 +21,12 @@ unsafe extern "win64" {
     pub(super) fn oc_over(src: *const u8, dst: *mut u8, bytes: usize, bias: u32);
     pub(super) fn oc_overlay_fade(src: *const u8, dst: *mut u8, bytes: usize, opacity: f32);
     pub(super) fn oc_overlay_quads(src: *const super::scale::Quad, dst: *mut u8, bytes: usize, opacity: f32);
+    pub(super) fn oc_scale_line(
+        src: *const [u8; 4],
+        cols: *const super::scale::Column,
+        out: *mut [f32; 4],
+        count: usize,
+    );
     pub(super) fn oc_overlay_rows(
         top: *const [f32; 4],
         dst: *mut u8,
@@ -36,6 +43,8 @@ global_asm!(include_str!("color.s"), options(raw));
 
 unsafe extern "win64" {
     pub(super) fn oc_invert(px: *mut u8, bytes: usize);
+    pub(super) fn oc_glyph(px: *mut u8, mask: *const u8, pixels: usize, rgb: u32);
+    pub(super) fn oc_corners(top: *mut u8, bottom: *mut u8, bytes: usize, params: *const f32, count: usize);
     pub(super) fn oc_fill(px: *mut u8, bytes: usize, rgba: u32);
     pub(super) fn oc_color_table(px: *mut u8, bytes: usize, table: *const u32);
     pub(super) fn oc_gray(px: *mut u8, bytes: usize);
@@ -55,7 +64,24 @@ global_asm!(include_str!("compute.s"), options(raw));
 
 unsafe extern "win64" {
     pub(super) fn oc_stereo16(src: *const u8, dst: *mut u8, bytes: usize);
-    pub(super) fn oc_conv64(acc: *mut f32, weights: *const f32, value: f32);
+    pub(super) fn oc_pcm_int(
+        src: *const u8,
+        dst: *mut u8,
+        frames: usize,
+        offsets: *const [i32; 8],
+        stride: usize,
+        shift: u32,
+        surround: u32,
+    );
+    pub(super) fn oc_pcm_float(
+        src: *const u8,
+        dst: *mut u8,
+        frames: usize,
+        offsets: *const [i32; 8],
+        stride: usize,
+        shift: u32,
+        surround: u32,
+    );
     pub(super) fn oc_conv32(acc: *mut f32, src: *const f32, weights: *const f32, channels: usize);
     pub(super) fn oc_conv16(acc: *mut f32, src: *const f32, weights: *const f32, channels: usize);
     pub(super) fn oc_conv9(acc: *mut f32, src: *const f32, weights: *const f32, channels: usize);
@@ -79,6 +105,9 @@ global_asm!(include_str!("screen.s"), options(raw));
 
 unsafe extern "win64" {
     pub(super) fn oc_pack_rgb(src: *const u8, dst: *mut u8, bytes: usize, bgra: u32);
+    pub(super) fn oc_unpack_rgb(src: *const u8, dst: *mut u8, bytes: usize, bgra: u32);
+    pub(super) fn oc_lens(src: *const u8, dst: *mut u8, bytes: usize);
+    pub(super) fn oc_reduce(src: *const u8, dst: *mut u8, bytes: usize, step: usize);
     pub(super) fn oc_same_bgra(src: *const u8, previous: *const u8, bytes: usize) -> u32;
 }
 
@@ -178,10 +207,15 @@ pub(super) unsafe fn blur_vertical(src: &[u8], dst: &mut [u8], sums: &mut [u16],
 global_asm!(include_str!("scan.s"), options(raw));
 
 unsafe extern "win64" {
+    pub(super) fn oc_smooth(a: *const u8, b: *const u8, c: *const u8, dst: *mut u8, bytes: usize);
+    pub(super) fn oc_spread(src: *const u8, dst: *mut u8, bytes: usize);
     pub(super) fn oc_sum_all(src: *const u8, bytes: usize, out: *mut u32);
+    pub(super) fn oc_cell_all(src: *const u8, bytes: usize, out: *mut u32, h: usize, pitch: usize);
+    pub(super) fn oc_cell_alpha(src: *const u8, bytes: usize, out: *mut u32, h: usize, pitch: usize);
     pub(super) fn oc_sum_visible(src: *const u8, bytes: usize, out: *mut u32);
     pub(super) fn oc_sum_alpha(src: *const u8, bytes: usize, out: *mut u32);
     pub(super) fn oc_chroma(px: *mut u8, bytes: usize, key: u32, radius: f32, replace: u32);
+    pub(super) fn oc_key_mask(px: *const u8, bytes: usize, key: u32, radius: f32, mask: *mut u8);
     pub(super) fn oc_hdr(src: *const u8, dst: *mut u8, bytes: usize, lut: *const u8);
     pub(super) fn oc_reverse_hdr(src: *const u8, dst_end: *mut u8, bytes: usize, lut: *const u8);
 }
@@ -199,4 +233,102 @@ global_asm!(include_str!("palette.s"), options(raw));
 unsafe extern "win64" {
     pub(super) fn oc_nearest(blocks: *const u32, count: usize, grb: u64, start4: u32) -> u32;
     pub(super) fn oc_nearest_table(rb: *const u32, row: *const i32, count: usize, query: u32) -> u32;
+    pub(super) fn oc_gif_edges(px: *const [u8; 4]) -> u64;
+    pub(super) fn oc_rgba_nearest(blocks: *const [u32; 24], count: usize, color: u64) -> u32;
+}
+
+/// 한 칸의 입력 채널을 한 번 읽어 서로 이웃한 세 칸에 반영한다.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn conv_three_inner<const C: usize>(dst: &mut [f32], src: &[f32], kernel: &[f32], n: usize) {
+    unsafe {
+        std::arch::asm!(
+            include_str!("conv_three.s"),
+            width = const C, stride = const (if C == 32 { 64 } else { 32 }) * C * 4,
+            inout("rcx") dst.as_mut_ptr() => _, inout("rdx") src.as_ptr() => _,
+            in("r8") kernel.as_ptr(), inout("r9") n => _, out("r10") _,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _,
+            out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _,
+            out("ymm10") _, out("ymm11") _, out("ymm12") _, out("ymm13") _,
+            options(nostack),
+        );
+    }
+}
+
+/// 첫 층의 출력 64개를 레지스터에 두고 입력 위치별로 같은 순서로 누적한다.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn conv64(acc: &mut [f32], src: &[f32], weights: &[f32]) {
+    unsafe {
+        std::arch::asm!(
+            include_str!("conv64.s"),
+            in("rcx") acc.as_mut_ptr(), inout("rdx") src.as_ptr() => _,
+            inout("r8") weights.as_ptr() => _, inout("r9") src.len() => _,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _,
+            out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _,
+            options(raw, nostack),
+        );
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn restore_line(px: &mut [u8], light: &[f32]) {
+    const K: [f32; 12] = [255., 0.299, 0.587, 0.114, 0.713, 0.564, 1.403, 0.714, 0.344, 1.773, 1., 0.5];
+    unsafe {
+        std::arch::asm!(
+            include_str!("restore.s"),
+            inout("rcx") px.as_mut_ptr() => _, inout("rdx") light.as_ptr() => _,
+            inout("r8") light.len() => _, in("r9") K.as_ptr(),
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _,
+            out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _,
+            out("ymm10") _, out("ymm11") _,
+            options(raw, nostack),
+        );
+    }
+}
+
+/// 회전할 때 이웃 네 곳과 섞는 비율을 구한다. 전부 그림 밖이면 합성을 건너뛴다.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn rotation_points(
+    x: i32,
+    params: &[f32; 9],
+    src: &[[u8; 4]],
+    out: &mut [super::scale::Quad],
+) -> bool {
+    let valid: u32;
+    const STEPS: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    unsafe {
+        std::arch::asm!(
+            include_str!("rotation.s"),
+            inout("ecx") x => _, in("rdx") params.as_ptr(), inout("r8") out.as_mut_ptr() => _, in("r9") src.as_ptr(),
+            in("r10") STEPS.as_ptr(), inout("r11") out.len() => _, out("eax") valid,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _,
+            out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _, out("ymm10") _,
+            out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+            options(raw, nostack),
+        );
+    }
+    valid != 0
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn shade_line<const MODE: u32>(
+    px: &mut [u8],
+    other: Option<&[u8]>,
+    dx2: &[f32],
+    dy2: f32,
+    radius: f32,
+    strength: f32,
+) {
+    let params = [dy2, radius, strength, 1., 0.35, 0.65, 3., 0.5];
+    unsafe {
+        std::arch::asm!(
+            include_str!("shade.s"),
+            mode = const MODE, in("r11") params.as_ptr(), out("eax") _,
+            inout("rcx") px.as_mut_ptr() => _, inout("rdx") dx2.as_ptr() => _,
+            inout("r8") dx2.len() => _, inout("r9") other.map_or(std::ptr::null(), <[u8]>::as_ptr) => _,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _,
+            out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _,
+            out("ymm10") _, out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+            options(nostack),
+        );
+    }
 }

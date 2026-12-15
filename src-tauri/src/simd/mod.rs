@@ -28,31 +28,34 @@ mod scale;
 pub use scale::{rotate_overlay, scale_overlay};
 
 mod color;
-pub use color::{Tone, fill, grayscale, invert, luma, luminance, table, tone};
+pub use color::{Tone, fill, glyph_row, grayscale, invert, luma, luminance, table, tone};
 
 pub(crate) mod compare;
-pub use compare::{changed_pixels, equal, gif_update, visible_span};
+pub use compare::{changed_pixels, equal, gif_update, sampled_changes, visible_span};
 
 mod compute;
-pub use compute::{accumulate, pcm16, stereo16};
+pub use compute::{accumulate, conv_three, pcm_blocks, pcm16, restore_color, stereo16};
 
 mod mix;
 pub use mix::{Mix, mask_rgb, mix};
+
+mod shade;
+pub use shade::{Shade, corner_rows, shade_row};
 
 mod geometry;
 pub use geometry::{reverse, transpose};
 
 mod screen;
-pub use screen::{pack_rgb, rotated_screen, same_bgra};
+pub use screen::{lens_row, pack_rgb, reduce_pixels, rotated_screen, same_bgra, unpack_rgb};
 
 mod neighbors;
-pub use neighbors::{blur, median, outline};
+pub use neighbors::{blur, median, outline, smooth_row, spread_row};
 
 mod scan;
-pub use scan::{Weight, chroma, hdr, key_distance, sum};
+pub use scan::{Weight, cell_sum, chroma, hdr, key_mask, sum};
 
 mod palette;
-pub use palette::Palette;
+pub use palette::{Palette, gif_edges, palette_map, prefer_gif_edges};
 
 #[cfg(test)]
 mod tests;

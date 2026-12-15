@@ -9,12 +9,16 @@
 .Lpcm_half:
     .fill 8, 4, 0x3f000000
 
-# 실수 스테레오 4쌍을 읽어 부호 있는 16비트 스테레오 4쌍으로 바꾼다.
+.Lpcm_unit:
+    .fill 8, 4, 0x30000000
+.Lpcm_center:
+    .rept 8
+        .float 0.707
+    .endr
+
+# 실수 4쌍을 부호 있는 16비트 스테레오로 바꾼다.
 # NaN은 무음이다. 중간값은 양수와 음수 모두 0에서 멀어지는 쪽으로 반올림한다.
-.p2align 4
-.globl oc_stereo16
-oc_stereo16:
-    vmovups ymm0, [rcx]
+.macro oc_store_pcm
     vcmpps ymm1, ymm0, ymm0, 7
     vandps ymm0, ymm0, ymm1
     vpsrad ymm1, ymm0, 31
@@ -31,6 +35,13 @@ oc_stereo16:
     vextracti128 xmm3, ymm2, 1
     vpackssdw xmm2, xmm2, xmm3
     vmovdqu [rdx], xmm2
+.endm
+
+.p2align 4
+.globl oc_stereo16
+oc_stereo16:
+    vmovups ymm0, [rcx]
+    oc_store_pcm
     add rcx, 32
     add rdx, 16
     sub r8, 32
@@ -38,18 +49,49 @@ oc_stereo16:
     vzeroupper
     ret
 
-# ESPCN 첫 층. 입력 하나를 출력 64개에 더한다. 입력이 0인 경우는 호출자가 거른다.
+# 정수 표본은 부호 비트를 맨 위로 옮기고 2의 31제곱으로 나눈다.
+.macro oc_read_pcm reg, offset, integer
+    vmovdqu ymm4, [r9 + \offset]
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpgatherdd \reg, [rcx + ymm4], ymm5
+.if \integer
+    vmovd xmm4, dword ptr [rsp + 48]
+    vpslld \reg, \reg, xmm4
+    vcvtdq2ps \reg, \reg
+    vmulps \reg, \reg, [rip + .Lpcm_unit]
+.endif
+.endm
+
+.macro oc_pcm name, integer
 .p2align 4
-.globl oc_conv64
-oc_conv64:
-    vbroadcastss ymm4, xmm2
-    .irp offset, 0, 32, 64, 96, 128, 160, 192, 224
-        vmulps ymm5, ymm4, [rdx + \offset]
-        vaddps ymm5, ymm5, [rcx + \offset]
-        vmovups [rcx + \offset], ymm5
-    .endr
+.globl \name
+\name:
+    mov r10, [rsp + 40]
+    mov r11d, [rsp + 56]
+.Lnext_\name:
+    oc_read_pcm ymm0, 0, \integer
+    test r11d, r11d
+    jz .Lstore_\name
+    oc_read_pcm ymm1, 32, \integer
+    oc_read_pcm ymm2, 64, \integer
+    vmulps ymm1, ymm1, [rip + .Lpcm_center]
+    vmulps ymm2, ymm2, [rip + .Lpcm_center]
+    vaddps ymm0, ymm0, ymm1
+    vaddps ymm0, ymm0, ymm2
+.Lstore_\name:
+    oc_store_pcm
+    add rcx, r10
+    add rdx, 16
+    sub r8, 4
+    jnz .Lnext_\name
     vzeroupper
     ret
+.endm
+oc_pcm oc_pcm_int, 1
+oc_pcm oc_pcm_float, 0
+.purgem oc_pcm
+.purgem oc_read_pcm
+.purgem oc_store_pcm
 
 # 나머지 층. RCX에 누적, RDX는 입력, R8은 가중치, R9는 입력 채널 수.
 # 출력 묶음을 레지스터에 계속 둔다. 곱셈과 덧셈을 나눠 Rust의 반올림 순서를 지킨다.

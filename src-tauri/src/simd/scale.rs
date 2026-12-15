@@ -27,6 +27,36 @@ fn between(a: Pixel, b: Pixel, t: f32) -> Pixel {
     std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
 }
 
+/// 가로 위치는 모든 줄이 공유한다. 그림 밖은 0번 칸을 읽고 음수 비율로 표시해 투명하게 만든다.
+#[repr(C)]
+pub(super) struct Column {
+    left: u32,
+    right: u32,
+    t: f32,
+}
+
+const _: () = assert!(size_of::<Column>() == 12);
+
+#[test]
+fn scale_line_preserves_every_alpha_bit() {
+    for a in 0..=255 {
+        let a = a as f32;
+        let divided = a / 255.;
+        let split = a * (1. / 256.) + a * (1. / 65280.);
+        assert_eq!(divided.to_bits(), split.to_bits());
+    }
+    avx2!({
+        let src: Vec<_> = (0..=255).map(|a| [23, 117, 255, a]).collect();
+        let cols: Vec<_> = (0..256).map(|i| Column { left: i, right: i, t: 0. }).collect();
+        let mut out = vec![[0.; 4]; cols.len()];
+        // 모든 열이 원본 안에 있고 두 픽셀 단위로 맞는다.
+        unsafe { super::x64::oc_scale_line(src.as_ptr(), cols.as_ptr(), out.as_mut_ptr(), cols.len()) };
+        for (p, got) in src.iter().zip(out) {
+            assert_eq!(sample(p).map(f32::to_bits), got.map(f32::to_bits));
+        }
+    });
+}
+
 /// 가로 계산이 끝난 두 줄에서 세로 위치에 맞는 색을 구해 곧바로 바탕에 덮는다.
 fn draw_row(top: &[Pixel], bottom: &[Pixel], dst: &mut [u8], ty: f32, opacity: f32) {
     let count = dst.len() / 4;
@@ -65,7 +95,7 @@ pub fn scale_overlay(
     };
     let xs = bounds(cx, sw, fw);
     let ys = bounds(cy, sh, fh);
-    if xs.is_empty() || ys.is_empty() {
+    if pixels.is_empty() || xs.is_empty() || ys.is_empty() {
         return;
     }
     // 원래 크기에 아주 가까우면 기존 편집기처럼 한 칸만 읽는다.
@@ -82,13 +112,26 @@ pub fn scale_overlay(
     for x in xs.clone().step_by(BLOCK) {
         let end = (x + width).min(xs.end);
         cols.clear();
-        cols.extend((x..end).map(|i| axis(i, cx, sw)));
+        cols.extend((x..end).map(|i| {
+            let (l, r, t) = axis(i, cx, sw).unwrap_or((0, 0, -1.));
+            // 인덱스를 줄마다 다시 검사하지 않아도 되도록 여기서 확인한다.
+            assert!(l < sw && r < sw);
+            Column { left: l as u32, right: r as u32, t }
+        }));
+        let pairs = prefix::<2>(cols.len());
         let horizontal = |out: &mut [Pixel], row: usize| {
             let src = &pixels[row * sw..][..sw];
-            for (p, &col) in out.iter_mut().zip(&cols) {
-                *p = match col {
-                    Some((a, b, tx)) => between(sample(&src[a]), sample(&src[b]), tx),
-                    None => [0.; 4],
+            avx2!({
+                if pairs > 0 {
+                    // 열 번호는 위에서 검사했다. 두 칸씩 읽고 결과는 두 픽셀(실수 8개)이다.
+                    unsafe { super::x64::oc_scale_line(src.as_ptr(), cols.as_ptr(), out.as_mut_ptr(), pairs) };
+                }
+            });
+            for (p, col) in out[pairs..].iter_mut().zip(&cols[pairs..]) {
+                *p = if col.t < 0. {
+                    [0.; 4]
+                } else {
+                    between(sample(&src[col.left as usize]), sample(&src[col.right as usize]), col.t)
                 };
             }
         };
@@ -114,7 +157,7 @@ pub fn scale_overlay(
     }
 }
 
-/// 회전하면 이웃 네 칸이 픽셀마다 다르다. Rust에서 범위를 확인해 픽셀 자체만 넘긴다.
+/// 회전하면 이웃 네 칸이 픽셀마다 다르다. 왼쪽 위, 오른쪽 위, 왼쪽 아래, 오른쪽 아래 순서다.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub(super) struct Quad {
@@ -166,13 +209,28 @@ pub fn rotate_overlay(
         return;
     }
     let mut block = [Quad::default(); 128];
+    // 두 변을 f32로 정확히 표현하고, 모든 픽셀 번호가 부호 있는 32비트에 들어갈 때만 묶어서 읽는다.
+    let small = !pixels.is_empty()
+        && fw <= i32::MAX as usize
+        && sw <= 1 << 24
+        && sh <= 1 << 24
+        && pixels.len() <= i32::MAX as usize;
     for y in y0..y1 {
         let dy = y as f32 + 0.5 - cy;
         for start in (x0..x1).step_by(block.len()) {
             let count = (x1 - start).min(block.len());
             let mut first = count;
             let mut end = 0;
-            for (i, q) in block[..count].iter_mut().enumerate() {
+            let n = if small { prefix::<8>(count) } else { 0 };
+            avx2!({
+                let params = [cx, cos, sin * dy, -sin, cos * dy, scale, sw as f32, sh as f32, 0.5];
+                // 가로·세로를 각각 원본 안으로 제한한 뒤 네 곳을 읽는다. 출력은 8칸씩이다.
+                if n > 0 && unsafe { super::x64::rotation_points(start as i32, &params, pixels, &mut block[..n]) } {
+                    first = 0;
+                    end = n;
+                }
+            });
+            for (i, q) in block[..count].iter_mut().enumerate().skip(n) {
                 let dx = (start + i) as f32 + 0.5 - cx;
                 let sx = (cos * dx + sin * dy) / scale + sw as f32 / 2.;
                 let sy = (-sin * dx + cos * dy) / scale + sh as f32 / 2.;

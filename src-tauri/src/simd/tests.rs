@@ -15,6 +15,307 @@ fn bytes(len: usize, seed: u32) -> Vec<u8> {
 }
 
 #[test]
+fn color_restore_preserves_alpha_and_rounding() {
+    for n in (0..=35).chain([123, 1024, 4099]) {
+        let mut px = bytes(n * 4, 9713);
+        let light: Vec<_> = (0..n)
+            .map(|i| match i % 17 {
+                0 => -1.,
+                1 => 1.13,
+                2 => f32::NAN,
+                3 => 0.5,
+                _ => ((i * 47) % 256) as f32 / 255.,
+            })
+            .collect();
+        let mut expected = px.clone();
+        for (p, &v) in expected.as_chunks_mut::<4>().0.iter_mut().zip(&light) {
+            let (r, g, b) = (p[0] as f32 / 255., p[1] as f32 / 255., p[2] as f32 / 255.);
+            let old = 0.299 * r + 0.587 * g + 0.114 * b;
+            let (cr, cb) = ((r - old) * 0.713, (b - old) * 0.564);
+            let y = v.clamp(0., 1.);
+            let rgb = [y + 1.403 * cr, y - 0.714 * cr - 0.344 * cb, y + 1.773 * cb];
+            p[..3].copy_from_slice(&rgb.map(|c| (c * 255.).round() as u8));
+        }
+        restore_color(&mut px, &light);
+        assert_eq!(px, expected, "길이 {n}");
+    }
+}
+
+#[test]
+fn three_positions_match_independent_convolutions() {
+    for (ci, co) in [(64, 32), (32, 16), (32, 9), (32, 4)] {
+        let kernel: Vec<_> = bytes(ci * co * 3, 832).iter().map(|&b| b as f32 / 127. - 1.).collect();
+        for w in [1usize, 2, 3, 4, 11, 127, 257] {
+            let input: Vec<_> = bytes(w * ci, 425).iter().map(|&b| (b as f32 / 82. - 1.).max(0.)).collect();
+            let mut out = vec![0.957; w * co];
+            let mut expected = out.clone();
+            for (x, pixel) in expected.chunks_exact_mut(co).enumerate() {
+                for i in x.saturating_sub(1)..(x + 2).min(w) {
+                    let offset = (1 + i - x) * ci * co;
+                    for c in 0..ci {
+                        let val = input[i * ci + c];
+                        for j in 0..co {
+                            pixel[j] += val * kernel[offset + c * co + j];
+                        }
+                    }
+                }
+            }
+            if conv_three(&mut out, &input, &kernel, ci, co) {
+                assert_eq!(out, expected, "너비 {w}, 채널 {ci} → {co}");
+            } else {
+                assert!(out.iter().all(|&v| v == 0.957));
+            }
+        }
+    }
+}
+
+#[test]
+fn radial_weights_match_each_pixel_including_half_steps() {
+    for w in (0..=39).chain([127, 128, 129, 255, 1920]) {
+        let src = bytes(w * 4, 440);
+        let other = bytes(w * 4, 387);
+        let dx: Vec<_> = (0..w).map(|i| (i as f32 / w as f32 * 2.5).powi(2)).collect();
+        for dy in [0., 0.27, 1., 2.97, 4.] {
+            for style in [Shade::Vignette(2.1, 0.817), Shade::Iris(0.42), Shade::Shadow(1.85, 0.55)] {
+                let mut got = src.clone();
+                let mut want = src.clone();
+                let soft = matches!(style, Shade::Iris(_)).then_some(other.as_slice());
+                for (x, p) in want.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let d = (dx[x] + dy).sqrt();
+                    let weight = match style {
+                        Shade::Vignette(r, a) => {
+                            let t = ((d / r - 0.35) / 0.65).clamp(0., 1.);
+                            1. - a * t * t * (3. - 2. * t)
+                        }
+                        Shade::Iris(f) => {
+                            let t = ((d - 1.) / f).clamp(0., 1.);
+                            t * t * (3. - 2. * t)
+                        }
+                        Shade::Shadow(r, a) => {
+                            let t = (1. - d / r).clamp(0., 1.);
+                            1. - a * t * t
+                        }
+                    };
+                    for i in 0..3 {
+                        let v = p[i] as f32;
+                        let c = if soft.is_some() { v + (other[x * 4 + i] as f32 - v) * weight } else { v * weight };
+                        p[i] = c.round() as u8;
+                    }
+                }
+                shade_row(&mut got, soft, &dx, dy, style);
+                assert_eq!(got, want, "너비 {w}, 세로 거리 제곱 {dy}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sampled_changes_use_the_first_column_and_complete_pixels_only() {
+    for w in (0..=93).chain([157, 491, 1919, 3840]) {
+        let a = bytes(w * 4 + 3, 81);
+        let mut b = a.clone();
+        for (i, v) in b.iter_mut().enumerate() {
+            let delta = [0, 20, 21, 255][(i * 137 / 37) % 4];
+            *v = v.saturating_sub(delta);
+        }
+        for step in (1..=19).chain([31, 57, 96, usize::MAX]) {
+            let expected =
+                (0..w).step_by(step).filter(|&x| (0..4).any(|c| a[4 * x + c].abs_diff(b[4 * x + c]) > 20)).count();
+            assert_eq!(sampled_changes(&a, &b, step), expected, "너비 {w}, 간격 {step}");
+        }
+    }
+}
+
+#[test]
+fn palette_keeps_first_tie_and_counts_alpha_twice() {
+    let input = bytes(4 * 273, 675);
+    let mut target = bytes(4 * 257, 945);
+    let from = input.as_chunks::<4>().0;
+    let to = target.as_chunks_mut::<4>().0;
+    to[0] = from[0];
+    to[10] = from[0];
+    for n in (0..19).chain([31, 63, 99, 249, 255, 256]) {
+        let actual = palette_map(from, &to[..n]);
+        for (p, &i) in from.iter().zip(&actual) {
+            let want = (0..n)
+                .min_by_key(|&j| {
+                    [0, 1, 2, 3, 3].into_iter().map(|c| u32::from(p[c].abs_diff(to[j][c])).pow(2)).sum::<u32>()
+                })
+                .unwrap_or(0);
+            assert_eq!(i as usize, want, "팔레트 크기 {n}");
+        }
+        assert_eq!(actual[0], 0);
+    }
+}
+
+#[test]
+fn gif_edges_keep_hidden_rgb_and_block_boundaries() {
+    for n in (0..=132).chain([255, 256, 257, 4095, 4096, 4097, 8194]) {
+        for span in [1, 2, 5, 8, 15, 63, 64, 65, 129, 4097, 10000] {
+            let px: Vec<_> = (0..n)
+                .map(|i| match i / span % 4 {
+                    0 => [i as u8, 1, 2, 0],
+                    1 => [11, 22, 33, 1],
+                    2 => [11, 22, 33, 255],
+                    _ => [11, 22, 34, 255],
+                })
+                .collect();
+            let expected: Vec<_> = (1..=n).filter(|&i| i == n || i % span == 0).collect();
+            assert_eq!(gif_edges(&px).collect::<Vec<_>>(), expected);
+            if span == 1 || span >= 16 {
+                assert_eq!(prefer_gif_edges(&px), span >= 16 && prefix::<256>(n) > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_reduction_keeps_alpha_and_partial_rows() {
+    for w in 1..=43u32 {
+        for k in [2, 3, 4] {
+            let src = (w * k, 5 * k);
+            let dst = (w, 5);
+            let input = bytes((src.0 * src.1 * 4) as usize, 131);
+            if let Some(actual) = reduce_pixels(&input, src, dst) {
+                for (i, p) in actual.as_chunks::<4>().0.iter().enumerate() {
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    let col = (x * 2 + 1) * src.0 / (dst.0 * 2);
+                    let row = (y * 2 + 1) * src.1 / (dst.1 * 2);
+                    assert_eq!(p, &input[((row * src.0 + col) * 4) as usize..][..4]);
+                }
+            } else {
+                assert_eq!(prefix::<8>(w as usize), 0);
+            }
+            assert!(reduce_pixels(&input[1..], src, dst).is_none());
+        }
+    }
+    assert!(reduce_pixels(&[], (0, 0), (0, 0)).is_none());
+    assert!(reduce_pixels(&[0; 64], (8, 2), (16, 2)).is_none());
+    assert!(reduce_pixels(&[0; 640], (40, 4), (8, 1)).is_none());
+    let large = vec![0; 1024 * 1026 * 4];
+    assert!(reduce_pixels(&large, (1024, 1026), (512, 513)).is_none());
+    let boundary = reduce_pixels(&large[..1024 * 1024 * 4], (1024, 1024), (512, 512));
+    assert_eq!(boundary.is_some(), prefix::<8>(512) > 0);
+}
+
+#[test]
+fn screen_rows_keep_color_order_and_set_opaque_alpha() {
+    for w in 0..=191 {
+        let src = bytes(w * 4, 159);
+        let mut dest = vec![0; 12 * w];
+        lens_row(&src, &mut dest);
+        for (i, &p) in dest.as_chunks::<4>().0.iter().enumerate() {
+            let j = i / 3 * 4;
+            assert_eq!(p, [src[j], src[j + 1], src[j + 2], 255]);
+        }
+        let input = &src[..w * 3];
+        for flip in [false, true] {
+            let mut dest = vec![0; 4 * w];
+            unpack_rgb(input, &mut dest, flip);
+            for (&p, c) in dest.as_chunks::<4>().0.iter().zip(input.as_chunks::<3>().0) {
+                assert_eq!(p, if flip { [c[2], c[1], c[0], 255] } else { [c[0], c[1], c[2], 255] });
+            }
+        }
+    }
+}
+
+#[test]
+fn glyph_key_and_smoothing_honor_edges_and_alpha() {
+    for w in 0..=143 {
+        let a = bytes(w * 4, 83);
+        let b = bytes(w * 4, 710);
+        let c = bytes(w * 4, 529);
+        let mask = bytes(w, 1491);
+        let mut px = b.clone();
+        if w >= 2 {
+            let mut spread = vec![0; (w - 2) * 4];
+            spread_row(&a, &mut spread);
+            for (i, &v) in spread.iter().enumerate() {
+                assert_eq!(v, ((a[i] as u16 + a[i + 4] as u16 + a[i + 8] as u16) / 3) as u8);
+            }
+        }
+        glyph_row(&mut px, &mask, [211, 44, 163]);
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(&p[..3], if mask[i] >= 128 { &[211, 44, 163] } else { &[0; 3] });
+            assert_eq!(p[3], b[i * 4 + 3]);
+        }
+        for distance in [0., 17., 55.75, 129., 441.7] {
+            let expected: Vec<_> = b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| {
+                    let sum = p.iter().zip([32, 44, 71]).map(|(&v, k)| (v as i32 - k).pow(2)).sum::<i32>();
+                    if (sum as f32).sqrt() <= distance { 255 } else { 0 }
+                })
+                .collect();
+            assert_eq!(key_mask(&b, [32, 44, 71], distance), expected);
+        }
+        for span in [0..w, w / 5..w * 4 / 5, w / 2..w, 0..w / 2] {
+            let mut dst = b.clone();
+            let mut want = b.clone();
+            smooth_row([&a, &b, &c], &mut dst, span.clone());
+            for x in span {
+                for k in 0..3 {
+                    let mut sum = 0;
+                    for line in [&a, &b, &c] {
+                        for j in [x.saturating_sub(1), x, (x + 1).min(w - 1)] {
+                            sum += line[j * 4 + k] as u32;
+                        }
+                    }
+                    want[x * 4 + k] = (sum / 9) as u8;
+                }
+            }
+            assert_eq!(dst, want);
+        }
+    }
+}
+
+#[test]
+fn blocks_count_odd_widths_and_skip_the_end_of_each_line() {
+    for w in [1, 2, 3, 6, 7, 8, 9, 32, 37, 63, 199, 200] {
+        for h in [1, 3, 19, 200] {
+            let pitch = 4 * w + 5;
+            let n = (h - 1) * pitch + 4 * w;
+            for pixels in [bytes(n, 4350), vec![255; n]] {
+                for mode in [Weight::All, Weight::Alpha, Weight::Visible] {
+                    let mut expected = [0u64; 4];
+                    for line in pixels.chunks(pitch) {
+                        for (a, b) in expected.iter_mut().zip(sum(&line[..4 * w], mode)) {
+                            *a += b;
+                        }
+                    }
+                    assert_eq!(cell_sum(&pixels, pitch, w, h, mode), expected, "크기 {w}×{h}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rounded_corners_keep_rgb_and_the_gap_in_the_middle() {
+    for r in [1, 2, 7, 8, 13, 15, 16, 17, 32, 123, 511] {
+        for w in [r * 2, r * 2 + 7] {
+            let original = bytes(w * 8, 4351);
+            for y in 0..r {
+                let mut actual = original.clone();
+                let (top, bottom) = actual.split_at_mut(w * 4);
+                corner_rows(top, bottom, r, y);
+                let mut expected = original.clone();
+                for (i, p) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let x = (i % w) as f32 + 0.5;
+                    let dx = x - x.clamp(r as f32, (w - r) as f32);
+                    let dy = y as f32 + 0.5 - r as f32;
+                    let cover = (r as f32 - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0., 1.);
+                    p[3] = (p[3] as f32 * cover) as u8;
+                }
+                assert!(actual == expected, "너비 {w}, 반지름 {r}, 줄 {y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rgb24_keeps_color_order_and_row_edges() {
     let src = bytes(4096 + 32, 146);
     for pixels in (0..=151).chain([255, 256, 257, 1023, 1024]) {

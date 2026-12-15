@@ -95,22 +95,29 @@ fn conv(input: &[f32], h: usize, w: usize, l: &Conv, relu: bool) -> Vec<f32> {
     let p = l.k / 2;
     let mut out = vec![0f32; h * w * l.cout];
     out.par_chunks_mut(w * l.cout).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let acc = &mut row[x * l.cout..(x + 1) * l.cout];
+        for acc in row.chunks_exact_mut(l.cout) {
             acc.copy_from_slice(&l.b);
-            for ky in 0..l.k {
-                let Some(sy) = (y + ky).checked_sub(p).filter(|&v| v < h) else { continue };
-                for kx in 0..l.k {
-                    let Some(sx) = (x + kx).checked_sub(p).filter(|&v| v < w) else { continue };
-                    let src = &input[(sy * w + sx) * l.cin..][..l.cin];
-                    let wk = &l.w[(ky * l.k + kx) * l.cin * l.cout..][..l.cin * l.cout];
-                    crate::simd::accumulate(acc, src, wk);
-                }
+        }
+        let kernel = l.k * l.cin * l.cout;
+        for ky in 0..l.k {
+            let Some(sy) = (y + ky).checked_sub(p).filter(|&v| v < h) else { continue };
+            let src = &input[sy * w * l.cin..][..w * l.cin];
+            let weights = &l.w[ky * kernel..][..kernel];
+            // 같은 입력을 좌우와 가운데에 쓰므로 세 번 읽지 않아도 된다.
+            if l.k == 3 && crate::simd::conv_three(row, src, weights, l.cin, l.cout) {
+                continue;
             }
-            if relu {
-                for a in acc.iter_mut() {
-                    *a = a.max(0.0);
-                }
+            for (x, acc) in row.chunks_exact_mut(l.cout).enumerate() {
+                let first = p.saturating_sub(x);
+                let sx = x.saturating_sub(p);
+                let len = (l.k - first).min(w - sx) * l.cin;
+                let wk = &weights[first * l.cin * l.cout..][..len * l.cout];
+                crate::simd::accumulate(acc, &src[sx * l.cin..][..len], wk);
+            }
+        }
+        if relu {
+            for a in row {
+                *a = a.max(0.0);
             }
         }
     });
@@ -129,18 +136,9 @@ pub fn upscale_rgba(w: u32, h: u32, px: &[u8], r: u32) -> (u32, u32, Vec<u8>) {
     let big_y = model.run(&y, h as usize, w as usize);
     // 색과 투명도: 부드럽게 늘린 그림의 Cr·Cb·알파를 쓴다
     let mut out = resize_rgba(w, h, px, nw, nh, true);
-    out.par_chunks_mut(4).zip(big_y.par_iter()).for_each(|(p, &ny)| {
-        let (r0, g0, b0) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
-        let y0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
-        // OpenCV YCrCb (0~1): Cr = (R-Y)·0.713 + 0.5, Cb = (B-Y)·0.564 + 0.5
-        let cr = (r0 - y0) * 0.713;
-        let cb = (b0 - y0) * 0.564;
-        let ny = ny.clamp(0.0, 1.0);
-        let rgb = [ny + 1.403 * cr, ny - 0.714 * cr - 0.344 * cb, ny + 1.773 * cb];
-        for (c, v) in p.iter_mut().zip(rgb) {
-            *c = (v * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    });
+    out.par_chunks_mut(nw as usize * 4)
+        .zip(big_y.par_chunks(nw as usize))
+        .for_each(|(row, y)| crate::simd::restore_color(row, y));
     (nw, nh, out)
 }
 

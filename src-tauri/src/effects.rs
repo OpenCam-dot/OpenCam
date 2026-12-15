@@ -18,7 +18,7 @@ pub struct Region {
 
 impl Region {
     /// 사각형도 타원도 한 줄에서 이어지는 한 구간이다. 양 끝을 찾으면 통째로 복사할 수 있다.
-    fn row_span(&self, y: i32, width: i32) -> Option<(i32, i32)> {
+    pub(crate) fn row_span(&self, y: i32, width: i32) -> Option<(i32, i32)> {
         let (mut left, mut end) = (self.x.max(0), self.x.saturating_add(self.w).min(width));
         if self.ellipse {
             while left < end && !self.contains(left, y) {
@@ -256,23 +256,28 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
         Filter::Mosaic { size, region } => {
             let size = size.clamp(2, 200) as i32;
             let r = region.unwrap_or(Region { x: 0, y: 0, w: wi, h: hi, ellipse: false });
-            let mut out = px.to_vec();
             // 영역 왼쪽 위에 맞춰 칸을 나눈다
             // 칸은 영역 안에서만 평균을 낸다 (오른쪽·아래 끝 칸에 영역 밖의 색이 섞이지 않게)
             let (rx1, ry1) = (r.x.saturating_add(r.w).min(wi), r.y.saturating_add(r.h).min(hi));
             let mut by = r.y.max(0);
             while by < ry1 {
+                let y1 = (by + size).min(ry1);
+                let spans: Vec<_> = if r.ellipse {
+                    (by..y1).map(|y| r.row_span(y, wi).unwrap_or_default()).collect()
+                } else {
+                    Vec::new()
+                };
                 let mut bx = r.x.max(0);
                 while bx < rx1 {
-                    let (x1, y1) = ((bx + size).min(rx1), (by + size).min(ry1));
+                    let x1 = (bx + size).min(rx1);
                     // 색은 불투명도만큼 무게를 둬서 평균한다 (투명한 픽셀에 남은 색이 섞이지 않게)
-                    let mut sum = [0u64; 4];
-                    for y in by..y1 {
-                        let row = &px[((y * wi + bx) * 4) as usize..((y * wi + x1) * 4) as usize];
-                        for (s, v) in sum.iter_mut().zip(crate::simd::sum(row, crate::simd::Weight::Alpha)) {
-                            *s += v;
-                        }
-                    }
+                    let sum = crate::simd::cell_sum(
+                        &px[((by * wi + bx) * 4) as usize..],
+                        w as usize * 4,
+                        (x1 - bx) as usize,
+                        (y1 - by) as usize,
+                        crate::simd::Weight::Alpha,
+                    );
                     let n = ((x1 - bx) * (y1 - by)) as u64;
                     let mut avg = [0u8; 4];
                     if sum[3] > 0 {
@@ -281,24 +286,25 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
                         }
                         avg[3] = (sum[3] / n) as u8;
                     }
+                    // 평균을 모두 구한 뒤에는 이 칸의 원본이 더 필요하지 않다. 타원 밖만 남긴다.
                     for y in by..y1 {
-                        let row = &mut out[((y * wi + bx) * 4) as usize..((y * wi + x1) * 4) as usize];
-                        crate::simd::fill(row, avg);
+                        let (left, right) =
+                            spans.get((y - by) as usize).map_or((bx, x1), |&(a, b)| (a.max(bx), b.min(x1)));
+                        if left < right {
+                            let row = &mut px[((y * wi + left) * 4) as usize..((y * wi + right) * 4) as usize];
+                            crate::simd::fill(row, avg);
+                        }
                     }
                     bx += size;
                 }
                 by += size;
             }
-            copy_in_region(px, &out, wi, hi, region);
         }
         Filter::Vignette { amount } => {
             let a = amount.clamp(0.0, 100.0) / 100.0;
             let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
             let maxd = (cx * cx + cy * cy).sqrt();
-            radial_mask(px, None, w, h, (cx, cy), (1., 1.), |d| {
-                let t = ((d / maxd - 0.35) / 0.65).clamp(0.0, 1.0);
-                1.0 - a * t * t * (3.0 - 2.0 * t)
-            });
+            radial_mask(px, None, w, h, (cx, cy), (1., 1.), crate::simd::Shade::Vignette(maxd, a));
         }
         Filter::Scanline { gap, strength } => {
             let gap = gap.clamp(2, 20);
@@ -364,18 +370,14 @@ pub(crate) fn radial_mask(
     h: u32,
     (cx, cy): (f32, f32),
     (rx, ry): (f32, f32),
-    weight: impl Fn(f32) -> f32,
+    shade: crate::simd::Shade,
 ) {
     let dx2: Vec<_> = (0..w).map(|x| ((x as f32 + 0.5 - cx) / rx).powi(2)).collect();
-    let mut mask = vec![0.; w as usize];
     for y in 0..h {
         let dy2 = ((y as f32 + 0.5 - cy) / ry).powi(2);
-        for (t, &x) in mask.iter_mut().zip(&dx2) {
-            *t = weight((x + dy2).sqrt());
-        }
         let start = y as usize * w as usize * 4;
         let row = start..start + w as usize * 4;
-        crate::simd::mask_rgb(&mut px[row.clone()], other.map(|q| &q[row]), &mask);
+        crate::simd::shade_row(&mut px[row.clone()], other.map(|q| &q[row]), &dx2, dy2, shade);
     }
 }
 
@@ -461,22 +463,18 @@ pub fn apply_transition(px: &mut [u8], kind: TransitionKind, tm: f32, total: f32
 
 /// 모서리를 반지름 radius로 둥글게 깎는다 (바깥은 투명, 가장자리 1픽셀은 부드럽게)
 pub fn round_corners(px: &mut [u8], w: u32, h: u32, radius: u32) {
-    let (wi, hi) = (w as i32, h as i32);
-    let r = radius.min(w.min(h) / 2) as f32;
-    for y in 0..hi {
-        for x in 0..wi {
-            // 가장 가까운 모서리 원의 중심
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let cx = fx.clamp(r, w as f32 - r);
-            let cy = fy.clamp(r, h as f32 - r);
-            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            let cover = (r - d + 0.5).clamp(0.0, 1.0);
-            if cover < 1.0 {
-                let i = ((y * wi + x) * 4 + 3) as usize;
-                px[i] = (px[i] as f32 * cover) as u8;
-            }
+    let r = radius.min(w.min(h) / 2) as usize;
+    if r == 0 {
+        // 한 변이 1픽셀인 그림 등에서 기존 경계 계산의 0.5배 알파를 유지한다.
+        for p in px.as_chunks_mut::<4>().0 {
+            p[3] /= 2;
         }
+        return;
+    }
+    let pitch = w as usize * 4;
+    for y in 0..r {
+        let (upper, lower) = px.split_at_mut((h as usize - 1 - y) * pitch);
+        crate::simd::corner_rows(&mut upper[y * pitch..][..pitch], &mut lower[..pitch], r, y);
     }
 }
 
@@ -829,18 +827,18 @@ fn draw_shadow(px: &mut [u8], w: u32, h: u32, x: f32, y: f32, pw: f32, ph: f32, 
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let mut mask = vec![0.; (x1 - x0) as usize];
+    let dx2: Vec<_> = (x0..x1)
+        .map(|xx| {
+            let fx = xx as f32 + 0.5;
+            (l - fx).max(fx - r).max(0.0).powi(2)
+        })
+        .collect();
     for yy in y0..y1 {
         let fy = yy as f32 + 0.5;
         let dy = (t - fy).max(fy - b).max(0.0);
-        for (xx, gain) in (x0..x1).zip(&mut mask) {
-            let fx = xx as f32 + 0.5;
-            let dx = (l - fx).max(fx - r).max(0.0);
-            let k = (1.0 - (dx * dx + dy * dy).sqrt() / rad).clamp(0.0, 1.0);
-            *gain = 1.0 - max_a * k * k;
-        }
         let start = (yy as usize * w as usize + x0 as usize) * 4;
-        crate::simd::mask_rgb(&mut px[start..start + mask.len() * 4], None, &mask);
+        let row = &mut px[start..start + dx2.len() * 4];
+        crate::simd::shade_row(row, None, &dx2, dy * dy, crate::simd::Shade::Shadow(rad, max_a));
     }
 }
 

@@ -22,6 +22,7 @@
     "asm:wasm": "node scripts/asm/wasm.mjs",
     "asm:check": "node scripts/asm/check.mjs",
     "asm:compare": "node scripts/asm/compare.mjs",
+    "asm:existing": "node scripts/asm/existing.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
