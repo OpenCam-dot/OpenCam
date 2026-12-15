@@ -110,7 +110,9 @@ struct Options {
 fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
     let r = opt.region;
     let quality = s.rec_direct_save_quality;
-    let encoder = h264::choose(opt.gpu, r.w as u32, r.h as u32, (opt.fps as u64, 1), quality, true, || false);
+    let encoder = h264::choose(opt.gpu, r.w as u32, r.h as u32, (opt.fps as u64, 1), quality, true, || {
+        control.stop.load(SeqCst)
+    });
     if control.stop.load(SeqCst) {
         return Ok("녹화 준비를 취소했습니다.".into());
     }
@@ -128,6 +130,9 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         encoder,
         frame::CaptureFormat::Rgb24,
     )?;
+    if control.stop.load(SeqCst) {
+        return Ok("녹화 준비를 취소했습니다.".into());
+    }
     // 소리를 선택한 경우 녹음을 시작할 수 없으면 먼저 알린다.
     let audio = if opt.sound { Some(audio::AudioCapture::start(&path)?) } else { None };
     if control.stop.load(SeqCst) {
@@ -583,6 +588,22 @@ mod native_tests {
     use super::*;
     use std::time::Instant;
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+    #[test]
+    fn cancelled_start_skips_monitor_and_sound_setup() {
+        let control = Control::default();
+        control.stop.store(true, SeqCst);
+        let opt = Options {
+            region: Rect { x: 0, y: 0, w: 16, h: 16 },
+            timer_ms: None,
+            fps: 60,
+            sound: false,
+            cursor: false,
+            gpu: true,
+        };
+        let result = record(Settings::default(), opt, &control).unwrap();
+        assert_eq!(result, "녹화 준비를 취소했습니다.");
+    }
 
     #[test]
     fn timer_choices_and_custom_times() {
