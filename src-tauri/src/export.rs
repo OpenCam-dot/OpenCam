@@ -298,16 +298,7 @@ pub fn export_fit(
         _ => (steps, found, probes),
     };
 
-    static NEXT_FIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = loop {
-        let n = NEXT_FIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("opencam_fit_{}_{n}", std::process::id()));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => break dir,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let dir = create_temp_dir(&std::env::temp_dir(), "opencam_fit")?;
     // 실제 저장은 진행률 50~100%, 한 번에 12.5%씩
     let result = (|| -> Result<(Vec<PathBuf>, FitInfo)> {
         // 실제로 저장해 본 (단계, 크기)와 그 임시 파일
@@ -357,14 +348,14 @@ pub fn export_fit(
             Some((step, temp, size)) => (step, temp, size <= fit.target_bytes),
             None => (steps[real[k].0].clone(), temps[k].clone(), fitted),
         };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        // 다른 드라이브로는 이름 바꾸기가 안 되므로 복사한다
-        if std::fs::rename(&temp, path).is_err() {
-            std::fs::copy(&temp, path)?;
-            std::fs::remove_file(&temp)?;
-        }
+        // 다른 드라이브로 옮길 때도 새 파일에만 복사한다. 복사 도중 용량이 부족해도 원본은 그대로다.
+        let paths = vec![path.to_path_buf()];
+        write_files(&paths, check_cancel, |_, pending| {
+            if std::fs::rename(&temp, pending).is_err() {
+                std::fs::copy(&temp, pending)?;
+            }
+            Ok(())
+        })?;
         progress(1.0, "저장 완료");
         let info = FitInfo {
             quality: step.quality,
@@ -373,7 +364,7 @@ pub fn export_fit(
             fitted,
             target_bytes: fit.target_bytes,
         };
-        Ok((vec![path.to_path_buf()], info))
+        Ok((paths, info))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -414,18 +405,12 @@ pub fn prepare(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Vec<Frame
     if let Some(fps) = opt.limit_fps.filter(|&f| f > 0) {
         let min = 1000 / fps.max(1);
         let mut merged: Vec<Frame> = vec![];
-        let mut acc = 0u32;
         for f in out {
             match merged.last_mut() {
-                Some(last) if acc < min => {
-                    // 한 프레임 시간은 u32(ms)라서 넘치면 가장 긴 값으로 둔다 (합친 프레임이 이미 아주 길 때만)
-                    acc = acc.saturating_add(f.delay_ms);
-                    *last = last.with_delay(last.delay_ms.saturating_add(f.delay_ms));
+                Some(last) if last.delay_ms < min && last.delay_ms.checked_add(f.delay_ms).is_some() => {
+                    last.delay_ms += f.delay_ms;
                 }
-                _ => {
-                    acc = f.delay_ms;
-                    merged.push(f);
-                }
+                _ => merged.push(f),
             }
         }
         out = merged;
@@ -533,55 +518,27 @@ pub fn export(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings, 
     }
     progress(0.0, "준비 중");
     let frames = prepare(frames, opt, s);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok();
-    }
     if opt.format == Format::Png {
         return png_sequence(&frames, path, progress);
     }
-    // 옆에 임시 이름으로 만든 뒤 다 되면 바꿔 넣는다. 바로 덮어쓰면 저장이 실패하거나 취소됐을 때
-    // 원래 있던 파일까지 깨졌다. 확장자는 그대로 둔다 (ffmpeg가 확장자로 형식을 고른다).
-    let tmp = saving_path(path);
-    let made = match opt.format {
-        Format::Gif => {
-            gif_direct(&frames, &tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress)
-        }
-        Format::Webp => webp(&frames, &tmp, opt.quality, s, progress),
-        Format::Apng => apng(&frames, &tmp, s, progress),
-        _ => video(&frames, &tmp, opt.format, opt.quality, s, progress),
-    };
-    let moved = made.and_then(|()| {
-        if std::fs::rename(&tmp, path).is_err() {
-            // 다른 프로그램이 잠깐 잡고 있을 때 등: 복사로 한 번 더 해 본다
-            std::fs::copy(&tmp, path).with_context(|| format!("{}에 저장할 수 없습니다", path.display()))?;
-        }
-        Ok(())
-    });
-    let _ = std::fs::remove_file(&tmp);
-    moved?;
-    Ok(vec![path.to_path_buf()])
-}
-
-/// 저장하는 동안 쓰는 임시 파일 이름 (같은 폴더, 같은 확장자)
-fn saving_path(path: &Path) -> PathBuf {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    path.with_file_name(format!("{stem}.saving-{}{ext}", std::process::id()))
+    let paths = vec![path.to_path_buf()];
+    write_files(&paths, check_cancel, |_, tmp| match opt.format {
+        Format::Gif => gif_direct(&frames, tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress),
+        Format::Webp => webp(&frames, tmp, opt.quality, s, progress),
+        Format::Apng => apng(&frames, tmp, s, progress),
+        _ => video(&frames, tmp, opt.format, opt.quality, s, progress),
+    })?;
+    Ok(paths)
 }
 
 /// 저장하지 않고 예상 크기만 계산 (임시 폴더에 써 보고 지운다).
 /// 계산마다 따로 폴더를 써서 겹쳐 계산해도 섞이지 않고, PNG 연속 이미지는 모든 장을 더한다.
 pub fn estimate_size(frames: &[Frame], opt: &ExportOptions, s: &Settings) -> Result<u64> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("opencam_est_{}_{n}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let r = export(frames, &dir.join(format!("estimate.{}", opt.format.ext())), opt, s, &|_, _| {});
-    let size = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
-        .unwrap_or(0);
+    let dir = create_temp_dir(&std::env::temp_dir(), "opencam_est")?;
+    let paths = export(frames, &dir.join(format!("estimate.{}", opt.format.ext())), opt, s, &|_, _| {});
+    let size = paths.and_then(|paths| paths.iter().try_fold(0, |n, p| Ok(n + std::fs::metadata(p)?.len())));
     let _ = std::fs::remove_dir_all(&dir);
-    r.map(|_| size)
+    size
 }
 
 /// 반복 횟수 설정을 "몇 번 재생"으로. None이면 무한 반복.
@@ -609,7 +566,9 @@ fn resample_on_grid(frames: &[Frame], grid: u32) -> Vec<Frame> {
         if picks.last().map(|&(k, _)| k) != Some(j) {
             picks.push((j, t));
         }
-        t += u64::from(grid);
+        // 정지 화면은 같은 프레임을 매번 고르지 않고 다음 장이 시작되는 칸으로 건너뛴다.
+        let end = start_j + u64::from(frames[j].delay_ms);
+        t = end.div_ceil(u64::from(grid)) * u64::from(grid);
     }
     // 마지막 프레임이 격자 사이에 끼어 빠졌으면: 마지막 칸이 한 칸짜리면 그 칸을 마지막 프레임으로 바꾸고,
     // 아니면(긴 프레임을 잃지 않게) 뒤에 한 칸 붙인다.
@@ -626,9 +585,13 @@ fn resample_on_grid(frames: &[Frame], grid: u32) -> Vec<Frame> {
     picks
         .iter()
         .enumerate()
-        .map(|(n, &(k, st))| {
+        .flat_map(|(n, &(k, st))| {
             let end = picks.get(n + 1).map_or(total.max(st + u64::from(grid)), |&(_, s)| s);
-            frames[k].with_delay((end - st) as u32)
+            let ms = end - st;
+            // 격자에 맞춰 반올림하면서 한 장의 시간 범위를 넘길 수 있다.
+            let first = if ms > u64::from(u32::MAX) { u64::from(u32::MAX / grid * grid) } else { ms };
+            std::iter::once(frames[k].with_delay(first as u32))
+                .chain((ms > first).then(|| frames[k].with_delay((ms - first) as u32)))
         })
         .collect()
 }
@@ -642,11 +605,17 @@ fn gif_delays_cs(frames: &[Frame]) -> Vec<u32> {
         .iter()
         .map(|f| {
             end_ms += u64::from(f.delay_ms);
-            let d = ((end_ms + 5) / 10).saturating_sub(written).clamp(2, u64::from(u16::MAX));
+            let d = ((end_ms + 5) / 10).saturating_sub(written).max(2);
             written += d;
             d as u32
         })
         .collect()
+}
+
+/// 긴 정지 화면을 형식별 한도 안에서 나눈다. 마지막 한 장만 너무 짧아지지 않게 고르게 나눈다.
+fn split_delay(delay: u32, limit: u32) -> impl ExactSizeIterator<Item = u32> {
+    let count = delay.div_ceil(limit).max(1);
+    (0..count).map(move |i| delay / count + u32::from(i < delay % count))
 }
 
 /// 앞 프레임과 이만큼(채널별 차이) 비슷하면 바뀌지 않은 픽셀로 본다. 화질 100이면 똑같을 때만.
@@ -693,6 +662,9 @@ fn write_gif<W: Write>(
     progress: Progress,
 ) -> Result<()> {
     let (w, h) = (frames[0].width as usize, frames[0].height as usize);
+    if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
+        bail!("GIF는 가로와 세로가 각각 1~65535픽셀이어야 합니다");
+    }
     let mut enc = gif::Encoder::new(file, w as u16, h as u16, &[])?;
     match plays(s.gif_finite_loop, s.gif_loop_count) {
         Some(n) => enc.set_repeat(gif::Repeat::Finite(n - 1))?,
@@ -788,7 +760,6 @@ fn write_gif<W: Write>(
                     buffer: std::borrow::Cow::Owned(indices),
                     palette: Some(palette.iter().flat_map(|c| [c.r, c.g, c.b]).collect()),
                     transparent: palette.iter().position(|c| c.a == 0).map(|t| t as u8),
-                    delay: delays[i] as u16,
                     dispose,
                     ..Default::default()
                 };
@@ -797,9 +768,16 @@ fn write_gif<W: Write>(
             })
             .collect::<Result<_>>()?;
         encoded.sort_unstable_by_key(|(i, _)| *i);
-        for (_, frame) in encoded {
-            check_cancel()?;
-            enc.write_lzw_pre_encoded_frame(&frame)?;
+        for (i, mut frame) in encoded {
+            // 655.35초를 넘겨도 같은 그림을 보여 주고, 다음 장으로 넘어갈 때만 지운다.
+            let dispose = frame.dispose;
+            let mut parts = split_delay(delays[i], u32::from(u16::MAX));
+            while let Some(delay) = parts.next() {
+                check_cancel()?;
+                frame.delay = delay as u16;
+                frame.dispose = if parts.len() == 0 { dispose } else { gif::DisposalMethod::Keep };
+                enc.write_lzw_pre_encoded_frame(&frame)?;
+            }
             done += 1;
             progress(done as f32 / frames.len() as f32, "GIF 인코딩 중");
         }
@@ -1097,9 +1075,13 @@ fn webp_part(frames: &[Frame], quality: u8, s: &Settings, step: &(dyn Fn() + Syn
     let mut enc = Encoder::new_with_options((w, h), opts).map_err(|e| anyhow!("WebP 인코더 오류: {e:?}"))?;
     let mut t = 0u64;
     for f in frames {
-        check_cancel()?;
-        enc.add_frame(&f.rgba(), webp_stamp(t)?).map_err(|e| anyhow!("WebP 프레임 오류: {e:?}"))?;
-        t += u64::from(f.delay_ms);
+        let pixels = f.rgba();
+        // WebP 한 장의 시간은 24비트(ms)다.
+        for delay in split_delay(f.delay_ms, (1 << 24) - 1) {
+            check_cancel()?;
+            enc.add_frame(&pixels, webp_stamp(t)?).map_err(|e| anyhow!("WebP 프레임 오류: {e:?}"))?;
+            t += u64::from(delay);
+        }
         step();
     }
     let data = enc.finalize(webp_stamp(t)?).map_err(|e| anyhow!("WebP 저장 오류: {e:?}"))?;
@@ -1252,6 +1234,16 @@ fn apng_delay(ms: u32) -> (u16, u16) {
     (num as u16, den as u16)
 }
 
+/// 65535초를 넘는 정지 화면은 초 단위로 나눈다. 자투리 시간은 마지막 1초와 함께 ms 단위로 쓴다.
+fn apng_delays(ms: u32) -> impl Iterator<Item = (u16, u16)> {
+    let long = ms > u32::from(u16::MAX) * 1000;
+    let tail = long && !ms.is_multiple_of(1000);
+    let seconds = ms / 1000 - u32::from(tail);
+    split_delay(seconds, u32::from(u16::MAX))
+        .map(move |s| if long { (s as u16, 1) } else { apng_delay(ms) })
+        .chain(tail.then_some((1000 + (ms % 1000) as u16, 1000)))
+}
+
 fn apng(frames: &[Frame], path: &Path, s: &Settings, progress: Progress) -> Result<()> {
     let (w, h) = (frames[0].width, frames[0].height);
     let file = BufWriter::new(std::fs::File::create(path)?);
@@ -1273,15 +1265,22 @@ fn apng(frames: &[Frame], path: &Path, s: &Settings, progress: Progress) -> Resu
     };
     enc.set_compression(png::Compression::Fast);
     // APNG의 num_plays는 0이면 무한 반복
-    enc.set_animated(frames.len() as u32, plays(s.apng_finite_loop, s.apng_loop_count).map_or(0, u32::from))?;
+    let count = frames.iter().map(|f| apng_delays(f.delay_ms).count()).sum::<usize>();
+    enc.set_animated(u32::try_from(count)?, plays(s.apng_finite_loop, s.apng_loop_count).map_or(0, u32::from))?;
     let mut writer = enc.write_header()?;
     for (i, f) in frames.iter().enumerate() {
-        check_cancel()?;
-        let (num, den) = apng_delay(f.delay_ms);
-        writer.set_frame_delay(num, den)?;
-        match &indexed {
-            Some(idx) => writer.write_image_data(&idx[i])?,
-            None => writer.write_image_data(&f.rgba())?,
+        let rgba;
+        let pixels = match &indexed {
+            Some(idx) => &idx[i],
+            None => {
+                rgba = f.rgba();
+                &rgba
+            }
+        };
+        for (num, den) in apng_delays(f.delay_ms) {
+            check_cancel()?;
+            writer.set_frame_delay(num, den)?;
+            writer.write_image_data(pixels)?;
         }
         progress((i + 1) as f32 / frames.len() as f32, "APNG 저장 중");
     }
@@ -1791,7 +1790,7 @@ fn png_sequence_with(
 ) -> Result<Vec<PathBuf>> {
     let paths = png_sequence_paths(path, frames.len());
     let done = std::sync::atomic::AtomicUsize::new(0);
-    write_images(&paths, &check, |i, temp| {
+    write_files(&paths, &check, |i, temp| {
         let f = &frames[i];
         write_png(temp, f.width, f.height, &f.rgba())?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1801,28 +1800,33 @@ fn png_sequence_with(
     Ok(paths)
 }
 
-/// 같은 폴더에 내보낼 그림을 먼저 전부 만든다. 중간에 잠긴 파일을 만나면 앞의 파일도 되돌린다.
-pub(crate) fn write_images(
+/// 이전 실행에서 남긴 원본이나 다른 저장 작업의 파일을 건드리지 않도록 새 폴더만 쓴다.
+fn create_temp_dir(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{prefix}_{}_{n}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 저장할 곳에 임시 폴더를 만들어 파일을 전부 완성한다. 확장자는 그대로 둔다(동영상 형식 선택).
+/// 교체 도중에 잠긴 파일을 만나거나 취소하면 앞의 파일도 되돌린다.
+pub(crate) fn write_files(
     paths: &[PathBuf],
     check: impl Fn() -> Result<()> + Sync,
     write: impl Fn(usize, &Path) -> Result<()> + Sync,
 ) -> Result<()> {
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let Some(first) = paths.first() else { return Ok(()) };
     let dir = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    // 이전 실행에서 남긴 원본이나 다른 저장 작업의 파일을 건드리지 않는다.
-    let stage = loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".opencam_saving_{}_{n}", std::process::id()));
-        match fs::create_dir(&path) {
-            Ok(()) => break path,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let stage = create_temp_dir(dir, ".opencam_saving")?;
     let mut keep = false;
     let result = (|| {
         let pending = stage.join("new");
@@ -1831,17 +1835,22 @@ pub(crate) fn write_images(
             .iter()
             .map(|p| p.file_name().map(|name| pending.join(name)).context("파일 이름이 없습니다"))
             .collect::<Result<Vec<_>>>()?;
-        temps.par_iter().enumerate().try_for_each(|(i, p)| {
+        if let [temp] = temps.as_slice() {
             check()?;
-            write(i, p).with_context(|| format!("{}에 저장할 수 없습니다", paths[i].display()))
-        })?;
+            write(0, temp)?;
+        } else {
+            temps.par_iter().enumerate().try_for_each(|(i, p)| {
+                check()?;
+                write(i, p).with_context(|| format!("{}에 저장할 수 없습니다", paths[i].display()))
+            })?;
+        }
         // 동시에 같은 이름으로 내보내도 복원할 때 서로의 파일이 섞이지 않게 한다.
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
         let mut originals = Vec::with_capacity(paths.len());
         let result: Result<()> = temps.iter().zip(paths).try_for_each(|(src, dst)| {
             check()?;
-            let backup = replace_image(src, dst, &stage, originals.len() + 1 < paths.len())
+            let backup = replace_file(src, dst, &stage, originals.len() + 1 < paths.len())
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
             originals.push(backup);
             Ok(())
@@ -1873,11 +1882,18 @@ pub(crate) fn write_images(
 }
 
 /// 마지막 파일은 교체에 성공하면 작업이 끝나므로 원본을 따로 보관할 필요가 없다.
-fn replace_image(src: &Path, dst: &Path, stage: &Path, needs_backup: bool) -> Result<Option<PathBuf>> {
+fn replace_file(src: &Path, dst: &Path, stage: &Path, needs_backup: bool) -> Result<Option<PathBuf>> {
     use std::fs;
     let backup = match fs::symlink_metadata(dst) {
         Ok(meta) if !meta.is_file() || meta.permissions().readonly() => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
         Ok(_) if needs_backup => {
+            // 이름 변경을 막은 파일도 하드 링크는 생길 수 있다. 잠긴 동안은 그 링크도 지울 수 없다.
+            #[cfg(windows)]
+            let _can_replace = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const DELETE: u32 = 0x0001_0000;
+                fs::OpenOptions::new().access_mode(DELETE).open(dst)?
+            };
             // 하드 링크를 쓸 수 없는 드라이브에서만 원본을 복사한다.
             let old = stage.join(dst.file_name().context("파일 이름이 없습니다")?);
             if fs::hard_link(dst, &old).is_err() {
@@ -1895,8 +1911,11 @@ fn replace_image(src: &Path, dst: &Path, stage: &Path, needs_backup: bool) -> Re
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    let file = BufWriter::new(std::fs::File::create(path)?);
-    let mut enc = png::Encoder::new(file, w, h);
+    write_png_file(std::fs::File::create(path)?, w, h, rgba)
+}
+
+pub(crate) fn write_png_file(file: std::fs::File, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    let mut enc = png::Encoder::new(BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header()?;
@@ -2308,7 +2327,8 @@ mod tests {
         }).collect();
         let opt = opts(Format::Webp);
         let s = Settings::default();
-        let path = std::env::temp_dir().join(format!("opencam_fit_test_{}.webp", std::process::id()));
+        let dir = image_test_dir("fit_webp");
+        let path = dir.join("fit.webp");
         let (_, generous) = export_fit(&input, &path, &opt, &fit(u64::MAX), &s, &|_, _| {}).unwrap();
         assert!(generous.fitted && generous.quality == 100 && generous.resize_percent == 100 && path.exists());
         let largest = std::fs::metadata(&path).unwrap().len();
@@ -2326,8 +2346,8 @@ mod tests {
         let prefix = format!("opencam_fit_{}_", std::process::id());
         assert!(!std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&prefix)));
         // 저장하는 동안 쓰는 임시 파일은 남지 않는다
-        assert!(!saving_path(&path).exists());
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2341,11 +2361,34 @@ mod tests {
     }
 
     #[test]
-    fn saving_path_keeps_folder_and_extension() {
-        let p = saving_path(Path::new("C:/a/b/clip.final.mp4"));
-        assert_eq!(p.parent(), Some(Path::new("C:/a/b")));
-        assert_eq!(p.extension().unwrap(), "mp4");
-        assert_ne!(p, Path::new("C:/a/b/clip.final.mp4"));
+    fn cancel_after_encoding_leaves_single_file_intact() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = image_test_dir("cancel_after_write");
+        let path = dir.join("clip.final.mp4");
+        std::fs::write(&path, b"old")?;
+        let cancel = AtomicBool::new(false);
+        let result = write_files(
+            std::slice::from_ref(&path),
+            || {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!(CANCEL_MESSAGE);
+                }
+                Ok(())
+            },
+            |_, tmp| {
+                assert!(tmp.starts_with(&dir));
+                assert_eq!(tmp.extension().unwrap(), "mp4");
+                assert_ne!(tmp, path);
+                std::fs::write(tmp, b"new")?;
+                cancel.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), CANCEL_MESSAGE);
+        assert_eq!(std::fs::read(path)?, b"old");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -2548,6 +2591,9 @@ mod tests {
         let total: u32 = out.iter().map(|f| f.delay_ms).sum();
         assert_eq!(total, 120);
         assert!(out.iter().all(|f| f.delay_ms >= 40));
+        let big = [out[0].with_delay(10), out[0].with_delay(u32::MAX)];
+        let total: u64 = prepare(&big, &o, &s).iter().map(|f| u64::from(f.delay_ms)).sum();
+        assert_eq!(total, u64::from(u32::MAX) + 10);
     }
 
     #[test]
@@ -3006,6 +3052,8 @@ mod tests {
         assert_eq!(ms(&[100, 6500, 40]), vec![100, 6500, 40]);
         // 마지막 프레임(5ms)이 격자 사이에 끼어도 버리지 않는다
         assert_eq!(ms(&[30, 5]), vec![40, 20]);
+        // 격자에 올림하면 u32의 최대 시간을 5ms 넘는다.
+        assert_eq!(ms(&[u32::MAX, 40]), vec![4_294_967_280, 20, 35]);
     }
 
     #[test]
@@ -3194,11 +3242,100 @@ mod tests {
     }
 
     #[test]
+    fn single_export_keeps_other_files_even_when_the_old_temp_name_is_taken() -> Result<()> {
+        let dir = image_test_dir("save_name");
+        let path = dir.join("수정본.gif");
+        let old = dir.join(format!("수정본.saving-{}.gif", std::process::id()));
+        std::fs::write(&old, b"old")?;
+        std::fs::write(&path, b"replace me")?;
+        export(&frames(2, 100), &path, &opts(Format::Gif), &Settings::default(), &|_, _| {})?;
+        assert_eq!(decoded_gif_delays_ms(&path), [100, 100]);
+        assert_eq!(std::fs::read(old)?, b"old");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_export_never_truncates_a_file_that_cannot_be_replaced() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _guard = ESTIMATE_TEST_LOCK.lock().unwrap();
+        let dir = image_test_dir("save_locked");
+        let path = dir.join("잠긴 파일.gif");
+        std::fs::write(&path, b"original")?;
+        // 읽고 쓰기는 허용하지만 이름 변경과 삭제를 금지한다.
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path)?;
+        let input = frames(2, 100);
+        let (opt, s) = (opts(Format::Gif), Settings::default());
+        assert!(export(&input, &path, &opt, &s, &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path)?, b"original");
+        assert!(export_fit(&input, &path, &opt, &fit(1000), &s, &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path)?, b"original");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        drop(lock);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn gif_keeps_a_long_still_on_the_right_frame_and_clears_it_afterwards() -> Result<()> {
+        // 화면 변화가 없으면 한 장의 지연시간이 GIF 한 장의 한도(655.35초)를 넘을 수 있다.
+        let red = Frame::from_rgba(2, 1, &[255, 0, 0, 255].repeat(2), 655_360);
+        let blue = Frame::from_rgba(2, 1, &[0, 0, 0, 0, 0, 0, 255, 255], 100);
+        let mut bytes = Vec::new();
+        write_gif(&[red.clone(), blue.clone()], &mut bytes, 100, &[], 0, &Settings::default(), &|_, _| {})?;
+        let out = composite_gif(&bytes);
+        let (last, first) = out.split_last().unwrap();
+        assert_eq!(last.delay_cs, 10);
+        assert_eq!(last.canvas, blue.rgba());
+        assert_eq!(first.iter().map(|f| u32::from(f.delay_cs)).sum::<u32>(), 65_536);
+        assert!(first.iter().all(|f| f.canvas == red.rgba() && f.delay_cs >= 2));
+        Ok(())
+    }
+
+    #[test]
+    fn gif_rejects_dimensions_that_would_wrap() {
+        let input = [Frame::from_rgba(65_536, 1, &[0; 4 * 65_536], 100)];
+        let mut bytes = Vec::new();
+        let err = write_gif(&input, &mut bytes, 100, &[], 0, &Settings::default(), &|_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("65535"));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn webp_and_apng_keep_a_still_longer_than_one_frame_can_hold() -> Result<()> {
+        for ms in [65_535_001, 72_000_123, u32::MAX] {
+            let total: u64 = apng_delays(ms).map(|(n, d)| u64::from(n) * 1000 / u64::from(d)).sum();
+            assert_eq!(total, u64::from(ms));
+        }
+        let input = [
+            Frame::from_rgba(2, 2, &[255, 0, 0, 255].repeat(4), 72_000_000),
+            Frame::from_rgba(2, 2, &[0, 0, 255, 255].repeat(4), 100),
+        ];
+        let dir = image_test_dir("long_hold");
+        let path = dir.join("동작.png");
+        let s = Settings { webp_lossless: true, ..Default::default() };
+        export(&input, &path, &opts(Format::Apng), &s, &|_, _| {})?;
+        let delays = apng_frame_delays(&path);
+        assert_eq!(delays.last(), Some(&(100, 1000)));
+        assert_eq!(delays.iter().map(|&(n, d)| u32::from(n) * 1000 / u32::from(d)).sum::<u32>(), 72_000_100);
+        let data = write_webp(&input, 100, &s, 1, &|_, _| {})?;
+        let frames = decode_webp(&data);
+        let (last, first) = frames.split_last().unwrap();
+        assert_eq!(*last, (input[1].rgba(), 100));
+        assert!(first.iter().all(|(px, _)| px == &input[0].rgba()));
+        assert_eq!(first.iter().map(|(_, ms)| ms).sum::<u32>(), 72_000_000);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn image_write_error_keeps_originals_and_cleans_up() {
         let dir = image_test_dir("image_no_space");
         let paths = png_sequence_paths(&dir.join("그림.png"), 3);
         std::fs::write(&paths[0], b"original").unwrap();
-        let result = write_images(
+        let result = write_files(
             &paths,
             || Ok(()),
             |i, p| {
@@ -3272,7 +3409,7 @@ mod tests {
         }
         let calls = AtomicUsize::new(0);
         let lock = std::sync::Mutex::new(None);
-        let err = write_images(
+        let err = write_files(
             &paths,
             || {
                 // 임시 파일 세 장을 다 만들고 두 장을 교체한 시점에 첫 장이 잠기고 취소된다.

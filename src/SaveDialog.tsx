@@ -106,6 +106,8 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const setF = <K extends keyof FormatOpts>(k: K, v: FormatOpts[K]) => setFmt((c) => ({ ...c, [k]: v }));
   // 저장하는 중인가. 오류 글과 따로 둔다: 저장 도중 예상 크기 계산이 실패해 오류가 떠도 저장 중 잠금이 풀리지 않게.
   const [saving, setSaving] = useState(false);
+  // 파일 확인을 기다리는 중에는 아직 취소할 인코더가 없다. 이때 누른 취소도 기억한다.
+  const saveJob = useRef<{ cancelled: boolean; encoding: boolean } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
   // "찾아보기"에서 덮어쓰기를 이미 확인한 경로 (같은 것을 두 번 묻지 않는다)
@@ -120,8 +122,16 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   useEffect(() => {
     setQuality(defaultQuality(settings, format));
     const ext = FORMAT_EXT[format];
-    if (!path) api.defaultSavePath(ext).then(setPath);
-    else setPath((p) => p.replace(/\.[^.\\/]+$/, "") + "." + ext);
+    if (path) {
+      setPath((p) => p.replace(/\.[^.\\/]+$/, "") + "." + ext);
+      return;
+    }
+    let current = true;
+    api.defaultSavePath(ext).then(
+      (p) => current && setPath((old) => old || p),
+      (e) => current && setError(errText(e)),
+    );
+    return () => { current = false; };
   }, [format]);
 
   const opts = (): ExportOptions => ({
@@ -164,52 +174,72 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       if (run !== estimateRun.current) return;
       setEstimate(null);
       // 저장하는 중이면 저장 쪽 결과가 곧 나오므로 계산 오류로 덮지 않는다
-      if (!saving) setError(errText(e));
+      if (!saveJob.current) setError(errText(e));
+    }
+  };
+
+  const cancelSave = () => {
+    const job = saveJob.current;
+    if (!job || job.cancelled) return;
+    job.cancelled = true;
+    setProgress((old) => old && { ...old, msg: "취소 중" });
+    if (job.encoding) {
+      api.cancelExport().catch((e) => {
+        if (saveJob.current !== job) return;
+        job.cancelled = false;
+        setError(errText(e));
+      });
     }
   };
 
   const save = async () => {
-    if (!path) return;
+    if (!path || saveJob.current) return;
     // 파일 이름의 확장자가 형식과 다르면(GIF인데 .png로 적은 경우 등) 형식에 맞게 바꾼다
     const ext = FORMAT_EXT[format];
     const target = extOf(path) === ext ? path : path.replace(/\.[^.\\/]+$/, "") + "." + ext;
     if (target !== path) setPath(target);
-    // GIF는 프레임 시간을 20ms보다 짧게 쓸 수 없다. 이번 저장에만 50 FPS로 다시 뽑을지 고른다 (편집 중인 프레임은 그대로).
-    let fit50 = false;
-    if (tooFast && !settings.doNotAskGif50fps) {
-      const pick = await chooseAsk(
-        "20ms보다 짧은 프레임이 있습니다(50 FPS 초과). GIF는 프레임 시간을 20ms보다 짧게 저장할 수 없습니다.\n\n" +
-          "• 50 FPS로 맞춰 저장: 0.02초마다 그때의 화면을 골라 원래 속도로 저장합니다(60 FPS면 6장 중 1장이 빠짐). 편집 중인 프레임은 그대로 남습니다.\n" +
-          "• 그대로 저장: 프레임은 모두 남지만 짧은 프레임이 20ms로 늘어나 조금 느리게 재생됩니다.",
-        ["50 FPS로 맞춰 저장", "그대로 저장"],
-      );
-      if (pick === null) return;
-      fit50 = pick === 0;
-    }
+    const job = { cancelled: false, encoding: false };
+    saveJob.current = job;
+    estimateRun.current++;
+    setEstimate(null);
     setError(null);
     setSaving(true);
     setCopied(false);
     setProgress({ p: 0, msg: "준비 중" });
-    const un = await listen<{ progress: number; message: string }>("export-progress", (e) =>
-      setProgress({ p: e.payload.progress, msg: e.payload.message }),
-    );
+    let un: (() => void) | undefined;
     try {
+      // GIF는 프레임 시간을 20ms보다 짧게 쓸 수 없다. 이번 저장에만 50 FPS로 다시 뽑을지 고른다.
+      let fit50 = false;
+      if (tooFast && !settings.doNotAskGif50fps) {
+        const pick = await chooseAsk(
+          "20ms보다 짧은 프레임이 있습니다(50 FPS 초과). GIF는 프레임 시간을 20ms보다 짧게 저장할 수 없습니다.\n\n" +
+            "• 50 FPS로 맞춰 저장: 0.02초마다 그때의 화면을 골라 원래 속도로 저장합니다(60 FPS면 6장 중 1장이 빠짐). 편집 중인 프레임은 그대로 남습니다.\n" +
+            "• 그대로 저장: 프레임은 모두 남지만 짧은 프레임이 20ms로 늘어나 조금 느리게 재생됩니다.",
+          ["50 FPS로 맞춰 저장", "그대로 저장"],
+        );
+        if (pick === null || job.cancelled) return;
+        fit50 = pick === 0;
+      }
       const o = { ...opts(), gifFit50fps: fit50 };
       // 연속 PNG는 "찾아보기"에서 고른 이름에 번호가 붙으므로 실제 파일을 따로 확인한다.
       if (format === "png" || target !== confirmedPath.current) {
         const conflicts = await api.exportConflicts(o, target, fmt);
-        if (conflicts.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) {
-          setProgress(null);
-          return;
-        }
+        if (job.cancelled) return;
+        if (conflicts.length && !(await confirmAsk("같은 이름의 파일이 있습니다. 덮어쓸까요?", "덮어쓰기"))) return;
       }
+      un = await listen<{ progress: number; message: string }>("export-progress", (e) => {
+        if (!job.cancelled && saveJob.current === job) setProgress({ p: e.payload.progress, msg: e.payload.message });
+      });
+      if (job.cancelled) return;
       const safeTarget = Math.max(1, Math.min(4000, Math.round(targetMb) || 1));
       // 최소값은 1~100 (비우면 기본값)
       const pct = (v: number, def: number) => Math.max(1, Math.min(100, Math.round(v) || def));
       const mins = { minQuality: pct(minQuality, 25), minFps: pct(minFps, 10), minResize: pct(minResize, 25) };
+      job.encoding = true;
       const result = fitting
         ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt)
         : await api.exportProject(o, target, fmt);
+      job.encoding = false;
       setDone(result);
       onSaved();
       // 이번에 고른 옵션을 다음 저장의 기본값으로
@@ -253,10 +283,11 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         .catch(() => {});
     } catch (e) {
       setError(errText(e));
-      setProgress(null);
     } finally {
-      un();
+      saveJob.current = null;
+      setProgress(null);
       setSaving(false);
+      un?.();
     }
   };
 
@@ -393,7 +424,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
 
   return (
     <Modal title="저장" onClose={() => !working && onClose()} className="pane-modal">
-      <div className="pane-grid">
+      <div className="pane-grid" inert={working}>
         {/* 왼쪽: 형식 목록 (한 줄 설명으로 무엇을 고를지 돕는다) */}
         <div className="pane-nav" role="radiogroup" aria-label="저장 형식">
           {FORMATS.map(([f, label, desc]) => {
@@ -675,7 +706,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             찾아보기…
           </button>
           {working ? (
-            <button onClick={() => api.cancelExport()} title="저장을 멈춥니다. 원래 있던 파일은 그대로 남습니다.">
+            <button onClick={cancelSave} title="저장을 멈춥니다. 원래 있던 파일은 그대로 남습니다.">
               저장 취소
             </button>
           ) : (

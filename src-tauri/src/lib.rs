@@ -678,13 +678,11 @@ async fn rec_save_image(app: AppHandle) -> CmdResult<String> {
 
 fn write_new_recording_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> CmdResult<()> {
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(err)?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(err)?;
-    writer.write_image_data(rgba).map_err(err)?;
-    writer.finish().map_err(err)?;
-    Ok(())
+    export::write_png_file(file, width, height, rgba).map_err(|e| {
+        // 이번에 새로 만든 파일만 지운다. 이미 있던 파일은 열기 단계에서 거절된다.
+        let _ = std::fs::remove_file(path);
+        err(e)
+    })
 }
 
 /// 프로그램 끝내기 (편집 창을 닫을 때)
@@ -1772,7 +1770,7 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
 fn save_frame_image(state: State<AppState>, index: usize, path: String) -> CmdResult<()> {
     let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
     let q = state.settings.lock().jpg_export_quality;
-    export::write_images(&[PathBuf::from(path)], || Ok(()), |_, p| write_image(p, f.width, f.height, &f.rgba(), q))
+    export::write_files(&[PathBuf::from(path)], || Ok(()), |_, p| write_image(p, f.width, f.height, &f.rgba(), q))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -1818,7 +1816,7 @@ async fn export_frames(
                 return Ok(FrameExport::Confirm { prefix, conflicts });
             }
         }
-        export::write_images(
+        export::write_files(
             &paths,
             || Ok(()),
             |i, path| {
@@ -1876,7 +1874,9 @@ fn readme_text() -> CmdResult<String> {
 
 fn write_readme(path: Option<PathBuf>) -> CmdResult<bool> {
     let Some(path) = path else { return Ok(false) };
-    std::fs::write(path, readme_text()?).map_err(|e| format!("문서를 저장하지 못했습니다. {e}"))?;
+    let text = readme_text()?;
+    export::write_files(&[path], || Ok(()), |_, tmp| Ok(std::fs::write(tmp, &text)?))
+        .map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
     Ok(true)
 }
 
@@ -2595,7 +2595,7 @@ mod tests {
         let pixels = [5, 20, 90, 0].repeat(16 * 16);
         for ext in ["png", "jpg", "bmp", "webp"] {
             let path = dir.join(format!("시험 그림_0001.{ext}"));
-            export::write_images(std::slice::from_ref(&path), || Ok(()), |_, p| write_image(p, 16, 16, &pixels, 95))
+            export::write_files(std::slice::from_ref(&path), || Ok(()), |_, p| write_image(p, 16, 16, &pixels, 95))
                 .unwrap();
             let image = image::open(path).unwrap().into_rgba8();
             assert_eq!(image.dimensions(), (16, 16));
@@ -2861,6 +2861,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("snapshot.png");
         let rgba = [12, 34, 56, 78, 90, 123, 145, 255];
+        assert!(write_new_recording_png(&path, 2, 1, &rgba[..4]).is_err());
+        assert!(!path.exists());
         write_new_recording_png(&path, 2, 1, &rgba).unwrap();
         assert_eq!(image::open(&path).unwrap().to_rgba8().as_raw(), &rgba);
         assert!(write_new_recording_png(&path, 2, 1, &[0; 8]).is_err());
