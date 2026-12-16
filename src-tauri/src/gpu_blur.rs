@@ -71,14 +71,20 @@ fn prepare(p: &Project, idx: &[usize], radius: u32) -> Option<Blur> {
         },
     );
     let mut device = device?;
-    let original = first.rgba();
-    let mut px = original.clone();
-    // 첫 실행 때만 드는 준비 비용은 전체 장수로 나눈다. 읽어 온 결과도 원본 크기로 비교한다.
-    device.run(&mut px, radius).ok()?;
-    if px != expected {
+    let mut px = first.rgba();
+    // 느린 장치에서 4K 한 장을 두 번 계산한 뒤에야 CPU로 돌아가는 일을 피한다.
+    // 첫 실행에만 준비 시간이 들 수 있어 일부 행도 한 장의 예산을 넘으면 한 번 더 잰다.
+    let rows = h.div_ceil(8);
+    let mut sample = px[..(rows * w * 4) as usize].to_vec();
+    let mut probe = || {
+        let t = Instant::now();
+        device.run_rows(&mut sample, rows, radius).ok()?;
+        Some(t.elapsed() * 3 < cpu)
+    };
+    if !probe()? && !probe()? {
         return None;
     }
-    px.copy_from_slice(&original);
+    // 일부 행의 결과는 버린다. 원본 한 장 전체의 픽셀과 전송 포함 시간을 확인한다.
     let setup = start.elapsed();
     let t = Instant::now();
     device.run(&mut px, radius).ok()?;
@@ -188,12 +194,17 @@ impl Blur {
     }
 
     fn run(&mut self, px: &mut [u8], radius: u32) -> Result<()> {
-        let (w, h) = (self.w, self.h);
+        self.run_rows(px, self.h, radius)
+    }
+
+    fn run_rows(&mut self, px: &mut [u8], h: u32, radius: u32) -> Result<()> {
+        let w = self.w;
         let bytes = (w * 4) as usize;
-        ensure!(px.len() == bytes * h as usize);
+        ensure!(h > 0 && h <= self.h && px.len() == bytes * h as usize);
+        let area = D3D11_BOX { right: w, bottom: h, back: 1, ..Default::default() };
         let ctx = &self.context;
         unsafe {
-            ctx.UpdateSubresource(&self.pair[0].texture, 0, None, px.as_ptr().cast(), w * 4, 0);
+            ctx.UpdateSubresource(&self.pair[0].texture, 0, Some(&area), px.as_ptr().cast(), w * 4, 0);
             for i in 0..6 {
                 let data = [w, h, radius, i as u32];
                 ctx.UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
@@ -205,7 +216,7 @@ impl Blur {
                 ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
                 ctx.CSSetShaderResources(0, Some(&[None]));
             }
-            ctx.CopyResource(&self.output, &self.pair[0].texture);
+            ctx.CopySubresourceRegion(&self.output, 0, 0, 0, 0, &self.pair[0].texture, 0, Some(&area));
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&self.output, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             let pitch = map.RowPitch as usize;
@@ -300,6 +311,14 @@ mod tests {
             let data: Vec<_> = (0..w * h)
                 .flat_map(|i| [i as u8, (i / 71) as u8, (i % 251) as u8, if i % 73 < 19 { 0 } else { (i / 13) as u8 }])
                 .collect();
+            // 같은 장치에서 일부 행만 시험한 뒤 전체를 처리해도 이전 픽셀이 섞이지 않아야 한다.
+            let rows = h.div_ceil(8);
+            let mut sample = data[..(rows * w * 4) as usize].to_vec();
+            let mut expected = sample.clone();
+            gpu.run_rows(&mut sample, rows, 5)?;
+            effects::box_blur(&mut expected, w, rows, 5, 3);
+            assert!(sample == expected, "{w}×{rows} 일부 행");
+            assert!(gpu.run_rows(&mut sample, h, 5).is_err());
             for radius in 1..=8 {
                 let mut actual = data.clone();
                 let mut expected = data.clone();
