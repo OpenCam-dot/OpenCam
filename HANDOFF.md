@@ -4,15 +4,15 @@
 
 ## 끝난 일
 
-- 2026-12-16 Codex가 [PR #28](https://github.com/OpenCam-dot/OpenCam/pull/28)의 `eb5f7bc`를 확인하고, [#29 수정 시각 변경 후 삭제](https://github.com/OpenCam-dot/OpenCam/issues/29)와 [#30 한 장으로 덮어쓰기](https://github.com/OpenCam-dot/OpenCam/issues/30)를 등록했다. 기존 6건과 신규 2건은 열려 있다. 제품 코드·기존 이슈·원격 브랜치를 바꾸지 않았다. 병합·배포하지 않았다.
-- Windows에서 설정과 복구 위치를 분리한 1.2.9 릴리스 실행 파일로 실제 녹화·편집·저장·재시작과 복구를 확인했다. 두 차례의 전체 시험에서 51장과 48장을 복구한 뒤 재편집하고 다시 복구했다. 픽셀과 표시 시간, 원래 복구본 보존을 확인했다. 6개 형식을 다시 읽었고 1080p GPU 직접 전달과 720p 기존 방식에서 모두 10초에 600장이었다.
-- 화면 89개와 빌드, 앱 348개, 공통 녹화 283개, 추가 5개가 통과했다. [이슈별 상태와 Windows 검사](docs/TODO.md#L7)에 실제 편집 창의 잔상과 4K 흐림, 무손실 WebP의 호환 옵션에 따른 차이를 정리했다.
+- 2026-12-16 Codex가 [PR #28](https://github.com/OpenCam-dot/OpenCam/pull/28)의 Windows 앱 검증 기록을 반영하고 [OpenCam 1.2.10](https://github.com/OpenCam-dot/OpenCam/releases/tag/v1.2.10) 배포 파일을 만들었다. [사용 안내와 다운로드](README.md#다운로드), 버전 설정과 잠금 파일을 갱신했다.
+- Windows x64 설치판·포터블판에서 본체와 안내문을 꺼내 비교했다. 두 본체 모두 내장 코덱의 MP4·AAC·WebM·AVIF와 NVIDIA 검사를 통과했다. 코덱 소스 묶음과 SHA-256을 대조했다. 화면 89개, 앱 348개, 공통 녹화 283개, 장치 추가 5개가 통과했다.
+- [Windows 앱과 배포 검사](docs/TODO.md#L7)에 실제 녹화·편집·저장·복구 결과를 정리했다. 잔상 미리보기 #23과 GPU 편집 비교 #27은 요청한 확인을 마쳤다.
 
 ## 남은 일
 
-- #23은 제시한 재현 조건을 통과했고 #27은 비교와 선별 적용을 마쳤다. #21·#24·#25·#26에는 실기기 또는 설치 절차 확인이 남아 있다. 설치·제거, 모니터 연결·회전·HDR과 실제 디스크 부족은 별도 환경에서 확인한다. 실제 PC 소리나 장시간 녹화는 새 요청 없이 진행하지 않는다.
-- 무손실 WebP에서 ‘아이폰 호환’을 끄고 저장한 파일을 앱으로 다시 읽을 때만 이번 시험에서 RGB 차이가 최대 1이었다. 기본 호환 설정에서는 일치했다. 검증 기록만 남겼다.
-- 구버전은 같은 복구 폴더에서 자동 삭제할 수 있다. 배포 전 버전과 README 링크, 코덱 소스와 고지를 확인한다. 기존 개발 환경에서는 이 브랜치의 내장 코덱을 `npm run media:build`로 다시 준비한다.
+- [#21](https://github.com/OpenCam-dot/OpenCam/issues/21)은 소리 장치·화면 연결·디스크 부족·장시간 녹화, [#24](https://github.com/OpenCam-dot/OpenCam/issues/24)는 새 설치 및 0.2.8에서 업그레이드 후 제거, [#25](https://github.com/OpenCam-dot/OpenCam/issues/25)는 실제 4K·소리 동기화, [#26](https://github.com/OpenCam-dot/OpenCam/issues/26)은 창 이동·스크롤과 여러 모니터 환경이 남았다. 실제 PC 소리나 장시간 녹화는 새 요청 없이 진행하지 않는다.
+- [#29](https://github.com/OpenCam-dot/OpenCam/issues/29)와 [#30](https://github.com/OpenCam-dot/OpenCam/issues/30)은 저장본 변경 뒤 편집본 확인이 빠지는 예외로, 이번 배포에서 고치지 않았다. 무손실 WebP에서 아이폰 호환을 끄고 저장한 파일을 앱으로 다시 읽었을 때 RGB 차이가 최대 1인 경우도 검증 기록에 남겼다.
+- 구버전도 같은 복구 폴더를 사용하므로 다시 실행하면 오래된 복구본을 지울 수 있다. 내장 코덱의 이전 빌드가 있는 개발 환경은 `npm run media:build`로 다시 연결한다.
 
 ## 사용자가 정한 것
 
