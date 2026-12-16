@@ -8,7 +8,7 @@ use std::path::Path;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
 };
 
 // v0.2.8의 각 파일을 LF와 CRLF로 저장했을 때의 SHA-256. 파일 이름만으로 지우지 않는다.
@@ -47,20 +47,40 @@ pub fn after_install() {
     }
 }
 
+// 이전 설치 폴더의 파일은 설치 프로그램이 삭제 권한을 갖고 열어 놓았다.
+// 외부에서 받은 경로는 읽기만 한다. 검사에 실패하면 파일은 그대로 남는다.
+pub fn check_previous(path: &Path) -> bool {
+    let Some((_, lf, crlf)) = ORIGINALS.iter().find(|(name, _, _)| path.file_name() == Some(name.as_ref())) else {
+        return false;
+    };
+    path.is_absolute()
+        && File::options()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .and_then(|mut file| is_original(&mut file, lf, crlf))
+            .unwrap_or(false)
+}
+
+fn is_original(file: &mut File, lf: &str, crlf: &str) -> std::io::Result<bool> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || meta.len() > 1_411_124 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    Ok(hash == lf || hash == crlf)
+}
+
 fn remove_original(path: &Path, lf: &str, crlf: &str) -> std::io::Result<()> {
     let mut file = File::options()
         .access_mode((FILE_GENERIC_READ | DELETE).0)
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || meta.len() > 1_411_124 {
-        return Ok(());
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut bytes)?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
-    if hash == lf || hash == crlf {
+    if is_original(&mut file, lf, crlf)? {
         // 검사한 파일을 연 채로 바로 그 파일만 지운다. 경로가 바뀌어도 다른 파일에 손대지 않는다.
         let info = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
         unsafe {
@@ -78,6 +98,35 @@ fn remove_original(path: &Path, lf: &str, crlf: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_folder_check_only_reads_matching_files() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("opencam-옛 문서-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let original = dir.join("LICENSE.txt");
+        let other = dir.join("사용자.txt");
+        let bytes = include_bytes!("../../LICENSE");
+        std::fs::write(&original, bytes)?;
+        std::fs::write(&other, bytes)?;
+        // 설치 프로그램이 정리할 파일을 열어 두는 조건을 그대로 사용한다.
+        let guard = File::options()
+            .access_mode((windows::Win32::Storage::FileSystem::FILE_READ_DATA | DELETE).0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&original)?;
+        assert!(check_previous(&original));
+        assert!(!check_previous(&other));
+        assert!(!check_previous(Path::new("LICENSE.txt")));
+        assert_eq!(std::fs::read(&original)?, bytes);
+        drop(guard);
+        std::fs::write(&original, b"edited")?;
+        assert!(!check_previous(&original));
+        assert_eq!(std::fs::read(&original)?, b"edited");
+        std::fs::remove_file(&original)?;
+        assert!(!check_previous(&original));
+        std::fs::remove_file(other)?;
+        std::fs::remove_dir(dir)
+    }
 
     #[test]
     fn old_license_must_match_exactly() -> std::io::Result<()> {

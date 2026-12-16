@@ -2554,7 +2554,14 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     opencam_media::run_if_worker();
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--opencam-upgrade-notices")) {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--opencam-check-notice")) {
+        // 설치 프로그램이 일반 종료와 원본 확인을 구분하도록 전용 번호를 쓴다.
+        let original = args.next().is_some_and(|path| legacy_notices::check_previous(std::path::Path::new(&path)));
+        std::process::exit(if original { 42 } else { 1 });
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--opencam-upgrade-notices")) {
         legacy_notices::after_install();
         return;
     }

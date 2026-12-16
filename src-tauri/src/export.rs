@@ -1888,19 +1888,21 @@ impl Mp4Stream {
             let output = self.target.file.as_ref().and_then(|file| file.metadata().ok());
             (transferred, output.map(|m| (m.len(), m.modified().ok())))
         };
-        // 전송 실패 후에는 이미 보낸 장을 마무리할 시간만 준다.
-        // 마지막 장에서 멈추면 다음 전송이 없어 공유 화면의 시간 초과를 감지할 수 없다.
-        // 긴 영상은 파일 정보를 앞으로 옮기는 동안 읽고 쓰는 양이 계속 늘어난다.
-        let failed = self.failed();
+        // 다음 장을 보내지 못했어도 인코더는 앞서 받은 장들을 쓰고 있을 수 있다.
+        // 1초 넘게 쓰기가 뜸한 경우가 있어 첫 검사에 2초를 준다.
+        // 진행이 확인되면 긴 영상의 파일 정보를 옮길 때와 같은 기준으로 기다린다.
+        const IDLE_MS: u32 = 30_000;
+        let mut interval_ms = if self.failed() { 2_000 } else { IDLE_MS };
         let mut last = progress();
         loop {
-            match unsafe { WaitForSingleObject(handle, if failed { 1_000 } else { 30_000 }) } {
+            match unsafe { WaitForSingleObject(handle, interval_ms) } {
                 WAIT_OBJECT_0 => return Ok(self.child.wait()?),
                 WAIT_TIMEOUT => {
                     let now = progress();
-                    if failed || now == last {
+                    if now == last {
                         bail!("MP4를 마무리하는 중 인코더가 응답하지 않습니다");
                     }
+                    interval_ms = IDLE_MS;
                     last = now;
                 }
                 _ => return Err(std::io::Error::last_os_error().into()),
@@ -1928,8 +1930,14 @@ impl Mp4Stream {
                 let _ = self.child.wait();
             }
         });
-        if status.as_ref().is_ok_and(|s| s.success()) && !self.failed() {
-            return Ok(self.target.keep());
+        if status.as_ref().is_ok_and(|s| s.success()) {
+            if !self.failed() {
+                return Ok(self.target.keep());
+            }
+            if shared && self.target.path().metadata().is_ok_and(|m| m.len() > 0) {
+                let path = self.target.keep();
+                bail!("GPU 전송이 중단돼 받은 화면까지만 MP4로 저장했습니다 ({})", path.display());
+            }
         }
         // 기록이 중간에 끊겨도 이미 담은 영상은 복구할 수 있다. 빈 파일만 지운다.
         if !self.target.path().metadata().is_ok_and(|m| m.len() == 0) {
@@ -2683,17 +2691,43 @@ mod tests {
         Ok(())
     }
 
+    fn growing_shared_encoder(path: &Path, rate: &str, seconds: u32) -> Result<Mp4Stream> {
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-y", "-v", "error", "-re", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size=320x180:rate={rate}:duration={seconds}"))
+            .args(["-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
+            .args(["-crf", "16", "-pix_fmt", "yuv420p"])
+            .args(["-flush_packets", "1", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(path);
+        test_shared_encoder(path, &mut cmd)
+    }
+
+    #[test]
+    fn failed_transfer_keeps_the_video_already_being_written() -> Result<()> {
+        let dir = image_test_dir("finishing_after_transfer_failure");
+        let path = dir.join("전송 지연.mp4");
+        // 2초마다 한 장만 쓴다. 첫 데이터가 나온 직후 끊겨도 마지막 장까지 남아야 한다.
+        let stream = growing_shared_encoder(&path, "1/2", 6)?;
+        let start = std::time::Instant::now();
+        while path.metadata()?.len() == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stream.transfer_failed();
+        let err = stream.finish().unwrap_err().to_string();
+        assert!(err.contains("받은 화면까지만") && err.contains(path.to_string_lossy().as_ref()), "{err}");
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 6_000);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "30초가 지나도 저장 중인 합성 영상은 끝까지 기다린다"]
     fn growing_shared_mp4_survives_the_idle_check() -> Result<()> {
         let dir = image_test_dir("growing_encoder");
         let path = dir.join("저장 중.mp4");
-        let mut cmd = ffmpeg()?;
-        cmd.args(["-y", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10:duration=35"])
-            .args(["-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p"])
-            .args(["-flush_packets", "1", "-movflags", "+faststart", "-f", "mp4"])
-            .arg(&path);
-        let stream = test_shared_encoder(&path, &mut cmd)?;
+        let stream = growing_shared_encoder(&path, "10", 35)?;
         assert_eq!(stream.finish()?, path);
         assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 35_000);
         std::fs::remove_file(path)?;

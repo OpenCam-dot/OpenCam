@@ -505,8 +505,8 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             let target = (recorded.as_secs_f64() * fps as f64).round() as u64;
             let pushed = px.push(&mut d, target.saturating_sub(written) as u32);
             written = written.max(target);
-            let result = d.finish();
-            pushed.and(result).map_err(|e| format!("{e:#}"))
+            // 전송이 끊겨도 이미 저장된 부분이 있으면 마무리 결과에 파일 위치가 있다.
+            d.finish().and_then(|path| pushed.map(|()| path)).map_err(|e| format!("{e:#}"))
         } else {
             // 화면을 한 장도 못 받았다(첫 캡처부터 실패 등): 빈 MP4를 남기지 않는다 (버리면 파일을 지운다)
             drop(d);
