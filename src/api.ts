@@ -447,8 +447,8 @@ export const api = {
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
   /** 필터를 적용한 미리보기 PNG */
-  filterPreview: (id: number, filters: Filter[], maxW?: number) =>
-    invoke<ArrayBuffer>("filter_preview", { id, filters, maxW: maxW ?? null }),
+  filterPreview: (id: number, filters: Filter[], sel: number[], maxW?: number) =>
+    invoke<ArrayBuffer>("filter_preview", { id, filters, sel, maxW: maxW ?? null }),
   /** 줌이 가장 크게 된 순간의 미리보기 PNG */
   zoomPreview: (id: number, zoom: ZoomFx, maxW?: number) =>
     invoke<ArrayBuffer>("zoom_preview", { id, zoom, maxW: maxW ?? null }),

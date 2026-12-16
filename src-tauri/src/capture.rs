@@ -362,10 +362,18 @@ enum Comparison {
 struct Canvas {
     clean: Arc<Vec<u8>>,
     format: CaptureFormat,
-    overlay: Option<(Pointer, Arc<Vec<u8>>)>,
+    overlay: Option<CursorFrame>,
+    older: Option<CursorFrame>,
     spare: Vec<u8>,
     converted: Vec<u8>,
     comparison: Comparison,
+}
+
+struct CursorFrame {
+    cursor: Pointer,
+    pixels: Arc<Vec<u8>>,
+    // 강조 원과 아이콘이 덮은 곳. 커서의 기준점이 가운데가 아닐 수도 있다.
+    drawn: [Option<Rect>; 2],
 }
 
 impl Canvas {
@@ -385,6 +393,7 @@ impl Canvas {
             clean: Arc::new(px),
             format,
             overlay: None,
+            older: None,
             spare: Vec::new(),
             converted: Vec::new(),
             comparison: Comparison::Skip,
@@ -470,6 +479,12 @@ impl Canvas {
 
     fn edit(&mut self, full: bool) -> &mut [u8] {
         self.overlay = None;
+        if let Some(old) = self.older.take()
+            && self.spare.is_empty()
+            && let Ok(buf) = Arc::try_unwrap(old.pixels)
+        {
+            self.spare = buf;
+        }
         if Arc::get_mut(&mut self.clean).is_none() {
             let mut buf = std::mem::take(&mut self.spare);
             if full {
@@ -485,18 +500,35 @@ impl Canvas {
     fn publish(&mut self, region: Rect, cursor: Option<Pointer>) -> Arc<Vec<u8>> {
         let Some(cursor) = cursor else {
             self.overlay = None;
+            self.older = None;
             return self.clean.clone();
         };
-        if let Some((last, frame)) = &self.overlay
-            && *last == cursor
+        if let Some(last) = &self.overlay
+            && last.cursor == cursor
         {
-            return frame.clone();
+            return last.pixels.clone();
         }
-        let mut buf = std::mem::take(&mut self.spare);
-        buf.clone_from(&self.clean);
-        draw_cursor(&mut buf, region, cursor, self.format);
+        // 바탕이 그대로이고 두 장 전 화면을 읽는 곳이 없으면, 그때 커서가 가린 곳만 복원한다.
+        let mut buf = if let Some(old) = self.older.take()
+            && let Ok(mut buf) = Arc::try_unwrap(old.pixels)
+        {
+            let bytes = self.format.bytes();
+            for r in old.drawn.into_iter().flatten() {
+                for y in r.y..r.y + r.h {
+                    let start = (y as usize * region.w as usize + r.x as usize) * bytes;
+                    let row = start..start + r.w as usize * bytes;
+                    buf[row.clone()].copy_from_slice(&self.clean[row]);
+                }
+            }
+            buf
+        } else {
+            let mut buf = std::mem::take(&mut self.spare);
+            buf.clone_from(&self.clean);
+            buf
+        };
+        let drawn = draw_cursor(&mut buf, region, cursor, self.format);
         let frame = Arc::new(buf);
-        self.overlay = Some((cursor, frame.clone()));
+        self.older = self.overlay.replace(CursorFrame { cursor, pixels: frame.clone(), drawn });
         frame
     }
 }
@@ -541,7 +573,7 @@ impl Output {
             // 새 부분의 크기나 위치가 달라도 이 원본만 있으면 다시 읽을 수 있다.
             return self.read(&snapshot, source, region, part, canvas, true).is_ok();
         }
-        unsafe { self.copy_staging(readback, region, part, canvas).is_ok() }
+        unsafe { self.copy_staging(readback, region, part, *part, canvas).is_ok() }
     }
 
     fn read(
@@ -581,12 +613,70 @@ impl Output {
             } else {
                 self.context.CopyResource(&r.staging, tex);
             }
-            self.copy_staging(r, region, part, canvas)
+            self.copy_staging(r, region, part, *part, canvas)
         }
     }
 
-    /// staging 텍스처의 part 부분을 캔버스로 옮긴다
-    unsafe fn copy_staging(&self, r: &Readback, region: &Rect, part: &Rect, canvas: &mut Canvas) -> Result<()> {
+    /// 녹화 틀을 옮겼을 때 쓸 원본도 최신 상태로 유지한다. 바뀐 부분이 넓으면 전체 복사를 쓴다.
+    fn read_change(
+        &self,
+        tex: &ID3D11Texture2D,
+        area: D3D11_BOX,
+        region: &Rect,
+        part: &Rect,
+        canvas: &mut Canvas,
+    ) -> Result<bool> {
+        let Some(r) = &self.readback else { return Ok(false) };
+        let dirty = Rect {
+            x: self.bounds.x + area.left as i32,
+            y: self.bounds.y + area.top as i32,
+            w: (area.right - area.left) as i32,
+            h: (area.bottom - area.top) as i32,
+        };
+        let inside = dirty.intersect(part);
+        if inside.is_some_and(|a| i64::from(a.w) * i64::from(a.h) * 4 > i64::from(part.w) * i64::from(part.h)) {
+            return Ok(false);
+        }
+        unsafe {
+            // 원본은 모니터 좌표, 잘라 둔 텍스처는 녹화 틀의 왼쪽 위가 원점이다.
+            let full = r.snapshot.as_ref().unwrap_or(&r.staging);
+            self.context.CopySubresourceRegion(full, 0, area.left, area.top, 0, tex, 0, Some(&area));
+            if let Some(patch) = inside {
+                if r.snapshot.is_some() {
+                    let src = D3D11_BOX {
+                        left: (patch.x - self.bounds.x) as u32,
+                        top: (patch.y - self.bounds.y) as u32,
+                        right: (patch.x + patch.w - self.bounds.x) as u32,
+                        bottom: (patch.y + patch.h - self.bounds.y) as u32,
+                        front: 0,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &r.staging,
+                        0,
+                        (patch.x - part.x) as u32,
+                        (patch.y - part.y) as u32,
+                        0,
+                        tex,
+                        0,
+                        Some(&src),
+                    );
+                }
+                self.copy_staging(r, region, part, patch, canvas)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// staging 텍스처의 위치는 그대로 두고 바뀐 부분만 캔버스로 옮긴다.
+    unsafe fn copy_staging(
+        &self,
+        r: &Readback,
+        region: &Rect,
+        part: &Rect,
+        patch: Rect,
+        canvas: &mut Canvas,
+    ) -> Result<()> {
         let staging = &r.staging;
         let (w, h) = r.size;
         let format = r.source.2;
@@ -611,7 +701,7 @@ impl Output {
                 self.quarter,
                 bounds,
                 *region,
-                *part,
+                patch,
             );
             self.context.Unmap(staging, 0);
             copied
@@ -638,12 +728,65 @@ impl Output {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
                 let key = (desc.Width, desc.Height, desc.Format);
+                if self.got_first
+                    && self.quarter == 0
+                    && key == (self.bounds.w as u32, self.bounds.h as u32, DXGI_FORMAT_B8G8R8A8_UNORM)
+                    && self.readback.as_ref().is_some_and(|r| r.source == key)
+                    && let Some(area) = changed_area(&dup, &info, desc.Width, desc.Height)
+                    && self.read_change(&tex, area, region, part, canvas)?
+                {
+                    return Ok(true);
+                }
                 self.read(&tex, key, region, part, canvas, false).map(|()| true)
             })();
             let _ = dup.ReleaseFrame();
             result
         }
     }
+}
+
+/// 목록이 비었거나 길거나 읽기에 실패하면 전체를 읽는다. 이동한 곳도 최종 화면에서 가져온다.
+fn changed_area(dup: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_INFO, w: u32, h: u32) -> Option<D3D11_BOX> {
+    let bytes = info.TotalMetadataBufferSize;
+    if bytes == 0 || bytes > 64 * size_of::<RECT>() as u32 {
+        return None;
+    }
+    let mut dirty = [RECT::default(); 64];
+    let mut moved = [DXGI_OUTDUPL_MOVE_RECT::default(); 64];
+    let (mut d, mut m) = (0, 0);
+    unsafe {
+        dup.GetFrameDirtyRects(bytes, dirty.as_mut_ptr(), &mut d).ok()?;
+        dup.GetFrameMoveRects(bytes, moved.as_mut_ptr(), &mut m).ok()?;
+    }
+    if !d.is_multiple_of(size_of::<RECT>() as u32) || !m.is_multiple_of(size_of::<DXGI_OUTDUPL_MOVE_RECT>() as u32) {
+        return None;
+    }
+    let dirty = dirty.get(..d as usize / size_of::<RECT>())?;
+    let moved = moved.get(..m as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>())?;
+    if size_of_val(dirty) + size_of_val(moved) != bytes as usize {
+        return None;
+    }
+    dirty_bounds(dirty, moved, w, h)
+}
+
+fn dirty_bounds(dirty: &[RECT], moved: &[DXGI_OUTDUPL_MOVE_RECT], w: u32, h: u32) -> Option<D3D11_BOX> {
+    let mut out = D3D11_BOX { left: w, top: h, front: 0, right: 0, bottom: 0, back: 1 };
+    for r in dirty.iter().chain(moved.iter().map(|m| &m.DestinationRect)) {
+        if r.left < 0
+            || r.top < 0
+            || r.right <= r.left
+            || r.bottom <= r.top
+            || r.right as u32 > w
+            || r.bottom as u32 > h
+        {
+            return None;
+        }
+        out.left = out.left.min(r.left as u32);
+        out.top = out.top.min(r.top as u32);
+        out.right = out.right.max(r.right as u32);
+        out.bottom = out.bottom.max(r.bottom as u32);
+    }
+    (out.left < out.right && out.top < out.bottom).then_some(out)
 }
 
 /// Duplication으로 받은 화면 이미지 (회전 전 방향)
@@ -855,9 +998,61 @@ fn pointer(opt: &CursorOptions) -> Option<Pointer> {
     }
 }
 
-fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: CaptureFormat) {
+const CURSOR_TILE: i32 = 128;
+
+struct CursorTile {
+    mem: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut core::ffi::c_void,
+}
+
+impl CursorTile {
+    fn create() -> Option<Self> {
+        unsafe {
+            let mem = CreateCompatibleDC(None);
+            if mem.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: CURSOR_TILE,
+                    biHeight: -CURSOR_TILE,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem);
+                return None;
+            };
+            let old = SelectObject(mem, dib.into());
+            let tile = Self { mem, dib, old, bits };
+            (!bits.is_null() && !old.is_invalid()).then_some(tile)
+        }
+    }
+}
+
+impl Drop for CursorTile {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem, self.old);
+            let _ = DeleteObject(self.dib.into());
+            let _ = DeleteDC(self.mem);
+        }
+    }
+}
+
+fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: CaptureFormat) -> [Option<Rect>; 2] {
     unsafe {
         let (px, py) = (cursor.x - region.x, cursor.y - region.y);
+        let bounds = Rect { x: 0, y: 0, w: region.w, h: region.h };
+        let circle = Rect { x: px - 22, y: py - 22, w: 45, h: 45 }.intersect(&bounds);
         let opt = cursor.opt;
         let bytes = format.bytes();
         if opt.highlight {
@@ -870,12 +1065,12 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: Capture
             blend_circle(canvas, region, bytes, (px, py), 18, opt.right_color, 0.8, true);
         }
         if cursor.icon == 0 {
-            return;
+            return [circle, None];
         }
         let icon = HICON(cursor.icon as *mut _);
         let mut ii = ICONINFO::default();
         if GetIconInfo(icon, &mut ii).is_err() {
-            return;
+            return [circle, None];
         }
         let hot = POINT { x: ii.xHotspot as i32, y: ii.yHotspot as i32 };
         if !ii.hbmColor.is_invalid() {
@@ -887,69 +1082,50 @@ fn draw_cursor(canvas: &mut [u8], region: Rect, cursor: Pointer, format: Capture
 
         // 커서 주변 128x128을 GDI 비트맵으로 옮겨 DrawIconEx로 그린 뒤 다시 가져온다
         // (흑백 반전 커서까지 정확하게 그리기 위해)
-        const S: i32 = 128;
+        const S: i32 = CURSOR_TILE;
         let ox = px - hot.x;
         let oy = py - hot.y;
-        let Some(area) = (Rect { x: ox, y: oy, w: S, h: S }).intersect(&Rect { x: 0, y: 0, w: region.w, h: region.h })
-        else {
-            return;
+        let Some(area) = (Rect { x: ox, y: oy, w: S, h: S }).intersect(&bounds) else {
+            return [circle, None];
         };
 
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: S,
-                biHeight: -S,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return;
-        };
-        // 버퍼를 못 받았으면(메모리 부족 등) 그리지 않는다. 빈 주소로 픽셀을 읽으면 프로그램이 꺼진다.
-        if bits.is_null() {
-            let _ = DeleteObject(dib.into());
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return;
+        // 녹화 스레드가 끝날 때 GDI 자원도 반납한다.
+        thread_local! {
+            static TILE: std::cell::RefCell<Option<CursorTile>> = const { std::cell::RefCell::new(None) };
         }
-        let old = SelectObject(mem, dib.into());
-        let tile = std::slice::from_raw_parts_mut(bits as *mut u8, (S * S * 4) as usize);
-        let copy = |tile: &mut [u8], canvas: &mut [u8], to_tile: bool| {
-            for y in 0..area.h {
-                let ty = (area.y - oy + y) as usize;
-                let tx = (area.x - ox) as usize;
-                let t = &mut tile[(ty * S as usize + tx) * 4..][..area.w as usize * 4];
-                let start = ((area.y + y) as usize * region.w as usize + area.x as usize) * bytes;
-                let c = &mut canvas[start..][..area.w as usize * bytes];
-                match (format, to_tile) {
-                    (CaptureFormat::Rgba, true) => bgra::rgba_row_to_bgra(c, t),
-                    (CaptureFormat::Rgba, false) => bgra_row_to_rgba(t, c),
-                    (CaptureFormat::Rgb24, false) => crate::simd::pack_rgb(t, c, true),
-                    (CaptureFormat::Rgb24, true) => {
-                        // MP4용 그림은 커서가 덮는 작은 부분만 GDI의 4바이트 형식으로 바꾼다.
-                        crate::simd::unpack_rgb(c, t, true);
+        TILE.with(|tile| {
+            let Ok(mut slot) = tile.try_borrow_mut() else { return };
+            if slot.is_none() {
+                *slot = CursorTile::create();
+            }
+            let Some(tile) = slot.as_ref() else { return };
+            let mem = tile.mem;
+            let bits = tile.bits;
+            let len = (S * S * 4) as usize;
+            let copy = |tile: &mut [u8], canvas: &mut [u8], to_tile: bool| {
+                for y in 0..area.h {
+                    let ty = (area.y - oy + y) as usize;
+                    let tx = (area.x - ox) as usize;
+                    let t = &mut tile[(ty * S as usize + tx) * 4..][..area.w as usize * 4];
+                    let start = ((area.y + y) as usize * region.w as usize + area.x as usize) * bytes;
+                    let c = &mut canvas[start..][..area.w as usize * bytes];
+                    match (format, to_tile) {
+                        (CaptureFormat::Rgba, true) => bgra::rgba_row_to_bgra(c, t),
+                        (CaptureFormat::Rgba, false) => bgra_row_to_rgba(t, c),
+                        (CaptureFormat::Rgb24, false) => crate::simd::pack_rgb(t, c, true),
+                        (CaptureFormat::Rgb24, true) => {
+                            // MP4용 그림은 커서가 덮는 작은 부분만 GDI의 4바이트 형식으로 바꾼다.
+                            crate::simd::unpack_rgb(c, t, true);
+                        }
                     }
                 }
-            }
-        };
-        copy(tile, canvas, true);
-        let _ = DrawIconEx(mem, 0, 0, icon, 0, 0, 0, None, DI_NORMAL);
-        let _ = GdiFlush();
-        copy(tile, canvas, false);
-        SelectObject(mem, old);
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
+            };
+            copy(std::slice::from_raw_parts_mut(bits.cast::<u8>(), len), canvas, true);
+            let _ = DrawIconEx(mem, 0, 0, icon, 0, 0, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            copy(std::slice::from_raw_parts_mut(bits.cast::<u8>(), len), canvas, false);
+        });
+        [circle, Some(area)]
     }
 }
 
@@ -989,6 +1165,20 @@ mod tests {
             assert!(reused.stale);
         }
         Ok(())
+    }
+
+    #[test]
+    fn changed_rectangles_include_move_destinations_and_reject_bad_metadata() {
+        let area = RECT { left: 2, top: 4, right: 10, bottom: 8 };
+        let moved = DXGI_OUTDUPL_MOVE_RECT {
+            DestinationRect: RECT { left: 6, top: 2, right: 15, bottom: 5 },
+            ..Default::default()
+        };
+        let b = dirty_bounds(&[area], &[moved], 16, 8).unwrap();
+        assert_eq!((b.left, b.top, b.right, b.bottom), (2, 2, 15, 8));
+        assert!(dirty_bounds(&[], &[], 16, 8).is_none());
+        assert!(dirty_bounds(&[area], &[moved], 12, 8).is_none());
+        assert!(dirty_bounds(&[RECT { left: -1, ..area }], &[], 16, 8).is_none());
     }
 
     #[test]
@@ -1055,6 +1245,20 @@ mod tests {
             assert_eq!(rgb.format.snapshot(rgb.clean.clone()), canvas.clean);
             assert_eq!(canvas.clean[..4], expected_rgba(49, 25));
             assert_eq!(canvas.clean[104 * 4..], expected_rgba(63, 31));
+            // 틀 안팎을 바꾼 뒤 저장해 둔 원본에서도 바뀐 픽셀이 읽혀야 한다.
+            let patch = D3D11_BOX { left: 48, right: 51, top: 24, bottom: 26, front: 0, back: 1 };
+            let blue = [255u8, 0, 0, 255].repeat(6);
+            output.context.UpdateSubresource(&texture, 0, Some(&patch), blue.as_ptr().cast(), 12, 0);
+            assert!(output.read_change(&texture, patch, &b, &b, &mut canvas)?);
+            assert_eq!(&canvas.clean[..8], &[0, 0, 255, 255, 0, 0, 255, 255]);
+            assert_eq!(canvas.clean[8..12], expected_rgba(51, 25));
+            let outside = D3D11_BOX { left: 7, right: 10, top: 3, bottom: 5, ..patch };
+            output.context.UpdateSubresource(&texture, 0, Some(&outside), blue.as_ptr().cast(), 12, 0);
+            let current = canvas.clean.clone();
+            assert!(output.read_change(&texture, outside, &b, &b, &mut canvas)?);
+            assert!(Arc::ptr_eq(&canvas.clean, &current));
+            assert!(output.recopy(&a, &a, &mut canvas));
+            assert_eq!(&canvas.clean[..4], &[0, 0, 255, 255]);
             // 화면 끝 너머로 이동하면 겹치는 부분도 줄어든다.
             let c = Rect { x: -3, y: 11, ..a };
             canvas.clear();
@@ -1197,6 +1401,53 @@ mod tests {
         canvas.edit(true).fill(9);
         assert_eq!(canvas.publish(r, None).as_ptr(), address);
         assert_eq!(second[0], 7);
+    }
+
+    #[test]
+    fn moving_cursor_restores_the_background_and_keeps_published_pixels() {
+        let r = Rect { x: -200, y: 5, w: 255, h: 145 };
+        let cursor = Pointer {
+            x: r.x,
+            y: r.y,
+            icon: unsafe { LoadCursorW(None, IDC_ARROW).unwrap().0 as usize },
+            left: false,
+            right: false,
+            opt: CursorOptions {
+                draw: true,
+                highlight: true,
+                highlight_color: 0xff00,
+                click_fx: true,
+                left_color: 0xff,
+                right_color: 0xff0000,
+            },
+        };
+        for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
+            let bg: Vec<_> = (0..255 * 145 * format.bytes()).map(|i| (i % 251) as u8).collect();
+            let mut canvas = Canvas::new(bg.clone(), format);
+            let mut last = None;
+            let mut saved = None;
+            for n in 0..18 {
+                let pos = Pointer {
+                    x: r.x + n * 71 % 300 - 10,
+                    y: r.y + n * 47 % 190 - 20,
+                    left: n % 3 == 0,
+                    right: n % 3 == 1,
+                    ..cursor
+                };
+                let mut expected = bg.clone();
+                draw_cursor(&mut expected, r, pos, format);
+                let now = canvas.publish(r, Some(pos));
+                assert!(expected == *now);
+                if n == 3 {
+                    saved = Some((now.clone(), expected));
+                }
+                last = Some(now);
+            }
+            let (kept, expected) = saved.unwrap();
+            assert!(*kept == expected);
+            assert!(*canvas.publish(r, None) == bg);
+            drop(last);
+        }
     }
 
     #[test]

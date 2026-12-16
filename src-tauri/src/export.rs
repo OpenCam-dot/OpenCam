@@ -1249,56 +1249,98 @@ fn join_webp_parts(parts: &[Vec<u8>]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 모든 프레임이 함께 쓸 256색 팔레트로 줄인다 (APNG는 팔레트가 하나뿐이라서).
-/// 돌려주는 값: (RGB 팔레트, 투명도 표, 프레임마다 색 번호)
-/// 색 번호 매기기는 공유 상태를 바꾸지 않아 결과를 복사해 여러 코어에서 나눠 해도 한 줄로 할 때와 같다.
-fn quantize_shared(frames: &[Frame], quality: u8) -> Result<(Vec<u8>, Vec<u8>, Vec<Vec<u8>>)> {
+/// 모든 프레임이 함께 쓸 256색 팔레트를 만든 뒤 색 번호를 나눠서 저장한다.
+fn indexed_apng(
+    frames: &[Frame],
+    quality: u8,
+    mut enc: png::Encoder<'_, impl Write + Send>,
+    progress: Progress,
+) -> Result<()> {
     let mut attr = imagequant::new();
     attr.set_quality(0, quality.clamp(1, 100))?;
     let mut hist = imagequant::Histogram::new(&attr);
     // 팔레트를 만들 때와 색 번호를 매길 때 모두 압축을 푼 메모리를 그대로 빌려 쓴다.
     let mut pixels = Vec::new();
-    for f in frames {
-        check_cancel()?;
-        f.decode_into(&mut pixels);
-        let mut img = attr.new_image_borrowed(rgba_colors(&pixels), f.width as usize, f.height as usize, 0.0)?;
-        hist.add_image(&attr, &mut img)?;
+    // 복제한 장면은 압축을 한 번만 푼다. 팔레트에는 원래 등장 횟수대로 반영한다.
+    let runs: Vec<_> = frames.chunk_by(|a, b| a.pixels_id() == b.pixels_id()).collect();
+    for run in &runs {
+        run[0].decode_into(&mut pixels);
+        for f in *run {
+            check_cancel()?;
+            let mut img = attr.new_image_borrowed(rgba_colors(&pixels), f.width as usize, f.height as usize, 0.0)?;
+            hist.add_image(&attr, &mut img)?;
+        }
     }
     drop(pixels);
     let mut res = hist.quantize(&attr)?;
     res.set_dithering_level(1.0)?;
-    let mapped = frames
-        .par_iter()
-        .map_init(
-            || (res.clone(), Vec::new()),
-            |(res, pixels), f| -> Result<_> {
-                check_cancel()?;
-                f.decode_into(pixels);
-                let mut img = attr.new_image_borrowed(rgba_colors(pixels), f.width as usize, f.height as usize, 0.0)?;
-                Ok(res.remapped(&mut img)?)
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
-    // 파일에는 팔레트가 하나만 들어간다. 그런데 색 번호를 매길 때마다 팔레트가 조금씩 다듬어져
-    // 프레임마다 팔레트가 다를 수 있다. 마지막 프레임 것을 쓰되, 팔레트가 다른 프레임은
-    // 그 프레임의 색 번호를 파일의 팔레트에서 가장 가까운 색의 번호로 바꿔 준다.
-    // (예전에는 번호를 그대로 써서 앞 프레임의 색이 조금 어긋났다.)
-    let palette = mapped.last().map(|(pal, _)| pal.clone()).unwrap_or_default();
-    let rgb = palette.iter().flat_map(|c| [c.r, c.g, c.b]).collect();
-    let trns = palette.iter().map(|c| c.a).collect();
-    let indices = mapped
-        .into_par_iter()
-        .map(|(pal, mut idx)| {
-            if pal != palette {
-                let table = palette_map(&pal, &palette);
-                for i in idx.iter_mut() {
-                    *i = table[*i as usize];
+    // 마지막 장의 팔레트를 파일 전체에 쓴다. 첫 묶음에서 마지막 장도 함께 변환한다.
+    // 앞 묶음을 쓰는 동안 다음 묶음을 만든다. 한 묶음의 색 번호는 약 16MiB 또는 한 장까지.
+    // 아주 작은 그림은 장마다 붙는 팔레트와 작업 목록도 길어지지 않게 한다.
+    let (last, rest) = runs.split_last().unwrap();
+    let batch = (16 * 1024 * 1024 / (last[0].width as usize * last[0].height as usize)).clamp(1, 128);
+    let mut groups = rest.chunks(batch);
+    let map = |group: &[&[Frame]], extra: &[&[Frame]]| {
+        group
+            .par_iter()
+            .chain(extra.par_iter())
+            .map_init(
+                || (res.clone(), Vec::new()),
+                |(res, pixels), run| -> Result<_> {
+                    check_cancel()?;
+                    let f = &run[0];
+                    f.decode_into(pixels);
+                    let mut img =
+                        attr.new_image_borrowed(rgba_colors(pixels), f.width as usize, f.height as usize, 0.0)?;
+                    Ok(res.remapped(&mut img)?)
+                },
+            )
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut current = map(groups.next().unwrap_or_default(), std::slice::from_ref(last))?;
+    let (palette, last_pixels) = current.pop().unwrap();
+    let rgb: Vec<u8> = palette.iter().flat_map(|c| [c.r, c.g, c.b]).collect();
+    let trns: Vec<u8> = palette.iter().map(|c| c.a).collect();
+    enc.set_color(png::ColorType::Indexed);
+    enc.set_palette(rgb);
+    if trns.iter().any(|&a| a < 255) {
+        enc.set_trns(trns);
+    }
+    let mut writer = enc.write_header()?;
+    let mut i = 0;
+    let mut remaining = runs.iter();
+    let mut write_run = |idx: &[u8]| -> Result<()> {
+        for f in *remaining.next().unwrap() {
+            write_apng_frame(&mut writer, f.delay_ms, idx)?;
+            i += 1;
+            progress(i as f32 / frames.len() as f32, "APNG 저장 중");
+        }
+        Ok(())
+    };
+    while !current.is_empty() {
+        let next = groups.next().unwrap_or_default();
+        let (written, mapped) = rayon::join(
+            || -> Result<()> {
+                for (pal, mut idx) in current {
+                    // 색 번호를 매길 때 각 장의 팔레트가 조금씩 달라질 수 있다.
+                    if pal != palette {
+                        let table = palette_map(&pal, &palette);
+                        for i in idx.iter_mut() {
+                            *i = table[*i as usize];
+                        }
+                    }
+                    write_run(&idx)?;
                 }
-            }
-            idx
-        })
-        .collect();
-    Ok((rgb, trns, indices))
+                Ok(())
+            },
+            || map(next, &[]),
+        );
+        written?;
+        current = mapped?;
+    }
+    write_run(&last_pixels)?;
+    writer.finish()?;
+    Ok(())
 }
 
 /// from 팔레트의 색 번호를 to 팔레트에서 가장 가까운 색의 번호로 바꾸는 표
@@ -1350,42 +1392,30 @@ fn apng(frames: &[Frame], path: &Path, s: &Settings, progress: Progress) -> Resu
     let file = BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(file, w, h);
     enc.set_depth(png::BitDepth::Eight);
-    // 256색: 모든 프레임에 같은 팔레트
-    let indexed = if s.apng_256_colors {
-        progress(0.0, "APNG 색 줄이는 중");
-        let (rgb, trns, idx) = quantize_shared(frames, 90)?;
-        enc.set_color(png::ColorType::Indexed);
-        enc.set_palette(rgb);
-        if trns.iter().any(|&a| a < 255) {
-            enc.set_trns(trns);
-        }
-        Some(idx)
-    } else {
-        enc.set_color(png::ColorType::Rgba);
-        None
-    };
     enc.set_compression(png::Compression::Fast);
     // APNG의 num_plays는 0이면 무한 반복
     let count = frames.iter().map(|f| apng_delays(f.delay_ms).count()).sum::<usize>();
     enc.set_animated(u32::try_from(count)?, plays(s.apng_finite_loop, s.apng_loop_count).map_or(0, u32::from))?;
+    if s.apng_256_colors {
+        progress(0.0, "APNG 색 줄이는 중");
+        return indexed_apng(frames, 90, enc, progress);
+    }
+    enc.set_color(png::ColorType::Rgba);
     let mut writer = enc.write_header()?;
     for (i, f) in frames.iter().enumerate() {
-        let rgba;
-        let pixels = match &indexed {
-            Some(idx) => &idx[i],
-            None => {
-                rgba = f.rgba();
-                &rgba
-            }
-        };
-        for (num, den) in apng_delays(f.delay_ms) {
-            check_cancel()?;
-            writer.set_frame_delay(num, den)?;
-            writer.write_image_data(pixels)?;
-        }
+        write_apng_frame(&mut writer, f.delay_ms, &f.rgba())?;
         progress((i + 1) as f32 / frames.len() as f32, "APNG 저장 중");
     }
     writer.finish()?;
+    Ok(())
+}
+
+fn write_apng_frame(writer: &mut png::Writer<impl Write>, ms: u32, pixels: &[u8]) -> Result<()> {
+    for (num, den) in apng_delays(ms) {
+        check_cancel()?;
+        writer.set_frame_delay(num, den)?;
+        writer.write_image_data(pixels)?;
+    }
     Ok(())
 }
 
@@ -1482,6 +1512,28 @@ fn output_frames_until(t: u64, fps_num: u64, fps_den: u64, written: u64) -> u64 
     (((n * 2 + d) / (d * 2)) as u64).max(written)
 }
 
+/// 긴 정지 화면은 픽셀을 한 번만 보내고 내장 인코더에서 같은 시간만큼 반복한다.
+/// (원본 번호, 다음 전송 프레임 번호, 생략한 칸 수). 시간 식이 너무 길어지지 않게 32곳만 줄인다.
+fn video_holds(frames: &[Frame], fps: (u64, u64)) -> Vec<(usize, u64, u64)> {
+    let mut holds = Vec::new();
+    let (mut ms, mut written, mut skipped) = (0, 0, 0);
+    for (i, f) in frames.iter().enumerate() {
+        ms += u64::from(f.delay_ms);
+        let until = output_frames_until(ms, fps.0, fps.1, written);
+        let count = until - written;
+        if count >= 12 && holds.len() < 32 {
+            holds.push((i, written + 1 - skipped, count - 1));
+            skipped += count - 1;
+        }
+        written = until;
+    }
+    // 짧은 장면이 대부분이면 시간 변환을 거치지 않는 편이 낫다.
+    if skipped < written.div_ceil(2) || written > (1 << 53) {
+        holds.clear();
+    }
+    holds
+}
+
 fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Settings, progress: Progress) -> Result<()> {
     check_cancel()?;
     let fps = video_rate(frames.iter().map(|f| f.delay_ms));
@@ -1526,10 +1578,21 @@ fn encode_video(
     let matte = matches!(format, Format::Mp4 | Format::Avif)
         .then(|| if s.mp4_replace_transparent { bgr(s.transparent_replace_color) } else { [0, 0, 0] });
     // 홀수 크기 WebM(yuva420p)에서 기본 검은 테두리가 남지 않게 투명으로 채운다
-    let pad = match matte {
+    let mut pad = match matte {
         Some([r, g, b]) => format!("pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=#{r:02x}{g:02x}{b:02x}"),
         None => "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=black@0".into(),
     };
+    let holds =
+        if format == Format::Mp4 && enc == H264::Cpu { video_holds(frames, (fps_num, fps_den)) } else { Vec::new() };
+    if !holds.is_empty() {
+        // N은 0부터 시작한다. 다음 장면과 영상 끝의 시각을 생략한 칸만큼 뒤로 옮긴다.
+        // 인코더에 필요한 색으로 한 번 바꾼 뒤 반복해야 같은 화면을 매번 다시 변환하지 않는다.
+        pad.push_str(",format=yuv420p,setpts='N");
+        for (_, start, skip) in &holds {
+            pad.push_str(&format!("+{skip}*gte(N,{start})"));
+        }
+        pad.push_str(&format!("',fps={fps_num}/{fps_den}"));
+    }
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
         .args(["-s", &format!("{w}x{h}"), "-r", &format!("{fps_num}/{fps_den}"), "-i", "pipe:0"])
         // yuv420p는 가로·세로가 짝수여야 한다
@@ -1556,6 +1619,7 @@ fn encode_video(
         let mut px = Vec::new();
         let mut decoded = None;
         let mut written = 0u64; // 지금까지 넣은 출력 프레임 수
+        let mut holds = holds.iter().peekable();
         let mut t = 0u64;
         for (i, f) in frames.iter().enumerate() {
             check_cancel()?;
@@ -1576,7 +1640,8 @@ fn encode_video(
                 }
                 decoded = Some(f.pixels_id());
             }
-            for _ in written..until {
+            let count = if holds.next_if(|h| h.0 == i).is_some() { 1 } else { until - written };
+            for _ in 0..count {
                 check_cancel()?;
                 stdin.write_all(&px)?;
             }
@@ -3466,6 +3531,44 @@ mod tests {
     }
 
     #[test]
+    fn cpu_mp4_holds_keep_the_last_frame_and_fractional_rate() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("opencam-holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let s = Settings::default();
+        let short = dir.join("short.mp4");
+        let full = dir.join("full.mp4");
+        for step in [16, 33] {
+            let frames: Vec<_> = [step, 751, step, 901]
+                .into_iter()
+                .enumerate()
+                .map(|(i, ms)| Frame::from_rgba(65, 33, &[i as u8 * 60, 42, 115, 255].repeat(65 * 33), ms))
+                .collect();
+            let rate = video_rate(frames.iter().map(|f| f.delay_ms));
+            assert_eq!(video_holds(&frames, rate).len(), 2);
+            let mut expanded = Vec::new();
+            let mut ms = 0;
+            for f in &frames {
+                ms += u64::from(f.delay_ms);
+                let n = output_frames_until(ms, rate.0, rate.1, expanded.len() as u64);
+                // 60fps의 한 칸은 16⅔ms이므로 16ms와 17ms를 섞어 원래 시각을 지킨다.
+                let at = |k: u64| (k * 1000 * rate.1 + rate.0 / 2) / rate.0;
+                for k in expanded.len() as u64..n {
+                    expanded.push(f.with_delay((at(k + 1) - at(k)) as u32));
+                }
+            }
+            assert!(video_holds(&expanded, rate).is_empty());
+            for (list, path) in [(&frames, &short), (&expanded, &full)] {
+                encode_video(list, path, Format::Mp4, 90, &s, &|_, _| {}, H264::Cpu, rate)?;
+            }
+            assert!(std::fs::read(&short)? == std::fs::read(&full)?);
+        }
+        std::fs::remove_file(short)?;
+        std::fs::remove_file(full)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn encode_video_with_embedded_codecs() {
         let s = Settings::default();
         let dir = std::env::temp_dir().join(format!("opencam_vtest_{}", std::process::id()));
@@ -3491,6 +3594,35 @@ mod tests {
         // 짧으면 그대로
         let short = spawn_stderr_tail(std::io::Cursor::new(b" oops \n".to_vec()), 100).unwrap().join().unwrap();
         assert_eq!(short, "oops");
+    }
+
+    #[test]
+    fn indexed_apng_keeps_duplicate_images_and_their_delays() -> Result<()> {
+        let first = Frame::from_rgba(2, 1, &[254, 0, 0, 255, 0, 0, 0, 0], 32);
+        let last = Frame::from_rgba(2, 1, &[0, 0, 255, 255, 0, 0, 0, 0], 50);
+        // 작은 그림의 묶음 경계(128장)를 넘어설 때도 앞뒤 복제본을 같은 순서로 쓴다.
+        let mut frames = vec![first.clone(), first.duplicate().with_delay(75)];
+        for _ in 0..65 {
+            frames.extend([last.duplicate(), first.duplicate()]);
+        }
+        frames.extend([last.clone(), last.duplicate().with_delay(100)]);
+        let p = std::env::temp_dir().join(format!("opencam-indexed-{}.png", std::process::id()));
+        let s = Settings { apng_256_colors: true, ..Default::default() };
+        apng(&frames, &p, &s, &|_, _| {})?;
+        let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&p)?));
+        dec.set_transformations(png::Transformations::EXPAND);
+        let mut reader = dec.read_info()?;
+        for frame in frames {
+            let mut buf = [0; 8];
+            reader.next_frame(&mut buf)?;
+            assert_eq!(&buf[..4], &frame.rgba()[..4]);
+            assert_eq!(buf[7], 0);
+            let ctrl = reader.info().frame_control.unwrap();
+            assert_eq!((ctrl.delay_num, ctrl.delay_den), apng_delay(frame.delay_ms));
+        }
+        drop(reader);
+        std::fs::remove_file(p)?;
+        Ok(())
     }
 
     #[test]

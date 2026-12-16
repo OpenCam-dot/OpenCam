@@ -222,9 +222,7 @@ pub fn apply_filter(px: &mut [u8], w: u32, h: u32, f: &Filter) {
         Filter::Blur { radius, region } => {
             let rad = radius.clamp(1, 100);
             let Some(r) = region else {
-                let mut soft = px.to_vec();
-                box_blur(&mut soft, w, h, rad, 3);
-                px.copy_from_slice(&soft);
+                box_blur(px, w, h, rad, 3);
                 return;
             };
             let (rx0, ry0) = (r.x.max(0), r.y.max(0));

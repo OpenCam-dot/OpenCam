@@ -42,8 +42,7 @@ const build = (name) => {
   };
   writeFileSync(join(src, "project.rs"), part("project", "pub fn change_ratio(", "/// 두 이미지가 비슷한지 판정") +
     part("project", "pub fn resize_rgba(", "pub fn rotate_rgba("));
-  const remap = part("export", "let table = palette_map(&pal, &palette);", "            }\n            idx")
-    .split("\n").slice(1).join("\n");
+  const remap = part("export", "for i in idx.iter_mut() {", "}") + "}\n";
   writeFileSync(join(src, "export.rs"), part("export", "struct GifColor {", "/// WebP 인코더는 프레임 시각") +
     part("export", "fn palette_map(", "/// APNG 프레임 시간은") +
     "pub fn remap(idx: &mut [u8], table: [u8; 256]) {\n" + remap + "}\n");

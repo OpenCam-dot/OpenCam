@@ -82,3 +82,37 @@ test("단축키는 입력 칸을 먼저 제외하고 붙이기 검사를 처리 
   assert.equal(calls(notify, "blockWhileAppending").length, 1);
   assert.ok(ts.isReturnStatement(blocked.thenStatement.statements.at(-1)));
 });
+
+test("재생 중 키는 한 번만 등록하고 최신 선택 범위와 현재 장을 쓴다", () => {
+  const text = source.getFullText();
+  const shortcut = text.slice(text.indexOf("const shortcut = useRef"), text.indexOf("const scale = cur"));
+  const { outputText } = ts.transpileModule(shortcut, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
+  const render = new Function("window", "useRef", "useLayoutEffect", "useEffect", "current", "target", "run", `
+    const frames = Array(60), appendGuard = {}, appendShortcutAction = () => "allow";
+    const busy = false, dialog = null, menu = null, mode = null, isModalOpen = () => false;
+    ${outputText}
+  `);
+  const ref = {}, win = new EventTarget(), commands = [];
+  let cleanup, count = 0;
+  const effect = (fn, deps) => {
+    if (cleanup && deps?.length === 0) return;
+    cleanup?.();
+    cleanup = fn();
+    count++;
+  };
+  const press = (key, ctrlKey = false) => win.dispatchEvent(Object.assign(new Event("keydown"), { key, ctrlKey }));
+  for (let i = 0; i < 60; i++) {
+    render(win, () => ref, (fn) => fn(), effect, i, [i, i + 2], (cmd) => commands.push(cmd));
+    if (i === 2 || i === 56) {
+      press("Delete");
+      press("v", true);
+    }
+  }
+  assert.equal(count, 1);
+  cleanup();
+  press("Delete");
+  assert.deepEqual(commands, [
+    { op: "delete", sel: [2, 4] }, { op: "paste", at: 3 },
+    { op: "delete", sel: [56, 58] }, { op: "paste", at: 57 },
+  ]);
+});

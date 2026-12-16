@@ -5,6 +5,13 @@ use crate::frame::{tag, Frame};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// 요약·덧씌우기 동안만 쓰는 작업본. 픽셀은 공유하고 되돌리기 기록은 복사하지 않는다.
+pub struct FrameWork {
+    generation: u64,
+    revision: u64,
+    pub project: Project,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FrameInfo {
@@ -56,6 +63,12 @@ pub struct SummaryPreview {
 
 const MAX_UNDO: usize = 50;
 
+fn apply_steps(px: &mut [u8], w: u32, h: u32, steps: &[Filter]) {
+    for f in steps {
+        effects::apply_filter(px, w, h, f);
+    }
+}
+
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub enum ReduceMode {
@@ -75,6 +88,32 @@ pub enum Rotate {
 }
 
 impl Project {
+    pub fn frame_work(&self) -> FrameWork {
+        FrameWork {
+            generation: self.generation,
+            revision: self.revision,
+            project: Project {
+                frames: self.frames.clone(),
+                change_scores: self.change_scores.clone(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// 계산 도중 다른 편집이 끝나거나 새 영상을 열었으면 예전 결과를 버린다.
+    pub fn finish_work(&mut self, work: FrameWork) -> bool {
+        if (self.generation, self.revision) != (work.generation, work.revision) {
+            return false;
+        }
+        if work.project.dirty {
+            self.checkpoint();
+            self.frames = work.project.frames;
+        } else {
+            self.change_scores = work.project.change_scores;
+        }
+        true
+    }
+
     pub fn load(&mut self, frames: Vec<Frame>) {
         self.generation = self.generation.wrapping_add(1);
         self.initial = frames.clone();
@@ -175,7 +214,7 @@ impl Project {
         s
     }
 
-    fn sel_or_all(&self, sel: &[usize]) -> Vec<usize> {
+    pub(crate) fn sel_or_all(&self, sel: &[usize]) -> Vec<usize> {
         let s = self.sel(sel);
         if s.is_empty() { (0..self.frames.len()).collect() } else { s }
     }
@@ -458,6 +497,16 @@ impl Project {
 
     // ---------- 2단계 효과 ----------
 
+    /// 선택이 띄엄띄엄 있어도 실제로 잔상을 섞는 순서로 앞 장면을 가져온다.
+    pub fn preview_history(&self, i: usize, sel: &[usize]) -> Vec<Frame> {
+        if sel.is_empty() {
+            return self.frames[i.saturating_sub(12)..i].to_vec();
+        }
+        let selected = self.sel(sel);
+        let Ok(pos) = selected.binary_search(&i) else { return Vec::new() };
+        selected[pos.saturating_sub(12)..pos].iter().map(|&j| self.frames[j].clone()).collect()
+    }
+
     /// 필터를 차례로 적용 (선택한 프레임, 없으면 전체)
     pub fn apply_filters(&mut self, sel: &[usize], filters: &[Filter]) {
         if filters.is_empty() {
@@ -467,14 +516,14 @@ impl Project {
         if idx.is_empty() {
             return;
         }
-        self.checkpoint();
         // 목록의 순서대로 적용한다. 잔상은 앞 프레임의 결과가 필요해 프레임을 차례로 돌아야 하므로,
         // 잔상을 만나면 그 앞까지의 필터를 먼저 적용하고 잔상을 넣은 뒤 나머지를 이어 간다.
         let has_afterimage = filters.iter().any(|f| matches!(f, Filter::Afterimage { .. }));
         if !has_afterimage {
-            self.apply_plain_filters_dedup(&idx, filters);
+            self.independent_filter(&idx, |px, w, h| apply_steps(px, w, h, filters));
             return;
         }
+        self.checkpoint();
         // 잔상이 있어도 전체 원본 크기가 메모리 한도 안이면 중간 LZ4 압축/해제를 건너뛰고 메모리에서 이어서 계산한다
         let total_rgba = idx
             .iter()
@@ -492,9 +541,7 @@ impl Project {
                 if !plain.is_empty() {
                     bufs.par_iter_mut().zip(idx.par_iter()).for_each(|(px, &i)| {
                         let fr = &self.frames[i];
-                        for f in plain {
-                            effects::apply_filter(px, fr.width, fr.height, f);
-                        }
+                        apply_steps(px, fr.width, fr.height, plain);
                     });
                 }
                 rest = tail;
@@ -528,7 +575,7 @@ impl Project {
             let cut = rest.iter().position(|f| matches!(f, Filter::Afterimage { .. })).unwrap_or(rest.len());
             let (plain, tail) = rest.split_at(cut);
             if !plain.is_empty() {
-                self.apply_plain_filters_dedup(&idx, plain);
+                self.map_unique(&idx, tag::FILTER, |px, w, h| apply_steps(px, w, h, plain));
             }
             rest = tail;
             if let Some((Filter::Afterimage { strength }, after)) = rest.split_first() {
@@ -557,12 +604,10 @@ impl Project {
         reps.par_iter().map(|&(k, fr)| (k, std::sync::Arc::new(fr.rgba()))).collect()
     }
 
-    fn apply_plain_filters_dedup(&mut self, idx: &[usize], plain: &[Filter]) {
-        self.map_unique(idx, tag::FILTER, |px, w, h| {
-            for f in plain {
-                effects::apply_filter(px, w, h, f);
-            }
-        });
+    /// 다른 장면을 참조하지 않는 필터는 원본마다 한 번 처리하고 한 번에 되돌린다.
+    pub(crate) fn independent_filter(&mut self, idx: &[usize], apply: impl Fn(&mut [u8], u32, u32) + Sync) {
+        self.checkpoint();
+        self.map_unique(idx, tag::FILTER, apply);
     }
 
     /// 시각과 무관한 효과는 같은 원본 픽셀마다 한 번만 계산한다. 되돌리기 지점은 호출자가 만든다.
@@ -1298,6 +1343,45 @@ mod tests {
         assert_eq!(p.append(vec![]), None);
         assert_eq!(order(&p), vec![1, 2]);
         assert!(p.can_redo());
+    }
+
+    #[test]
+    fn background_edit_keeps_undo_and_rejects_outdated_results() {
+        let mut p = Project::default();
+        p.set_undo_enabled(true);
+        p.load(vec![Frame::from_rgba(1, 1, &[5, 6, 7, 255], 100)]);
+        let rev = p.revision;
+        let mut summary = p.frame_work();
+        summary.project.summary_preview(SummaryOptions { rate: 50, limit_ms: None, time_percent: None });
+        assert!(p.finish_work(summary));
+        assert!(p.change_scores.is_some());
+        assert_eq!(p.revision, rev);
+        let mut work = p.frame_work();
+        let layer = Overlay {
+            rgba: vec![10, 20, 30, 255],
+            w: 1,
+            h: 1,
+            x: 0.,
+            y: 0.,
+            anim_in: effects::Anim::None,
+            anim_out: effects::Anim::None,
+            in_ms: 0.,
+            out_ms: 0.,
+        };
+        work.project.overlays(&[], &[layer], tag::INSERT);
+        let stale = p.frame_work();
+        assert!(p.finish_work(work));
+        assert!(!p.finish_work(stale));
+        assert_eq!(p.revision, rev + 1);
+        assert_eq!(p.frames[0].rgba(), [10, 20, 30, 255]);
+        assert!(p.undo());
+        assert_eq!(p.frames[0].rgba(), [5, 6, 7, 255]);
+        assert!(!p.undo());
+        assert!(p.redo());
+        let prev = p.frame_work();
+        p.load(Vec::new());
+        assert!(!p.finish_work(prev));
+        assert!(p.frames.is_empty());
     }
 
     #[test]

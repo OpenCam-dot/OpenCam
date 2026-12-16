@@ -10,8 +10,10 @@ mod e2e_tests;
 mod export;
 mod filters;
 mod frame;
+mod gpu_blur;
 mod h264;
 mod import;
+mod legacy_notices;
 mod magnifier;
 mod project;
 mod recorder;
@@ -1053,7 +1055,7 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             }
             EditOp::RestoreInitial => p.restore_initial(),
             EditOp::SetInitial => p.set_initial(),
-            EditOp::Filters { sel, filters } => p.apply_filters(&sel, &filters),
+            EditOp::Filters { sel, filters } => gpu_blur::apply(&mut p, &sel, &filters),
             EditOp::Transition { sel, kind, ms } => p.transition(&sel, kind, ms),
             EditOp::Zoom { start, zoom } => p.zoom_fx(start, &zoom),
             EditOp::Summarize { options } => p.summarize(options),
@@ -1542,57 +1544,70 @@ fn encode_png(w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 필터 미리보기: 프레임 한 장에 필터를 적용한 PNG
+/// 앞 장면은 잔상을 섞는 단계까지만 계산한다. 뒤의 크로마키 등은 다음 잔상에 섞지 않는다.
+fn filter_pixels(f: &frame::Frame, before: &[frame::Frame], filters: &[Filter], w: u32, h: u32) -> Vec<u8> {
+    let pixels = |fr: &frame::Frame| {
+        let px = fr.rgba();
+        if (fr.width, fr.height) == (w, h) { px } else { project::resize_rgba(fr.width, fr.height, &px, w, h, true) }
+    };
+    let mut history = vec![None::<Vec<u8>>; filters.len()];
+    let last = filters.iter().rposition(|x| matches!(x, Filter::Afterimage { .. }));
+    if let Some(last) = last {
+        for b in before.iter().filter(|b| (b.width, b.height) == (f.width, f.height)) {
+            let mut px = pixels(b);
+            for (i, step) in filters[..=last].iter().enumerate() {
+                if let Filter::Afterimage { strength } = step {
+                    if let Some(p) = &history[i] {
+                        filters::afterimage(&mut px, p, *strength);
+                    }
+                    history[i] = Some(if i == last { std::mem::take(&mut px) } else { px.clone() });
+                } else {
+                    effects::apply_filter(&mut px, w, h, step);
+                }
+            }
+        }
+    }
+    let mut px = pixels(f);
+    for (i, step) in filters.iter().enumerate() {
+        if let Filter::Afterimage { strength } = step {
+            if let Some(p) = &history[i] {
+                filters::afterimage(&mut px, p, *strength);
+            }
+        } else {
+            effects::apply_filter(&mut px, w, h, step);
+        }
+    }
+    px
+}
+
 #[tauri::command]
 async fn filter_preview(
     app: AppHandle,
     id: u64,
     filters: Vec<Filter>,
+    sel: Vec<usize>,
     max_w: Option<u32>,
 ) -> CmdResult<tauri::ipc::Response> {
-    // 잔상 효과는 앞 프레임 몇 장이 있어야 보인다
     let (f, before) = {
         let state = app.state::<AppState>();
         let p = state.project.lock();
         let i = p.frames.iter().position(|x| x.id == id).ok_or("프레임이 없습니다")?;
-        (p.frames[i].clone(), p.frames[i.saturating_sub(12)..i].to_vec())
+        let before = if filters.iter().any(|f| matches!(f, Filter::Afterimage { .. })) {
+            p.preview_history(i, &sel)
+        } else {
+            Vec::new()
+        };
+        (p.frames[i].clone(), before)
     };
     tauri::async_runtime::spawn_blocking(move || {
         let (pw, ph) = preview_dims(f.width, f.height, max_w);
-        let scaled = pw != f.width || ph != f.height;
-        let filters: Vec<Filter> = if scaled {
+        let filters = if (pw, ph) != (f.width, f.height) {
             let (sx, sy) = (pw as f32 / f.width.max(1) as f32, ph as f32 / f.height.max(1) as f32);
             filters.iter().map(|flt| scale_filter(flt, sx, sy)).collect()
         } else {
             filters
         };
-        let run = |fr: &frame::Frame| {
-            let mut px = fr.rgba();
-            if (pw, ph) != (fr.width, fr.height) {
-                px = project::resize_rgba(fr.width, fr.height, &px, pw, ph, true);
-            }
-            for flt in &filters {
-                effects::apply_filter(&mut px, pw, ph, flt);
-            }
-            px
-        };
-        let mut px = run(&f);
-        if let Some(strength) = filters.iter().find_map(|x| match x {
-            Filter::Afterimage { strength } => Some(*strength),
-            _ => None,
-        }) {
-            let mut prev: Option<Vec<u8>> = None;
-            for b in before.iter().filter(|b| (b.width, b.height) == (f.width, f.height)) {
-                let mut q = run(b);
-                if let Some(p) = &prev {
-                    filters::afterimage(&mut q, p, strength);
-                }
-                prev = Some(q);
-            }
-            if let Some(p) = &prev {
-                filters::afterimage(&mut px, p, strength);
-            }
-        }
+        let px = filter_pixels(&f, &before, &filters, pw, ph);
         encode_png(pw, ph, &px).map(tauri::ipc::Response::new).ok_or_else(|| "PNG 변환 실패".to_string())
     })
     .await
@@ -2386,9 +2401,17 @@ async fn zoom_preview(
 /// 영상 요약 미리보기: 남는 프레임 수와 총 시간
 #[tauri::command]
 async fn summary_preview(app: AppHandle, options: SummaryOptions) -> CmdResult<SummaryPreview> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().project.lock().summary_preview(options))
-        .await
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut work = state.project.lock().frame_work();
+        let preview = work.project.summary_preview(options);
+        if !state.project.lock().finish_work(work) {
+            return Err("요약을 계산하는 동안 편집 내용이 바뀌었습니다. 다시 시도해 주세요".into());
+        }
+        Ok(preview)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// 덧씌우기 정보. 그림 픽셀(RGBA)은 요청 본문으로 따로 온다.
@@ -2479,17 +2502,25 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
     let (sel, ovs, tag) = decode_overlays(body)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let mut work = state.project.lock().frame_work();
+        work.project.overlays(&sel, &ovs, tag);
         let mut p = state.project.lock();
-        p.overlays(&sel, &ovs, tag);
-        view(&p, None, None)
+        if !p.finish_work(work) {
+            return Err("그림을 덧씌우는 동안 편집 내용이 바뀌어 적용하지 않았습니다. 다시 시도해 주세요".into());
+        }
+        Ok(view(&p, None, None))
     })
     .await
-    .map_err(err)
+    .map_err(err)?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     opencam_media::run_if_worker();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--opencam-upgrade-notices")) {
+        legacy_notices::after_install();
+        return;
+    }
     let settings = settings::load();
     let mut project = Project::default();
     project.undo_enabled = settings.enable_undo;
@@ -2678,6 +2709,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn afterimage_preview_matches_the_selected_frames_and_filter_order() {
+        let trail = Filter::Afterimage { strength: 50.0 };
+        let key = Filter::ChromaKey { color: [0, 255, 0], range: 10.0, adjacent: false, replace: None };
+        let check = |i: usize, sel: &[usize], filters: &[Filter], expected: [u8; 4]| {
+            let mut p = Project::default();
+            p.load(
+                [[0, 255, 0, 255], [255, 255, 255, 255], [255, 0, 0, 255], [0, 0, 0, 255]]
+                    .iter()
+                    .map(|color| frame::Frame::from_rgba(4, 4, &color.repeat(16), 100))
+                    .collect(),
+            );
+            let preview = filter_pixels(&p.frames[i], &p.preview_history(i, sel), filters, 4, 4);
+            p.apply_filters(sel, filters);
+            assert_eq!(preview, p.frames[i].rgba());
+            assert_eq!(preview, expected.repeat(16));
+        };
+        let one = std::slice::from_ref(&trail);
+        check(0, &[], one, [0, 255, 0, 255]);
+        check(3, &[3], one, [0, 0, 0, 255]);
+        check(3, &[3, 1, 1], one, [128, 128, 128, 255]);
+        check(2, &[0, 2], &[trail.clone(), key.clone()], [128, 128, 0, 255]);
+        check(2, &[0, 2], &[key, trail], [128, 128, 0, 128]);
+    }
 
     #[test]
     fn embedded_readme_matches_distribution_and_saved_copy() {

@@ -601,7 +601,8 @@ export default function Editor() {
   };
 
   // 단축키
-  useEffect(() => {
+  const shortcut = useRef<(e: KeyboardEvent) => void>(() => {});
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement).tagName;
       const saveKey = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s";
@@ -665,9 +666,14 @@ export default function Editor() {
       else handled = false;
       if (handled) e.preventDefault();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    shortcut.current = onKey;
   });
+  useEffect(() => {
+    // 재생 중에는 현재 장과 선택 범위만 바뀐다. 창에는 한 번만 등록한다.
+    const dispatch = (e: KeyboardEvent) => shortcut.current(e);
+    window.addEventListener("keydown", dispatch);
+    return () => window.removeEventListener("keydown", dispatch);
+  }, []);
 
   const scale = cur
     ? zoom === "fit"
