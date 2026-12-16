@@ -5,7 +5,7 @@
 
 use crate::audio::{self, AudioCapture};
 use crate::capture::{Captured, Capturer, CursorOptions, GpuFrame, Rect};
-use crate::export::Mp4Stream;
+use crate::export::{Mp4Stream, SavedMp4};
 use crate::frame::{CaptureFormat, Frame};
 use crate::storage;
 use parking_lot::Mutex;
@@ -132,15 +132,17 @@ impl Picture {
         }
     }
 
-    fn push(&self, stream: &mut Mp4Stream, copies: u32) -> anyhow::Result<()> {
+    fn push(&self, stream: &mut Mp4Stream, copies: u32, written: &mut u64) -> anyhow::Result<()> {
         if copies > 0 {
             match self {
-                Self::Pixels(px) => stream.push(px.clone(), copies),
+                Self::Pixels(px) => stream.push(px.clone(), copies)?,
                 Self::Gpu(frame) if !stream.failed() => {
                     frame.push(stream, copies).inspect_err(|_| stream.transfer_failed())?;
                 }
                 Self::Gpu(_) => anyhow::bail!("GPU 화면 전송이 중단됐습니다"),
             }
+            // 이전 화면의 반복은 성공하고 다음 화면만 실패할 수 있다.
+            *written += u64::from(copies);
         }
         Ok(())
     }
@@ -438,14 +440,15 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             // 캡처가 밀려 여러 칸을 한꺼번에 채울 때, 지난 칸들은 그때 보이던 앞 화면으로 채우고 지금 화면은 한 칸만 넣는다.
             // 모두 지금 화면으로 채우면 화면이 실제보다 일찍 바뀐 것처럼 저장된다.
             let pushed = match &last {
-                Some(prev) if copies > 1 => prev.push(d, copies - 1).and_then(|()| picture.push(d, 1)),
-                _ => picture.push(d, copies),
+                Some(prev) if copies > 1 => {
+                    prev.push(d, copies - 1, &mut written).and_then(|()| picture.push(d, 1, &mut written))
+                }
+                _ => picture.push(d, copies, &mut written),
             };
             if let Err(e) = pushed {
                 stop_reason = Some(format!("MP4 전송 실패: {e}"));
                 break;
             }
-            written = written.max(target);
         }
         if keep && let Picture::Pixels(px) = &picture {
             let unchanged = last_px.is_some_and(|last| Arc::ptr_eq(last, px));
@@ -503,21 +506,21 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
         // 마지막 화면을 멈춘 시점까지 채우고 파일을 마무리한다
         let saved = if let Some(px) = &last {
             let target = (recorded.as_secs_f64() * fps as f64).round() as u64;
-            let pushed = px.push(&mut d, target.saturating_sub(written) as u32);
-            written = written.max(target);
-            // 전송이 끊겨도 이미 저장된 부분이 있으면 마무리 결과에 파일 위치가 있다.
-            d.finish().and_then(|path| pushed.map(|()| path)).map_err(|e| format!("{e:#}"))
+            if !d.failed()
+                && let Err(e) = px.push(&mut d, target.saturating_sub(written) as u32, &mut written)
+            {
+                stop_reason = Some(format!("MP4 전송 실패: {e}"));
+            }
+            d.finish().map_err(|e| format!("{e:#}"))
         } else {
             // 화면을 한 장도 못 받았다(첫 캡처부터 실패 등): 빈 MP4를 남기지 않는다 (버리면 파일을 지운다)
             drop(d);
             Err("녹화된 화면이 없어 MP4를 만들지 않았습니다".to_string())
         };
-        if let Some(a) = audio {
-            // 영상 길이 = 넣은 프레임 수 ÷ FPS
-            let total = Duration::from_secs_f64(written as f64 / fps as f64);
-            *s.audio_warning.lock() = finish_sound(a, &saved, total);
-        }
-        *s.direct_result.lock() = Some(saved);
+        let total = Duration::from_secs_f64(written as f64 / fps as f64);
+        let (result, warning) = finish_direct(saved, audio, total);
+        *s.audio_warning.lock() = warning;
+        *s.direct_result.lock() = Some(result);
     }
     if timer != Some(recorded)
         && let Some(last) = s.frames.lock().last_mut()
@@ -538,30 +541,51 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     on_status(done);
 }
 
+/// 일부만 저장됐어도 인코더가 파일을 완성했다면 소리까지 넣고 전송 실패를 알린다.
+fn finish_direct(
+    saved: Result<SavedMp4, String>,
+    audio: Option<AudioCapture>,
+    total: Duration,
+) -> (Result<PathBuf, String>, Option<String>) {
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(e) => return (Err(e), None),
+    };
+    let warning = audio.and_then(|a| finish_sound(a, &saved, total));
+    if saved.partial {
+        let mut message = format!("GPU 전송이 중단돼 받은 화면까지만 MP4로 저장했습니다 ({})", saved.path.display());
+        if let Some(w) = &warning {
+            message.push_str(&format!(" · {w}"));
+        }
+        (Err(message), warning)
+    } else {
+        (Ok(saved.path), warning)
+    }
+}
+
 /// 소리 길이를 영상 길이(total)에 맞춰 마무리하고 MP4에 넣는다. 문제가 있었으면 사용자에게 알릴 말을 돌려준다.
 /// 소리와 함께 녹화한 MP4는 마무리(faststart)를 미뤄 두었으므로, 소리를 못 넣어도 여기서 마무리한다.
-fn finish_sound(audio: AudioCapture, saved: &Result<PathBuf, String>, total: Duration) -> Option<String> {
-    let video = saved.as_ref().ok().map(|path| crate::export::VideoForMux::new(path));
-    let result = audio.finish(total);
-    let video = match video? {
-        Ok(video) => video,
-        Err(e) => return Some(format!("소리를 넣을 영상을 확인하지 못했습니다 ({e:#})")),
-    };
-    let mut file = match result {
+fn finish_sound(audio: AudioCapture, saved: &SavedMp4, total: Duration) -> Option<String> {
+    let video = crate::export::VideoForMux::new(&saved.path);
+    let mut file = match audio.finish(total) {
         Ok(file) => file,
         Err(e) => {
-            let _ = crate::export::finish_mp4(&video, None, total);
+            if let Ok(video) = video {
+                let _ = crate::export::finish_mp4(&video, None, total);
+            }
             return Some(format!("소리를 녹음하지 못했습니다 ({e:#})"));
         }
     };
     let sound = (file.frames > 0).then_some(file.path());
-    match crate::export::finish_mp4(&video, sound, total) {
+    let result = video.and_then(|video| crate::export::finish_mp4(&video, sound, total));
+    match result {
         Ok(()) => file.warning.take(),
-        Err(e) => {
-            // 소리 없이라도 파일 마무리는 해 둔다 (실패해도 MP4는 재생된다)
-            let _ = crate::export::finish_mp4(&video, None, total);
-            Some(format!("소리를 영상에 넣지 못했습니다 ({e:#})"))
+        Err(e) if file.frames > 0 => {
+            // 영상이 잠겼거나 남은 공간이 부족해도 이미 완성한 소리는 보존한다.
+            let path = file.keep();
+            Some(format!("소리를 영상에 넣지 못해 따로 저장했습니다 ({e:#}) · {}", path.display()))
         }
+        Err(e) => Some(format!("소리 없는 영상을 마무리하지 못했습니다 ({e:#})")),
     }
 }
 
@@ -929,6 +953,83 @@ mod tests {
         // 예전에는 편집용 프레임을 그만 모은 뒤의 녹화 시간(약 0.6초)이 모두 이 프레임에 더해졌다
         assert!(result.frames[0].delay_ms < 300, "{}ms", result.frames[0].delay_ms);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_recording_keeps_the_sound_and_reports_the_saved_path() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("opencam-partial-{}.mp4", std::process::id()));
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, false)?;
+        let mut written = 0;
+        let picture = Picture::Pixels(Arc::new(vec![20; 16 * 16 * 4]));
+        picture.push(&mut stream, 1, &mut written)?;
+        picture.push(&mut stream, 9, &mut written)?;
+        assert_eq!(written, 10);
+        // GPU 없이도 일부 저장된 1초 영상에 더 긴 소리를 합쳐 본다.
+        let mut saved = stream.finish()?;
+        saved.partial = true;
+        let (capture, tx, mut file) = audio::pending_capture();
+        let temp = file.path().to_owned();
+        file.encode_tone(72_000)?;
+        tx.send(Ok(file)).unwrap();
+        let (result, warning) = finish_direct(Ok(saved), Some(capture), Duration::from_millis(written * 100));
+        let notice = result.unwrap_err();
+        assert!(notice.contains("받은 화면까지만") && notice.contains(path.to_string_lossy().as_ref()));
+        assert_eq!(warning, None);
+        assert!(!temp.exists());
+        let (has_audio, secs) = crate::export::probe_audio(&path);
+        assert!(has_audio && (secs - 1.0).abs() < 0.05);
+        let out = opencam_media::command()?
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&path)
+            .args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()?;
+        assert!(out.status.success());
+        assert!((47_000..50_000).contains(&(out.stdout.len() / 2)));
+        assert!(out.stdout.as_chunks::<2>().0.iter().any(|s| i16::from_le_bytes(*s).unsigned_abs() > 2000));
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn partial_recording_reports_audio_failure_too() {
+        let (capture, tx, file) = audio::pending_capture();
+        let saved = SavedMp4 { path: file.path().to_owned(), partial: true };
+        tx.send(Err(anyhow::anyhow!("소리 장치 중단"))).unwrap();
+        let (result, warning) = finish_direct(Ok(saved), Some(capture), Duration::from_secs(1));
+        let notice = result.unwrap_err();
+        assert!(notice.contains("받은 화면까지만") && notice.contains("소리 장치 중단"));
+        assert!(notice.contains(&warning.unwrap()));
+    }
+
+    #[test]
+    fn locked_video_keeps_the_original_and_a_separate_sound_file() -> anyhow::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let path = std::env::temp_dir().join(format!("opencam-locked-{}.mp4", std::process::id()));
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, false)?;
+        stream.push(Arc::new(vec![0; 16 * 16 * 4]), 10)?;
+        let mut saved = stream.finish()?;
+        saved.partial = true;
+        let original = std::fs::read(&path)?;
+        let locked = std::fs::File::options()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)?;
+        let (capture, tx, mut file) = audio::pending_capture();
+        let sound = file.path().to_owned();
+        file.encode_tone(48_000)?;
+        tx.send(Ok(file)).unwrap();
+        let (result, warning) = finish_direct(Ok(saved), Some(capture), Duration::from_secs(1));
+        let notice = result.unwrap_err();
+        assert!(notice.contains(path.to_string_lossy().as_ref()) && notice.contains(&warning.unwrap()));
+        assert!(notice.contains(sound.to_string_lossy().as_ref()) && sound.extension().unwrap() == "m4a");
+        assert_eq!(std::fs::read(&path)?, original);
+        assert!(crate::export::probe_audio(&sound).0);
+        drop(locked);
+        std::fs::remove_file(path)?;
+        std::fs::remove_file(sound)?;
+        Ok(())
     }
 
     /// 소리와 함께 바로 저장: 일시정지를 섞어도 MP4에 소리가 들어가고 길이가 영상과 같다.

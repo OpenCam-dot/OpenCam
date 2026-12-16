@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 /// 덮어쓰기를 물어본 파일의 실제 이름과 그때의 상태. 연속 이미지의 번호까지 포함한다.
 pub type Overwrites = std::collections::HashMap<PathBuf, String>;
@@ -1712,13 +1713,79 @@ fn queue_frames(frame_bytes: usize) -> usize {
     (64 * 1024 * 1024 / frame_bytes.max(1)).clamp(1, 8)
 }
 
+// 전송 실패 직후에도 인코더가 앞서 받은 화면을 한동안 처리할 수 있다.
+const ENCODER_IDLE: Duration = Duration::from_secs(30);
+
+// Windows의 강제 종료는 파일을 바로 놓지 않을 수 있다. 정리할 시간을 주되 끝없이 기다리지 않는다.
+fn stop_encoder(child: &mut std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    let _ = child.kill();
+    let _ = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 2_000) };
+}
+
+fn encoder_progress(child: &std::process::Child, target: &RecordingTemp) -> impl PartialEq + use<> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+
+    let mut io = IO_COUNTERS::default();
+    let transferred = unsafe { GetProcessIoCounters(HANDLE(child.as_raw_handle()), &mut io) }
+        .ok()
+        .map(|_| (io.ReadTransferCount, io.WriteTransferCount));
+    // Wine에서는 쓰는 중에도 위 통계가 0일 수 있다. 처음 확보한 파일 자체도 확인한다.
+    let output = target.file.as_ref().and_then(|file| file.metadata().ok());
+    (transferred, output.map(|m| (m.len(), m.modified().ok())))
+}
+
+fn wait_for_encoder(
+    child: &mut std::process::Child,
+    target: &RecordingTemp,
+    idle: Duration,
+) -> Result<std::process::ExitStatus> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    let handle = HANDLE(child.as_raw_handle());
+    let mut last = encoder_progress(child, target);
+    loop {
+        match unsafe { WaitForSingleObject(handle, idle.as_millis() as u32) } {
+            WAIT_OBJECT_0 => return Ok(child.wait()?),
+            WAIT_TIMEOUT => {
+                let now = encoder_progress(child, target);
+                if now == last {
+                    break;
+                }
+                last = now;
+            }
+            _ => {
+                let err = std::io::Error::last_os_error();
+                stop_encoder(child);
+                return Err(err.into());
+            }
+        }
+    }
+    stop_encoder(child);
+    bail!("MP4를 마무리하는 중 인코더가 응답하지 않습니다")
+}
+
+/// 인코더가 정상적으로 마무리한 파일. 전송이 끊긴 경우에도 소리를 합칠 수 있도록 경로를 보존한다.
+#[derive(Debug)]
+pub struct SavedMp4 {
+    pub path: PathBuf,
+    pub partial: bool,
+}
+
 /// 녹화하면서 MP4로 바로 저장. 프레임은 다른 스레드에서 ffmpeg로 보낸다.
 pub struct Mp4Stream {
     target: RecordingTemp,
     pub format: CaptureFormat,
     child: std::process::Child,
     frame_bytes: usize,
-    tx: Option<std::sync::mpsc::SyncSender<(std::sync::Arc<Vec<u8>>, u32)>>,
+    tx: Option<crossbeam_channel::Sender<(std::sync::Arc<Vec<u8>>, u32)>>,
     writer: Option<std::thread::JoinHandle<()>>,
     /// ffmpeg가 더 받지 못하게 됐다 (디스크가 가득 참, ffmpeg가 꺼짐 등)
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1761,10 +1828,19 @@ impl Mp4Stream {
         cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         // 두 창에서 같은 시각에 녹화해도 다른 창의 영상을 덮어쓰지 않는다.
         let target = RecordingTemp::create(path).context("새 MP4 파일을 만들 수 없습니다")?;
-        let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
+        let child = cmd.spawn().context("ffmpeg 실행 실패")?;
+        Self::with_writer(target, child, format, frame_bytes)
+    }
+
+    fn with_writer(
+        target: RecordingTemp,
+        mut child: std::process::Child,
+        format: CaptureFormat,
+        frame_bytes: usize,
+    ) -> Result<Self> {
         let mut stdin = BufWriter::new(child.stdin.take().unwrap());
         // 녹화가 잠깐 밀려도 버틸 만큼만 쌓아 둔다 (너무 밀리면 녹화가 기다린다)
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(std::sync::Arc<Vec<u8>>, u32)>(queue_frames(frame_bytes));
+        let (tx, rx) = crossbeam_channel::bounded::<(std::sync::Arc<Vec<u8>>, u32)>(queue_frames(frame_bytes));
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = failed.clone();
         let writer = std::thread::Builder::new()
@@ -1782,10 +1858,7 @@ impl Mp4Stream {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             })
-            .inspect_err(|_| {
-                let _ = child.kill();
-                let _ = child.wait();
-            })
+            .inspect_err(|_| stop_encoder(&mut child))
             .context("MP4 기록을 시작할 수 없습니다")?;
         Ok(Mp4Stream {
             target,
@@ -1830,8 +1903,7 @@ impl Mp4Stream {
             Ok(())
         })();
         if let Err(err) = ready {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_encoder(&mut child);
             return Err(err);
         }
         Ok(Self {
@@ -1860,58 +1932,50 @@ impl Mp4Stream {
         self.failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// 같은 화면을 copies장 넣는다 (화면이 안 바뀐 시간만큼)
-    pub fn push(&self, px: std::sync::Arc<Vec<u8>>, copies: u32) {
-        if copies > 0
-            && let Some(tx) = &self.tx
-            && (px.len() != self.frame_bytes || tx.send((px, copies)).is_err())
-        {
-            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+    /// 대기열이 찼으면 자리가 날 때까지 기다리되 읽기와 쓰기가 모두 멈추면 녹화를 중단한다.
+    pub fn push(&mut self, px: std::sync::Arc<Vec<u8>>, copies: u32) -> Result<()> {
+        self.push_with_timeout(px, copies, ENCODER_IDLE)
     }
 
-    fn wait_for_encoder(&mut self, shared: bool) -> Result<std::process::ExitStatus> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS, WaitForSingleObject};
+    fn push_with_timeout(&mut self, px: std::sync::Arc<Vec<u8>>, copies: u32, idle: Duration) -> Result<()> {
+        use crossbeam_channel::{SendTimeoutError, TrySendError};
 
-        if !shared {
-            return Ok(self.child.wait()?);
+        if copies == 0 {
+            return Ok(());
         }
-        let handle = HANDLE(self.child.as_raw_handle());
-        let progress = || {
-            let mut io = IO_COUNTERS::default();
-            let transferred = unsafe { GetProcessIoCounters(handle, &mut io) }
-                .ok()
-                .map(|_| (io.ReadTransferCount, io.WriteTransferCount));
-            // Wine에서는 쓰는 중에도 위 통계가 0일 수 있다. 처음 확보한 파일 자체도 확인한다.
-            let output = self.target.file.as_ref().and_then(|file| file.metadata().ok());
-            (transferred, output.map(|m| (m.len(), m.modified().ok())))
-        };
-        // 다음 장을 보내지 못했어도 인코더는 앞서 받은 장들을 쓰고 있을 수 있다.
-        // 1초 넘게 쓰기가 뜸한 경우가 있어 첫 검사에 2초를 준다.
-        // 진행이 확인되면 긴 영상의 파일 정보를 옮길 때와 같은 기준으로 기다린다.
-        const IDLE_MS: u32 = 30_000;
-        let mut interval_ms = if self.failed() { 2_000 } else { IDLE_MS };
-        let mut last = progress();
-        loop {
-            match unsafe { WaitForSingleObject(handle, interval_ms) } {
-                WAIT_OBJECT_0 => return Ok(self.child.wait()?),
-                WAIT_TIMEOUT => {
-                    let now = progress();
-                    if now == last {
-                        bail!("MP4를 마무리하는 중 인코더가 응답하지 않습니다");
+        let tx = self.tx.as_ref().context("MP4 전송 통로가 닫혔습니다")?;
+        if px.len() != self.frame_bytes {
+            self.transfer_failed();
+            bail!("MP4에 넣을 화면 크기가 바뀌었습니다");
+        }
+        match tx.try_send((px, copies)) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(mut pending)) => loop {
+                let before = encoder_progress(&self.child, &self.target);
+                match tx.send_timeout(pending, idle) {
+                    Ok(()) => return Ok(()),
+                    Err(SendTimeoutError::Disconnected(_)) => break,
+                    Err(SendTimeoutError::Timeout(frame)) => {
+                        if encoder_progress(&self.child, &self.target) == before {
+                            self.transfer_failed();
+                            stop_encoder(&mut self.child);
+                            bail!("화면을 보내는 중 MP4 인코더가 응답하지 않습니다");
+                        }
+                        pending = frame;
                     }
-                    interval_ms = IDLE_MS;
-                    last = now;
                 }
-                _ => return Err(std::io::Error::last_os_error().into()),
-            }
+            },
+            Err(TrySendError::Disconnected(_)) => {}
         }
+        self.transfer_failed();
+        bail!("MP4 인코더로 화면을 보낼 수 없습니다")
     }
 
-    /// 다 넣고 파일을 마무리한다
-    pub fn finish(mut self) -> Result<PathBuf> {
+    pub fn finish(self) -> Result<SavedMp4> {
+        self.finish_with_timeout(ENCODER_IDLE)
+    }
+
+    fn finish_with_timeout(mut self, idle: Duration) -> Result<SavedMp4> {
         let shared = self.child.stdin.is_some();
         if shared {
             if self.shared_frame(0).is_err() {
@@ -1920,23 +1984,18 @@ impl Mp4Stream {
             drop(self.child.stdin.take());
         }
         drop(self.tx.take());
+        // 전송 스레드는 가득 찬 파이프에서 기다릴 수 있다. 인코더가 종료돼야 쓰기도 풀린다.
+        let status = wait_for_encoder(&mut self.child, &self.target, idle);
         if let Some(w) = self.writer.take()
+            && status.is_ok()
             && w.join().is_err()
         {
-            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.transfer_failed();
         }
-        let status = self.wait_for_encoder(shared).inspect_err(|_| {
-            if self.child.kill().is_ok() {
-                let _ = self.child.wait();
-            }
-        });
         if status.as_ref().is_ok_and(|s| s.success()) {
-            if !self.failed() {
-                return Ok(self.target.keep());
-            }
-            if shared && self.target.path().metadata().is_ok_and(|m| m.len() > 0) {
-                let path = self.target.keep();
-                bail!("GPU 전송이 중단돼 받은 화면까지만 MP4로 저장했습니다 ({})", path.display());
+            let partial = self.failed();
+            if !partial || (shared && self.target.path().metadata().is_ok_and(|m| m.len() > 0)) {
+                return Ok(SavedMp4 { path: self.target.keep(), partial });
             }
         }
         // 기록이 중간에 끊겨도 이미 담은 영상은 복구할 수 있다. 빈 파일만 지운다.
@@ -1955,11 +2014,7 @@ impl Drop for Mp4Stream {
             return; // finish가 이미 마무리했다
         }
         drop(self.tx.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
-        }
+        stop_encoder(&mut self.child);
         // 인코더가 파일을 놓은 뒤 target이 정리한다.
     }
 }
@@ -1994,7 +2049,7 @@ impl RecordingTemp {
         std::fs::create_dir_all(dir)?;
         loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".opencam-{}-{seq}.{kind}.tmp", std::process::id());
+            let name = format!(".opencam-{}-{seq}.{kind}", std::process::id());
             let path = dir.join(name);
             match Self::create(&path) {
                 Ok(temp) => return Ok(temp),
@@ -2005,14 +2060,15 @@ impl RecordingTemp {
     }
 
     pub(crate) fn audio(video: &Path) -> Result<Self> {
-        Self::reserve(video, "audio")
+        // 소리를 합치지 못하면 이름을 바꾸거나 복사하지 않고도 열 수 있게 한다.
+        Self::reserve(video, "audio.m4a")
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn keep(&mut self) -> PathBuf {
+    pub(crate) fn keep(&mut self) -> PathBuf {
         std::mem::take(&mut self.path)
     }
 }
@@ -2062,7 +2118,7 @@ pub(crate) fn finish_mp4(input: &VideoForMux<'_>, audio: Option<&Path>, total: s
     check_unchanged(video, Some(input.original))?;
     let mut cmd = ffmpeg()?;
     // 새 파일로 만든 뒤 성공했을 때만 원래 파일과 바꾼다
-    let mut tmp = RecordingTemp::reserve(video, "mux")?;
+    let mut tmp = RecordingTemp::reserve(video, "mux.tmp")?;
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(video);
     if let Some(audio) = audio {
         cmd.arg("-i").arg(audio).args(["-map", "0:v:0", "-map", "1:a:0"]);
@@ -2074,7 +2130,8 @@ pub(crate) fn finish_mp4(input: &VideoForMux<'_>, audio: Option<&Path>, total: s
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let status = cmd.status().context("ffmpeg 실행 실패")?;
+    let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
+    let status = wait_for_encoder(&mut child, &tmp, ENCODER_IDLE)?;
     if !status.success() {
         bail!("ffmpeg 종료 코드 {:?}", status.code());
     }
@@ -2526,7 +2583,7 @@ mod tests {
         let mut decoded = Vec::new();
         for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
             let path = dir.join(format!("{format:?}.mp4"));
-            let stream = Mp4Stream::start_with(&path, (321, 181), 10, 90, true, H264::Cpu, format)?;
+            let mut stream = Mp4Stream::start_with(&path, (321, 181), 10, 90, true, H264::Cpu, format)?;
             for i in 0..5 {
                 let mut px = Vec::new();
                 for y in 0..181 {
@@ -2535,7 +2592,7 @@ mod tests {
                         px.extend_from_slice(&color[..format.bytes()]);
                     }
                 }
-                stream.push(std::sync::Arc::new(px), 2);
+                stream.push(std::sync::Arc::new(px), 2)?;
             }
             stream.finish()?;
             let info = crate::import::probe_video(&path.to_string_lossy())?;
@@ -2647,11 +2704,99 @@ mod tests {
         })
     }
 
-    fn busy_shared_encoder(path: &Path, seconds: &str) -> Result<Mp4Stream> {
+    fn busy_encoder(seconds: &str) -> Result<std::process::Command> {
         let mut cmd = ffmpeg()?;
         cmd.args(["-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=16x16:r=10"])
             .args(["-t", seconds, "-f", "null", "-"]);
-        test_shared_encoder(path, &mut cmd)
+        Ok(cmd)
+    }
+
+    fn busy_shared_encoder(path: &Path, seconds: &str) -> Result<Mp4Stream> {
+        test_shared_encoder(path, &mut busy_encoder(seconds)?)
+    }
+
+    fn stalled_pipe(path: &Path, bytes: usize) -> Result<Mp4Stream> {
+        let target = RecordingTemp::create(path)?;
+        let child = busy_encoder("8")?.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        Mp4Stream::with_writer(target, child, CaptureFormat::Rgb24, bytes)
+    }
+
+    #[test]
+    fn stalled_pipe_releases_a_full_queue_and_allows_another_recording() -> Result<()> {
+        let dir = image_test_dir("full_queue");
+        let path = dir.join("다음.mp4");
+        let px = std::sync::Arc::new(vec![0; 1024 * 1024 * 3]);
+        let mut stream = stalled_pipe(&path, px.len())?;
+        let idle = Duration::from_millis(500);
+        // 한 장은 쓰다가 막히고 나머지는 대기열을 채운다. 다음 전송이 무한히 기다리면 안 된다.
+        for _ in 0..=queue_frames(px.len()) {
+            stream.push_with_timeout(px.clone(), 1, idle)?;
+        }
+        let start = std::time::Instant::now();
+        let err = stream.push_with_timeout(px, 1, idle).unwrap_err();
+        assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
+        assert!(stream.failed() && stream.finish().is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(!path.exists());
+        let mut next = Mp4Stream::start(&path, 16, 16, 10, 80, true)?;
+        next.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 1)?;
+        assert!(!next.finish()?.partial);
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 100);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn full_queue_waits_while_the_encoder_is_reading_frames() -> Result<()> {
+        let dir = image_test_dir("slow_pipe");
+        let path = dir.join("늦은 전송.mp4");
+        let target = RecordingTemp::create(&path)?;
+        let child = ffmpeg()?
+            .args(["-y", "-v", "error", "-re", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "128x128"])
+            .args(["-r", "20", "-i", "pipe:0", "-c:v", "libx264", "-tune", "zerolatency", "-flush_packets", "1"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let px = std::sync::Arc::new(vec![40; 128 * 128 * 3]);
+        let mut stream = Mp4Stream::with_writer(target, child, CaptureFormat::Rgb24, px.len())?;
+        // 첫 요청의 반복을 끝내기까지 대기열이 비지 않는다. 기다리는 동안 같은 요청을 두 번 넣어도 안 된다.
+        let queued = queue_frames(px.len());
+        stream.push(px.clone(), 50)?;
+        for _ in 0..queued {
+            stream.push(px.clone(), 1)?;
+        }
+        let start = std::time::Instant::now();
+        let idle = Duration::from_millis(700);
+        stream.push_with_timeout(px, 1, idle)?;
+        assert!(start.elapsed() > idle);
+        assert!(!stream.finish()?.partial);
+        let info = crate::import::probe_video(&path.to_string_lossy())?;
+        assert_eq!(info.duration_ms, (51 + queued as u64) * 50);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_pipe_times_out_during_write_and_after_input_closed() -> Result<()> {
+        let dir = image_test_dir("stalled_pipe");
+        let path = dir.join("남은 영상.mp4");
+        for bytes in [3 * 1024 * 1024, 3] {
+            let mut stream = stalled_pipe(&path, bytes)?;
+            std::fs::write(&path, b"partial")?;
+            stream.push(std::sync::Arc::new(vec![0; bytes]), 1)?;
+            let start = std::time::Instant::now();
+            let err = stream.finish_with_timeout(Duration::from_millis(500)).unwrap_err();
+            assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert_eq!(std::fs::read(&path)?, b"partial");
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::remove_dir(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -2665,15 +2810,15 @@ mod tests {
         stream.shared_frame(1)?;
         stream.transfer_failed();
         let start = Instant::now();
-        let err = stream.finish().unwrap_err();
+        let err = stream.finish_with_timeout(Duration::from_millis(500)).unwrap_err();
         assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(std::fs::read(&path)?, b"partial");
         std::fs::remove_file(&path)?;
 
-        let next = Mp4Stream::start(&path, 16, 16, 10, 80, true)?;
-        next.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 1);
-        assert_eq!(next.finish()?, path);
+        let mut next = Mp4Stream::start(&path, 16, 16, 10, 80, true)?;
+        next.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 1)?;
+        assert_eq!(next.finish()?.path, path);
         assert!(path.metadata()?.len() > 0);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
@@ -2685,7 +2830,7 @@ mod tests {
         let dir = image_test_dir("finishing_encoder");
         let path = dir.join("정상.mp4");
         let stream = busy_shared_encoder(&path, "1.5")?;
-        assert_eq!(stream.finish()?, path);
+        assert_eq!(stream.finish()?.path, path);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
         Ok(())
@@ -2706,17 +2851,18 @@ mod tests {
     fn failed_transfer_keeps_the_video_already_being_written() -> Result<()> {
         let dir = image_test_dir("finishing_after_transfer_failure");
         let path = dir.join("전송 지연.mp4");
-        // 2초마다 한 장만 쓴다. 첫 데이터가 나온 직후 끊겨도 마지막 장까지 남아야 한다.
-        let stream = growing_shared_encoder(&path, "1/2", 6)?;
+        // 첫 2초에 파일 크기가 그대로여도 그 뒤에 쓰는 화면까지 남아야 한다.
+        let stream = growing_shared_encoder(&path, "1/4", 12)?;
         let start = std::time::Instant::now();
         while path.metadata()?.len() == 0 {
             assert!(start.elapsed() < std::time::Duration::from_secs(3));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         stream.transfer_failed();
-        let err = stream.finish().unwrap_err().to_string();
-        assert!(err.contains("받은 화면까지만") && err.contains(path.to_string_lossy().as_ref()), "{err}");
-        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 6_000);
+        let saved = stream.finish()?;
+        assert!(saved.partial);
+        assert_eq!(saved.path, path);
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 12_000);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
         Ok(())
@@ -2728,7 +2874,7 @@ mod tests {
         let dir = image_test_dir("growing_encoder");
         let path = dir.join("저장 중.mp4");
         let stream = growing_shared_encoder(&path, "10", 35)?;
-        assert_eq!(stream.finish()?, path);
+        assert_eq!(stream.finish()?.path, path);
         assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 35_000);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
@@ -2802,15 +2948,15 @@ mod tests {
     fn abandoned_direct_mp4_leaves_no_file() {
         let dir = std::env::temp_dir().join(format!("opencam_mp4_drop_{}", std::process::id()));
         let path = dir.join("v.mp4");
-        let stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
-        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3);
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
+        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3).unwrap();
         drop(stream);
         assert!(!path.exists(), "finish 없이 버린 MP4는 지운다");
         // finish한 것은 그대로 남는다
-        let stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
-        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3);
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
+        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3).unwrap();
         let saved = stream.finish().unwrap();
-        assert!(saved.exists());
+        assert!(saved.path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2819,9 +2965,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("opencam_mux_{}", std::process::id()));
         // 1초짜리 영상 (10fps, 10장). 소리를 넣을 것이라 faststart는 끈다.
         let video = dir.join("v.mp4");
-        let stream = Mp4Stream::start(&video, 16, 16, 10, 80, false).unwrap();
+        let mut stream = Mp4Stream::start(&video, 16, 16, 10, 80, false).unwrap();
         for i in 0..10u8 {
-            stream.push(std::sync::Arc::new(vec![i * 20; 16 * 16 * 4]), 1);
+            stream.push(std::sync::Arc::new(vec![i * 20; 16 * 16 * 4]), 1).unwrap();
         }
         stream.finish().unwrap();
         assert!(!probe_audio(&video).0);
@@ -3966,12 +4112,12 @@ mod tests {
         let back = crate::import::load_video(&path, 0, info.duration_ms, 10.0, 16, 8, usize::MAX, &|_, _| {}).unwrap();
         assert_eq!(back.frames.len(), 4);
         // 바로 저장: 3장을 넣으면(앞 장은 2번) 4프레임짜리 MP4
-        let m = Mp4Stream::start(&dir.join("d.mp4"), 16, 8, 10, 90, true).unwrap();
-        m.push(std::sync::Arc::new(fr[0].rgba()), 2);
-        m.push(std::sync::Arc::new(fr[1].rgba()), 1);
-        m.push(std::sync::Arc::new(fr[2].rgba()), 1);
+        let mut m = Mp4Stream::start(&dir.join("d.mp4"), 16, 8, 10, 90, true).unwrap();
+        m.push(std::sync::Arc::new(fr[0].rgba()), 2).unwrap();
+        m.push(std::sync::Arc::new(fr[1].rgba()), 1).unwrap();
+        m.push(std::sync::Arc::new(fr[2].rgba()), 1).unwrap();
         let out = m.finish().unwrap();
-        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        assert!(std::fs::metadata(&out.path).unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2638,6 +2638,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "chrono",
+ "crossbeam-channel",
  "dirs 6.0.0",
  "fast_image_resize",
  "flate2",

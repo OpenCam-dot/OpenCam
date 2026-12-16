@@ -69,6 +69,10 @@ impl AudioFile {
     pub fn path(&self) -> &Path {
         self.temp.path()
     }
+
+    pub(crate) fn keep(mut self) -> PathBuf {
+        self.temp.keep()
+    }
 }
 
 /// 녹화가 돌기 시작한 시각(true)·멈춘 시각(false) 목록. 녹화 스레드가 넣고 소리 스레드가 꺼낸다.
@@ -596,6 +600,34 @@ unsafe fn capture_loop(shared: &Shared, temp: &RecordingTemp, ready: mpsc::Sende
     }
 }
 
+// 실제 장치 대신 보내는 쪽이 소리 파일을 쥐고 완료 시점을 정한다.
+#[cfg(test)]
+pub(crate) fn pending_capture() -> (AudioCapture, mpsc::Sender<Result<AudioFile>>, AudioFile) {
+    let shared =
+        Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
+    let (tx, done_rx) = mpsc::channel();
+    let temp = RecordingTemp::audio(&std::env::temp_dir().join("test.mp4")).unwrap();
+    let path = temp.path().to_owned();
+    (AudioCapture { shared, done_rx, path }, tx, AudioFile { temp, frames: 1, warning: None })
+}
+
+#[cfg(test)]
+impl AudioFile {
+    pub(crate) fn encode_tone(&mut self, frames: u64) -> Result<()> {
+        let mut encoder = crate::export::aac_encoder(&self.temp, 48_000)?;
+        let samples: Vec<_> = (0..frames)
+            .flat_map(|i| {
+                let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 8000.0) as i16;
+                [v, v].into_iter().flat_map(i16::to_le_bytes)
+            })
+            .collect();
+        encoder.stdin.take().unwrap().write_all(&samples)?;
+        anyhow::ensure!(encoder.wait()?.success());
+        self.frames = frames;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,16 +835,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!path.exists());
-    }
-
-    // 실제 장치 대신 보내는 쪽이 소리 파일을 쥐고 완료 시점을 정한다.
-    fn pending_capture() -> (AudioCapture, mpsc::Sender<Result<AudioFile>>, AudioFile) {
-        let shared =
-            Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
-        let (tx, done_rx) = mpsc::channel();
-        let temp = RecordingTemp::audio(&std::env::temp_dir().join("test.mp4")).unwrap();
-        let path = temp.path().to_owned();
-        (AudioCapture { shared, done_rx, path }, tx, AudioFile { temp, frames: 1, warning: None })
     }
 
     #[test]

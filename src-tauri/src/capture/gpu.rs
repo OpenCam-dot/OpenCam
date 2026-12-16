@@ -371,9 +371,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("opencam-공유실패-{}.mp4", std::process::id()));
         let failed = Mp4Stream::start_shared(&path, |_| anyhow::bail!("공유 핸들 복제 실패"));
         assert!(failed.is_err() && !path.exists());
-        let stream = Mp4Stream::start_with(&path, (64, 32), 60, 90, true, Encoder::Cpu, CaptureFormat::Rgb24)?;
-        stream.push(Arc::new(vec![32; 64 * 32 * 3]), 2);
-        assert_eq!(stream.finish()?, path);
+        let mut stream = Mp4Stream::start_with(&path, (64, 32), 60, 90, true, Encoder::Cpu, CaptureFormat::Rgb24)?;
+        stream.push(Arc::new(vec![32; 64 * 32 * 3]), 2)?;
+        assert_eq!(stream.finish()?.path, path);
         std::fs::remove_file(path)?;
         Ok(())
     }
@@ -459,9 +459,9 @@ mod tests {
                 expected.push(pixels);
             }
             stream.finish()?;
-            let reference = Mp4Stream::start_with(&a, size, 60, 90, true, Encoder::Nvidia, CaptureFormat::Rgb24)?;
+            let mut reference = Mp4Stream::start_with(&a, size, 60, 90, true, Encoder::Nvidia, CaptureFormat::Rgb24)?;
             for pixels in expected {
-                reference.push(pixels, 2);
+                reference.push(pixels, 2)?;
             }
             reference.finish()?;
             ensure!(decoded(&a, size)? == decoded(&b, size)?, "복원한 영상 차이 {w}×{h}");
