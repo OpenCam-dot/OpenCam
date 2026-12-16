@@ -8,15 +8,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MANIFEST: &str = "manifest.json";
 const TEMP_LIST: &str = "manifest.tmp";
 const CURRENT: &str = "current";
-/// 복구 목록에 남겨 두는 작업 수
-const KEEP: usize = 3;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -78,20 +76,29 @@ pub fn current(root: &Path) -> PathBuf {
     root.join(CURRENT)
 }
 
+#[cfg(test)]
+pub fn save(dir: &Path, frames: &[Frame], stop: &AtomicBool) -> Result<()> {
+    save_with_limit(dir, frames, 0, stop)
+}
+
 /// 프레임 목록을 dir에 저장한다. 픽셀 파일은 프레임 번호마다 한 번만 쓰고,
 /// 목록 파일은 다 쓴 뒤 바꿔치기해서 쓰다가 끊겨도 이전 목록이 남는다. 그다음 안 쓰는 픽셀 파일을 지운다.
 /// 쓰다 실패하면(디스크 가득 참 등) 이번에 새로 쓴 파일은 지운다. 이전 목록은 그 파일들을 쓰지 않는다.
 /// stop이 켜지면 프레임 사이에서 그만두고 오류를 돌려준다 (실패와 같이 정리한다).
-pub fn save(dir: &Path, frames: &[Frame], stop: &AtomicBool) -> Result<()> {
+pub fn save_with_limit(dir: &Path, frames: &[Frame], min_free: u64, stop: &AtomicBool) -> Result<()> {
     let previous = own_manifest(dir)?;
     let first = frames.first().context("자동 저장할 프레임이 없습니다")?;
     if frames.iter().any(|f| (f.width, f.height) != (first.width, first.height)) {
         bail!("프레임 크기가 달라 이전 자동 저장본을 유지합니다");
     }
     let fdir = dir.join("frames");
+    let pending = check_frames(&fdir, frames, previous, stop)?;
+    if !has_room(crate::storage::free_space(dir), pending.bytes, min_free) {
+        bail!("디스크 공간이 모자랍니다. 자동 저장 뒤에도 1GB는 남아야 합니다");
+    }
     std::fs::create_dir_all(&fdir)?;
     let mut written = vec![];
-    if let Err(e) = write_frames(dir, &fdir, frames, previous, stop, &mut written) {
+    if let Err(e) = write_frames(dir, &fdir, frames, pending, stop, &mut written) {
         for p in written {
             let _ = std::fs::remove_file(p);
         }
@@ -109,20 +116,60 @@ pub fn save(dir: &Path, frames: &[Frame], stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-/// 이번 저장에서 새로 쓸 양: 아직 dir에 없는 픽셀 파일 크기의 합 (같은 프레임 번호는 한 번만)
-fn pending_bytes(dir: &Path, frames: &[Frame]) -> u64 {
-    let fdir = dir.join("frames");
-    let mut seen = HashSet::new();
-    frames
-        .iter()
-        .filter(|f| seen.insert(f.pixels_id()) && !already_written(&fdir, f))
-        .map(|f| f.packed_bytes() as u64)
-        .sum()
+struct Pending<'a> {
+    bytes: u64,
+    pictures: Vec<&'a Frame>,
+    checksums: HashMap<u64, u32>,
+    previous: HashSet<u64>,
 }
 
-fn already_written(dir: &Path, f: &Frame) -> bool {
-    let path = dir.join(format!("{}.lz4", frame_stem(session(), f.pixels_id())));
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == f.packed_bytes() as u64)
+/// 크기와 수정 시각이 같아도 내용이 다를 수 있다. 큰 그림도 작은 조각으로 나눠 비교한다.
+fn matches_picture(path: &Path, packed: &[u8], buf: &mut [u8], stop: &AtomicBool) -> Result<bool> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if file.metadata()?.len() != packed.len() as u64 {
+        return Ok(false);
+    }
+    for part in packed.chunks(buf.len()) {
+        check_stop(stop)?;
+        let chunk = &mut buf[..part.len()];
+        file.read_exact(chunk)?;
+        if chunk != part {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// 중복된 그림은 한 번만 확인하고, 손상된 그림을 고칠 때 필요한 임시 공간도 포함한다.
+fn check_frames<'a>(
+    fdir: &Path,
+    frames: &'a [Frame],
+    previous: Option<Manifest>,
+    stop: &AtomicBool,
+) -> Result<Pending<'a>> {
+    let previous = previous.into_iter().flat_map(|m| m.frames).map(|e| e.file).collect();
+    let mut pending = Pending { bytes: 0, pictures: Vec::new(), checksums: HashMap::new(), previous };
+    let mut buf = vec![0; 64 * 1024];
+    for f in frames {
+        check_stop(stop)?;
+        let id = f.pixels_id();
+        if pending.checksums.contains_key(&id) {
+            continue;
+        }
+        pending.checksums.insert(id, crc32fast::hash(f.packed()));
+        let path = fdir.join(format!("{}.lz4", frame_stem(session(), id)));
+        if !matches_picture(&path, f.packed(), &mut buf, stop)
+            .with_context(|| format!("자동 저장한 그림을 확인하지 못했습니다 ({id})"))?
+        {
+            pending.bytes = pending.bytes.saturating_add(f.packed_bytes() as u64);
+            pending.pictures.push(f);
+        }
+    }
+    Ok(pending)
 }
 
 /// 남은 공간 free에 pending만큼 쓰고도 min_free가 남는가. 남은 공간을 모르면 쓴다.
@@ -130,45 +177,26 @@ fn has_room(free: Option<u64>, pending: u64, min_free: u64) -> bool {
     free.is_none_or(|f| f >= pending.saturating_add(min_free))
 }
 
-/// dir에 frames를 저장하고도 디스크 공간이 min_free 넘게 남는가
-pub fn room_for(dir: &Path, frames: &[Frame], min_free: u64) -> bool {
-    has_room(crate::storage::free_space(dir), pending_bytes(dir, frames), min_free)
-}
-
-/// 새 픽셀 파일과 목록 파일을 쓴다. 새로 쓴(또는 쓰다 만) 파일 경로는 written에 모은다.
+/// 이전 목록이 사용하는 그림을 복원했다면 다음 파일을 쓰다 실패하더라도 그대로 둔다.
 fn write_frames(
     dir: &Path,
     fdir: &Path,
     frames: &[Frame],
-    previous: Option<Manifest>,
+    pending: Pending<'_>,
     stop: &AtomicBool,
     written: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    // 같은 그림을 함께 쓰는 프레임은 파일 하나만 쓴다. 프레임마다 쓰면 빈 영상(36,000장이 그림 하나)이나
-    // 복제한 프레임이 파일 수만 개가 됐다.
-    // 같은 실행 안에서 같은 픽셀 번호의 내용은 바뀌지 않는다. 시간만 편집하면 다시 계산하지 않는다.
-    let mut checksums: HashMap<_, _> =
-        previous.into_iter().flat_map(|m| m.frames).filter_map(|e| e.crc32.map(|sum| (e.file, sum))).collect();
-    let mut seen = HashSet::new();
-    for f in frames {
-        if stop.load(Ordering::SeqCst) {
-            bail!("자동 저장을 멈췄습니다");
-        }
-        if !seen.insert(f.pixels_id()) {
-            continue;
-        }
-        checksums.entry(f.pixels_id()).or_insert_with(|| crc32fast::hash(f.packed()));
+    let Pending { pictures, checksums, previous, .. } = pending;
+    for f in pictures {
+        check_stop(stop)?;
         let stem = frame_stem(session(), f.pixels_id());
         let path = fdir.join(format!("{stem}.lz4"));
-        if !already_written(fdir, f) {
-            let new_file = !path.try_exists()?;
-            let tmp = fdir.join(format!("{stem}.tmp"));
-            written.push(tmp.clone());
-            std::fs::write(&tmp, f.packed())?;
-            std::fs::rename(&tmp, &path)?;
-            if new_file {
-                written.push(path);
-            }
+        let tmp = fdir.join(format!("{stem}.tmp"));
+        written.push(tmp.clone());
+        fs::write(&tmp, f.packed())?;
+        fs::rename(&tmp, &path)?;
+        if !previous.contains(&f.pixels_id()) {
+            written.push(path);
         }
     }
     let m = Manifest {
@@ -383,31 +411,6 @@ fn recover_manifest(dir: &Path, stop: &AtomicBool) -> Result<Manifest> {
     }
 }
 
-/// 최근 세 작업을 실제로 열 수 있을 때만 그보다 오래된 작업을 정리한다.
-/// 그림은 한 장씩 풀어 검사해 여러 녹화를 한꺼번에 메모리에 올리지 않는다.
-pub fn prune(root: &Path, stop: &AtomicBool) -> Result<bool> {
-    let entries = list(root);
-    // 이동하지 못한 원본과 복사본이 공존할 때는 정리를 미룬다.
-    if entries.len() <= KEEP || holds_leftover(&current(root)) {
-        return Ok(false);
-    }
-    let mut recent = Vec::new();
-    for item in &entries[..KEEP] {
-        let dir = entry_dir(root, &item.id)?;
-        let m = read_manifest(&dir)?;
-        if recent.contains(&m) {
-            bail!("중복된 복구본이 있어 이전 작업을 그대로 보관합니다");
-        }
-        check_pictures(&dir, &m, stop)?;
-        recent.push(m);
-    }
-    for old in &entries[KEEP..] {
-        check_stop(stop)?;
-        retire(&entry_dir(root, &old.id)?)?;
-    }
-    Ok(true)
-}
-
 fn check_stop(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::SeqCst) {
         return Err(std::io::Error::from(ErrorKind::Interrupted).into());
@@ -606,6 +609,10 @@ mod tests {
         dir.join("frames").join(format!("{}.lz4", frame_stem(session(), f.pixels_id())))
     }
 
+    fn pending_bytes(dir: &Path, frames: &[Frame]) -> u64 {
+        check_frames(&dir.join("frames"), frames, own_manifest(dir).unwrap(), &GO).unwrap().bytes
+    }
+
     #[test]
     fn frames_sharing_a_picture_use_one_file_and_load_shared() {
         let root = temp_root("shared");
@@ -656,19 +663,18 @@ mod tests {
     }
 
     #[test]
-    fn leftover_becomes_entry_and_old_ones_are_pruned() {
+    fn leftover_entries_stay_until_the_user_discards_one() {
         let root = temp_root("leftover");
         // 비정상 종료로 남은 작업 5개
         for i in 0..5 {
             let cur = current(&root);
             save(&cur, &[frame(i, 100), frame(i + 1, 50)], &GO).unwrap();
             adopt_leftover(&root).unwrap();
-            prune(&root, &GO).unwrap();
             assert!(!cur.exists());
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let entries = list(&root);
-        assert_eq!(entries.len(), KEEP);
+        assert_eq!(entries.len(), 5);
         assert_eq!((entries[0].frames, entries[0].total_ms, entries[0].width), (2, 150, 2));
         assert!(entries.windows(2).all(|w| w[0].saved_at >= w[1].saved_at));
         let dir = entry_dir(&root, &entries[0].id).unwrap();
@@ -678,7 +684,10 @@ mod tests {
         std::fs::create_dir_all(current(&root)).unwrap();
         adopt_leftover(&root).unwrap();
         assert!(!current(&root).exists());
-        assert_eq!(list(&root).len(), KEEP);
+        assert_eq!(list(&root).len(), 5);
+        discard(&root, &entries[2].id).unwrap();
+        let left: Vec<_> = list(&root).iter().map(|e| load(&root.join(&e.id)).unwrap()[0].rgba()[0]).collect();
+        assert_eq!(left, [4, 3, 1, 0]);
         clear(&root);
     }
 
@@ -900,7 +909,6 @@ mod tests {
                 let readable = manifest != Some(0) && picture % 2 == 0;
                 for _ in 0..4 {
                     let _ = retry_leftover(&root, &GO);
-                    prune(&root, &GO).unwrap();
                     assert_eq!(colors(&root), if readable { vec![120, 80, 40] } else { vec![80, 40] });
                     let _ = clear_current(&cur);
                 }
@@ -913,7 +921,6 @@ mod tests {
                 }
                 drop((a, b));
                 retry_leftover(&root, &GO).unwrap();
-                prune(&root, &GO).unwrap();
                 assert_eq!(colors(&root), [120, 80, 40]);
                 assert!(!cur.exists());
                 save(&cur, &[frame(3, 10)], &GO).unwrap();
@@ -926,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_list_is_kept_outside_the_next_jobs_and_the_retention_limit() {
+    fn broken_list_is_kept_separate_from_all_later_jobs() {
         for variant in 0..6 {
             let root = temp_root("bad_list");
             let cur = current(&root);
@@ -953,9 +960,8 @@ mod tests {
             for i in 1..=5 {
                 leave_work(&root, i);
                 retry_leftover(&root, &GO).unwrap();
-                prune(&root, &GO).unwrap();
             }
-            assert_eq!(colors(&root), [5, 4, 3]);
+            assert_eq!(colors(&root), [5, 4, 3, 2, 1]);
             assert_eq!(fs::read(kept.join("frames").join(paths[0].file_name().unwrap())).unwrap(), original);
             assert!(entry_dir(&root, kept.file_name().unwrap().to_str().unwrap()).is_err());
             clear(&root);
@@ -965,7 +971,7 @@ mod tests {
     #[test]
     fn an_incomplete_or_locked_backup_never_pushes_out_a_working_one() {
         use std::os::windows::fs::OpenOptionsExt;
-        let root = temp_root("prune");
+        let root = temp_root("keep_all");
         for color in [1, 2, 3, 4] {
             leave_work(&root, color);
             adopt_leftover(&root).unwrap();
@@ -974,18 +980,20 @@ mod tests {
         let file = fs::read_dir(newest.join("frames")).unwrap().next().unwrap().unwrap().path();
         let good = fs::read(&file).unwrap();
         let lock = fs::File::options().read(true).share_mode(0).open(&file).unwrap();
-        assert!(prune(&root, &GO).is_err());
+        assert!(load(&newest).is_err());
+        leave_work(&root, 5);
+        adopt_leftover(&root).unwrap();
         drop(lock);
         fs::write(&file, b"broken").unwrap();
-        assert!(prune(&root, &GO).is_err());
+        assert!(load(&newest).is_err());
+        leave_work(&root, 6);
+        adopt_leftover(&root).unwrap();
         fs::remove_file(&file).unwrap();
-        assert!(prune(&root, &GO).is_err());
+        assert!(load(&newest).is_err());
+        leave_work(&root, 7);
+        adopt_leftover(&root).unwrap();
         fs::write(&file, good).unwrap();
-        assert_eq!(colors(&root), [4, 3, 2, 1]);
-        assert!(prune(&root, &AtomicBool::new(true)).is_err());
-        assert_eq!(colors(&root), [4, 3, 2, 1]);
-        prune(&root, &GO).unwrap();
-        assert_eq!(colors(&root), [4, 3, 2]);
+        assert_eq!(colors(&root), [7, 6, 5, 4, 3, 2, 1]);
         clear(&root);
     }
 
@@ -1020,8 +1028,21 @@ mod tests {
         assert_eq!(old.packed_bytes(), other.packed_bytes());
         save(&cur, &[old.clone(), old.duplicate()], &GO).unwrap();
         let file = file_of(&cur, &old);
+        let stamp = file.metadata().unwrap().modified().unwrap();
         fs::write(&file, other.packed()).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
         assert!(load(&cur).is_err() && first_frame(&cur).is_err());
+        // 크기·시각을 유지한 채 내용만 바꿨다. 한 장의 시간을 바꾸고 새 그림을 추가한다.
+        let next = [old.with_delay(250), old.duplicate(), other];
+        assert_eq!(pending_bytes(&cur, &next), 2 * old.packed_bytes() as u64);
+        assert!(save_with_limit(&cur, &next, u64::MAX, &GO).is_err());
+        assert_eq!(read_manifest(&cur).unwrap().frames.len(), 2);
+        save(&cur, &next, &GO).unwrap();
+        let back = load(&cur).unwrap();
+        assert_eq!(back.iter().map(|f| (f.rgba()[0], f.delay_ms)).collect::<Vec<_>>(), [(10, 250), (10, 100), (42, 100)]);
+        assert_eq!(back[0].packed_key(), back[1].packed_key());
+        assert_eq!(first_frame(&cur).unwrap().rgba(), old.rgba());
+        assert_eq!(pending_bytes(&cur, &next), 0);
         // 0바이트나 길이가 다른 파일은 다음 편집에서 다시 쓴다.
         fs::write(&file, b"").unwrap();
         assert_eq!(pending_bytes(&cur, std::slice::from_ref(&old)), old.packed_bytes() as u64);
@@ -1029,6 +1050,67 @@ mod tests {
         let back = load(&cur).unwrap();
         assert_eq!(back[0].rgba()[0], 10);
         assert_eq!(back[0].delay_ms, 60);
+        clear(&root);
+    }
+
+    #[test]
+    fn locked_corruption_retries_and_failed_commit_keeps_repaired_pictures() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root("repair");
+        let cur = current(&root);
+        let a = frame(10, 100);
+        let b = frame(12, 120);
+        let new = frame(55, 50);
+        save(&cur, &[a.clone(), b.clone()], &GO).unwrap();
+        let first = file_of(&cur, &a);
+        let mut changed = a.packed().to_vec();
+        changed[5] ^= 32;
+        fs::write(&first, changed).unwrap();
+        fs::remove_file(file_of(&cur, &b)).unwrap();
+        let next = [a.with_delay(250), b.clone(), new.clone()];
+        let lock = |path: &Path, mode| fs::File::options().read(true).share_mode(mode).open(path).unwrap();
+        for share in [0, 1] {
+            let _blocked = lock(&first, share);
+            assert!(save(&cur, &next, &GO).is_err());
+            assert_eq!(read_manifest(&cur).unwrap().frames[0].delay_ms, 100);
+            assert!(!file_of(&cur, &new).exists());
+        }
+        let blocked = lock(&cur.join(MANIFEST), 1);
+        assert!(save(&cur, &next, &GO).is_err());
+        drop(blocked);
+        assert!(!file_of(&cur, &new).exists());
+        assert_eq!(load(&cur).unwrap().iter().map(|f| f.delay_ms).collect::<Vec<_>>(), [100, 120]);
+        save(&cur, &next, &GO).unwrap();
+        adopt_leftover(&root).unwrap();
+        let back = load(&root.join(&list(&root)[0].id)).unwrap();
+        assert_eq!(back.iter().map(|f| f.rgba()[0]).collect::<Vec<_>>(), [10, 12, 55]);
+        assert_eq!(back[0].delay_ms, 250);
+        clear(&root);
+    }
+
+    #[test]
+    fn last_byte_of_large_picture_is_checked_and_unchanged_file_is_not_rewritten() {
+        let root = temp_root("large");
+        let cur = current(&root);
+        let mut x = 1u32;
+        let pixels: Vec<u8> = (0..256 * 256 * 4)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let f = Frame::from_rgba(256, 256, &pixels, 100);
+        let file = file_of(&cur, &f);
+        assert!(f.packed_bytes() > 64 * 1024);
+        save(&cur, std::slice::from_ref(&f), &GO).unwrap();
+        let mut data = f.packed().to_vec();
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(&file, data).unwrap();
+        save(&cur, &[f.with_delay(200)], &GO).unwrap();
+        assert_eq!(load(&cur).unwrap()[0].rgba(), pixels);
+        let before = crate::export::media_version_at(&file).unwrap();
+        save(&cur, &[f.with_delay(300)], &GO).unwrap();
+        assert_eq!(crate::export::media_version_at(&file).unwrap(), before);
         clear(&root);
     }
 

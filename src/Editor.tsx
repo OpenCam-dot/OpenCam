@@ -1270,6 +1270,7 @@ export default function Editor() {
         <ManageDialog
           settings={settings}
           onClose={closeDialog}
+          onDeleteConfirmed={() => setSaveUncertain(true)}
           onEdit={(path) => {
             if (blockWhileAppending()) return;
             // 다른 작업(저장·편집)이 도는 중에 새 파일을 열면 두 작업이 겹친다

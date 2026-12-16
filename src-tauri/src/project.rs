@@ -36,6 +36,10 @@ pub struct Project {
     pub dirty: bool,
     /// 프레임 목록이 바뀔 때마다 늘어나는 번호 (작업 자동 저장이 바뀐 것을 알아챈다)
     pub revision: u64,
+    /// 복구 직후에는 목록에 원본이 있으므로 첫 편집 전까지 따로 복사하지 않는다.
+    restored_revision: Option<u64>,
+    /// 마지막으로 저장하거나 불러온 파일들. 파일 이름을 바꿔도 같은 파일인지 확인한다.
+    saved_versions: std::collections::HashSet<String>,
     /// 새로 열기·녹화·비우기로 작업 전체가 바뀔 때만 늘어나는 번호
     pub generation: u64,
     /// 영상 요약용 "앞 프레임과 얼마나 다른가" 점수. 프레임 id 목록이 같을 때만 다시 쓴다.
@@ -121,7 +125,37 @@ impl Project {
         self.undo.clear();
         self.redo.clear();
         self.dirty = false;
+        self.restored_revision = None;
+        self.saved_versions.clear();
         self.revision += 1;
+    }
+
+    pub fn mark_saved(&mut self, revision: u64, versions: impl IntoIterator<Item = String>) {
+        if self.revision == revision {
+            self.saved_versions = versions.into_iter().filter(|v| !v.is_empty()).collect();
+            self.dirty = false;
+        }
+    }
+
+    pub fn is_saved_file(&self, version: &str) -> bool {
+        self.saved_versions.contains(version)
+    }
+
+    /// 삭제를 확인한 뒤 원본이 바뀌어 삭제가 실패해도 편집본은 보호한다.
+    pub fn deleting_file(&mut self, version: &str) {
+        if self.is_saved_file(version) {
+            self.dirty = true;
+        }
+    }
+
+    pub fn load_recovered(&mut self, frames: Vec<Frame>) {
+        self.load(frames);
+        self.dirty = true;
+        self.restored_revision = Some(self.revision);
+    }
+
+    pub fn frames_for_autosave(&self) -> &[Frame] {
+        if self.restored_revision == Some(self.revision) { &[] } else { &self.frames }
     }
 
     pub fn infos(&self) -> Vec<FrameInfo> {

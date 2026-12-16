@@ -6,6 +6,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { confirmAsk } from "./ask";
 import { api, errText, formatMs, RecoveryEntry } from "./api";
 
+// 복구본이 많이 쌓여도 처음부터 모든 그림을 한꺼번에 읽지 않는다.
+const PAGE_SIZE = 3;
+
 /** 저장 시각을 "오늘 오후 3:12"·"어제 오후 3:12"·"10월 28일 오후 3:12"로 */
 function when(ms: number): string {
   const d = new Date(ms);
@@ -43,12 +46,13 @@ export default function RecoveryList({
   onOpen,
   onError,
 }: {
-  /** 다른 작업(복구 포함)을 처리 중이면 버튼을 막는다. 복구를 겹쳐 누르면 복구본이 둘 다 지워진다. */
+  /** 다른 작업을 처리하는 중에는 복구와 버리기를 막는다. */
   busy: boolean;
   onOpen: (id: string) => void;
   onError: (m: string) => void;
 }) {
   const [items, setItems] = useState<RecoveryEntry[]>([]);
+  const [limit, setLimit] = useState(PAGE_SIZE);
   const request = useRef(0);
   const [discarding, setDiscarding] = useState(false);
   const refresh = useCallback(() => {
@@ -87,7 +91,8 @@ export default function RecoveryList({
   return (
     <section className="rec-list">
       <h3>저장하지 못하고 꺼진 작업</h3>
-      {items.map((e) => (
+      <p className="hint">복구한 뒤에도 남아 있습니다. 필요 없는 작업은 직접 버려 주세요.</p>
+      {items.slice(0, limit).map((e) => (
         <div className="rec-item" key={e.id}>
           <Thumb id={e.id} />
           <div className="rec-info">
@@ -105,6 +110,11 @@ export default function RecoveryList({
           </button>
         </div>
       ))}
+      {items.length > limit && (
+        <button disabled={busy || discarding} onClick={() => setLimit((n) => n + PAGE_SIZE)}>
+          이전 작업 더 보기 ({items.length - limit}개 남음)
+        </button>
+      )}
     </section>
   );
 }

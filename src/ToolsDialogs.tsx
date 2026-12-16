@@ -321,11 +321,14 @@ export function ManageDialog({
   settings,
   onClose,
   onEdit,
+  onDeleteConfirmed,
 }: {
   settings: Settings;
   onClose: () => void;
   onEdit: (path: string) => void;
+  onDeleteConfirmed: () => void;
 }) {
+  const [deleting, setDeleting] = useState(false);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "date", desc: true });
   const [sel, setSel] = useState<string | null>(null);
@@ -373,7 +376,7 @@ export function ManageDialog({
   };
 
   return (
-    <Modal title="파일 관리" onClose={onClose} onOk={onClose} okText="닫기" hideCancel wide>
+    <Modal title="파일 관리" onClose={onClose} onOk={onClose} okText="닫기" okDisabled={deleting} cancelOnly={deleting} hideCancel wide>
       <p className="hint">
         저장 폴더: {settings.outputDir} · {files.length}개
       </p>
@@ -393,7 +396,7 @@ export function ManageDialog({
                   key={f.path}
                   className={f.path === sel ? "sel" : ""}
                   onClick={() => setSel(f.path)}
-                  onDoubleClick={() => onEdit(f.path)}
+                  onDoubleClick={() => !deleting && onEdit(f.path)}
                 >
                   <td>{f.name}</td>
                   <td className="num">{formatBytes(f.size)}</td>
@@ -419,11 +422,11 @@ export function ManageDialog({
         </div>
       </div>
       <div className="row">
-        <button className="primary" disabled={!cur} onClick={() => cur && onEdit(cur.path)} title="더블클릭해도 됩니다">
+        <button className="primary" disabled={!cur || deleting} onClick={() => cur && onEdit(cur.path)} title="더블클릭해도 됩니다">
           파일 편집하기
         </button>
         <button
-          disabled={!cur}
+          disabled={!cur || deleting}
           onClick={() =>
             act(async () => {
               if (!cur) return;
@@ -438,7 +441,7 @@ export function ManageDialog({
           파일 이름 변경하기
         </button>
         <button
-          disabled={!cur}
+          disabled={!cur || deleting}
           onClick={() =>
             act(async () => {
               if (
@@ -446,9 +449,15 @@ export function ManageDialog({
                 !(await confirmAsk(`${cur.name} 파일을 삭제할까요?${settings.deleteToRecycleBin ? " (휴지통으로)" : ""}`, "삭제"))
               )
                 return;
-              await api.deleteFile(cur.path, cur.version);
-              setSel(null);
-              await reload();
+              if (cur.inProject) onDeleteConfirmed();
+              setDeleting(true);
+              try {
+                await api.deleteFile(cur.path, cur.version);
+                setSel(null);
+                await reload();
+              } finally {
+                setDeleting(false);
+              }
             })
           }
         >
@@ -456,7 +465,7 @@ export function ManageDialog({
         </button>
         <span className="grow" />
         <button onClick={() => act(async () => api.revealFile(cur ? cur.path : settings.outputDir))}>현재 폴더 열기</button>
-        <button onClick={() => act(reload)}>새로 고침</button>
+        <button disabled={deleting} onClick={() => act(reload)}>새로 고침</button>
       </div>
       {error && <p className="error">{error}</p>}
     </Modal>

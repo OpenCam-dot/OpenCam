@@ -316,6 +316,7 @@ export interface FileEntry {
   name: string;
   path: string;
   version: string | null;
+  inProject: boolean;
   size: number;
   modifiedMs: number;
 }

@@ -54,6 +54,37 @@ test("첫 파일이 교체·삭제돼도 편집본을 지키고 삭제 요청을
   }
 });
 
+test("파일 관리에서 현재 작업의 파일 삭제를 확인해야 편집본을 보호한다", async () => {
+  const dialog = ts.createSourceFile(
+    "ToolsDialogs.tsx", readFileSync(new URL("../src/ToolsDialogs.tsx", import.meta.url), "utf8"),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX,
+  );
+  const [remove] = findAll(dialog, (node) => ts.isArrowFunction(node) && ts.isBlock(node.body) &&
+    findAll(node, (n) => ts.isCallExpression(n) && n.expression.getText(dialog) === "api.deleteFile").length > 0);
+  const run = new Function("api", "cur", "settings", "confirmAsk", "onDeleteConfirmed", "setDeleting", "setSel",
+    "reload", `return (${remove.getText(dialog)})();`);
+  const [manage] = findAll(source, (node) => ts.isJsxSelfClosingElement(node) && node.tagName.getText(source) === "ManageDialog");
+  const guard = manage.attributes.properties.find((attr) => attr.name.getText(source) === "onDeleteConfirmed");
+  const confirmDelete = new Function("setSaveUncertain", `return (${guard.initializer.expression.getText(source)})();`);
+  for (const inProject of [true, false]) {
+    for (const confirm of [true, false]) {
+      const cur = { name: "그림.png", path: "그림.png", version: "현재 상태", inProject };
+      const steps = [];
+      const api = { async deleteFile(path, version) {
+        assert.deepEqual([path, version], [cur.path, cur.version]);
+        steps.push("삭제");
+        throw new Error("잠김");
+      } };
+      const action = run(api, cur, {}, async () => confirm,
+        () => confirmDelete((v) => { assert.equal(v, true); steps.push("보호"); }),
+        (v) => steps.push(v), () => assert.fail("선택 해제"), () => assert.fail("목록 갱신"));
+      if (confirm) await assert.rejects(action, /잠김/);
+      else await action;
+      assert.deepEqual(steps, confirm ? [...(inProject ? ["보호"] : []), true, "삭제", false] : []);
+    }
+  }
+});
+
 test("저장한 PNG 일부만 삭제되면 남은 파일 번호와 버리기 확인을 유지한다", async () => {
   const run = savedFileDelete();
   let done = { paths: ["1.png", "2.png", "3.png"], versions: { "1.png": "a", "2.png": "b", "3.png": "c" } };

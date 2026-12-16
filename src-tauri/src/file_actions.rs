@@ -62,8 +62,43 @@ pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{list_files, rename_file};
+    use crate::{read_media_files, rename_file};
     use std::fs;
+
+    #[test]
+    fn deleting_a_renamed_part_of_the_current_save_marks_the_project_unsaved() {
+        let dir = std::env::temp_dir().join(format!("opencam_저장본_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut p = crate::project::Project::default();
+        p.load(vec![crate::frame::Frame::from_rgba(1, 1, &[1, 2, 3, 255], 100)]);
+        let versions = ["첫 장.png", "둘째 장.png", "다른 작업.png"].map(|name| {
+            let path = dir.join(name);
+            fs::write(&path, b"same").unwrap();
+            export::media_version_at(&path).unwrap()
+        });
+        let revision = p.revision;
+        p.mark_saved(revision, versions[..2].iter().cloned());
+        p.deleting_file(&versions[2]);
+        assert!(!p.dirty);
+        let src = dir.join("둘째 장.png");
+        let dest = dir.join("새 이름.png");
+        rename(&src, &dest, &versions[1]).unwrap();
+        let files = read_media_files(dir.to_string_lossy().into()).unwrap();
+        let token = files.iter().find(|e| e.name == "새 이름.png").unwrap().version.as_deref().unwrap();
+        assert!(p.is_saved_file(token));
+        p.deleting_file(token);
+        delete(&dest, token, false, |_| unreachable!()).unwrap();
+        assert!(p.dirty && !dest.exists());
+        p.mark_saved(revision, [versions[2].clone()]);
+        p.deleting_file(&versions[0]);
+        assert!(!p.dirty);
+        p.set_delay(&[0], 150);
+        p.mark_saved(revision, [versions[0].clone()]);
+        assert!(p.dirty && !p.is_saved_file(&versions[0]));
+        p.load(vec![]);
+        assert!(!p.is_saved_file(&versions[2]));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rename_never_replaces_a_distinct_name_with_the_same_lowercase() {
@@ -104,7 +139,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("목록.png");
         fs::write(&path, b"aaa").unwrap();
-        let entry = list_files(dir.to_string_lossy().into()).unwrap().pop().unwrap();
+        let entry = read_media_files(dir.to_string_lossy().into()).unwrap().pop().unwrap();
         let token = entry.version.unwrap();
         let time = fs::metadata(&path).unwrap().modified().unwrap();
         let old = dir.join("원본.png");
