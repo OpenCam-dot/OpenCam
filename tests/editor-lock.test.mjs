@@ -31,15 +31,31 @@ function calls(node, name) {
   return findAll(node, (item) => ts.isCallExpression(item) && item.expression.getText(source) === name);
 }
 
-test("저장한 PNG 일부만 삭제되면 남은 파일 번호와 버리기 확인을 유지한다", async () => {
+function savedFileDelete() {
   const dialog = ts.createSourceFile(
     "SaveDialog.tsx", readFileSync(new URL("../src/SaveDialog.tsx", import.meta.url), "utf8"),
     ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX,
   );
   const [remove] = findAll(dialog, (node) => ts.isArrowFunction(node) &&
     findAll(node, (n) => ts.isCallExpression(n) && n.expression.getText(dialog) === "api.deleteFile").length > 0);
-  const run = new Function("api", "done", "confirmAsk", "setDeleting", "onDeleted", "onClose", "setDone",
+  return new Function("api", "done", "confirmAsk", "setDeleting", "onDeleteConfirmed", "onClose", "setDone",
     "setError", "errText", `return (${remove.getText(dialog)})();`);
+}
+
+test("첫 파일이 교체·삭제돼도 편집본을 지키고 삭제 요청을 취소한 경우는 그대로 둔다", async () => {
+  const run = savedFileDelete();
+  for (const confirm of [false, true]) {
+    const done = { paths: ["a.gif"], versions: { "a.gif": "원본" } };
+    const steps = [];
+    const api = { async deleteFile() { steps.push("삭제"); throw "바뀐 파일"; } };
+    await run(api, done, async () => confirm, () => {}, () => steps.push("보호"),
+      () => assert.fail("저장 창이 닫힘"), () => assert.fail("파일 목록 변경"), (msg) => steps.push(msg), String);
+    assert.deepEqual(steps, confirm ? ["보호", "삭제", "바뀐 파일"] : []);
+  }
+});
+
+test("저장한 PNG 일부만 삭제되면 남은 파일 번호와 버리기 확인을 유지한다", async () => {
+  const run = savedFileDelete();
   let done = { paths: ["1.png", "2.png", "3.png"], versions: { "1.png": "a", "2.png": "b", "3.png": "c" } };
   const sent = [];
   const api = { async deleteFile(path, version) {

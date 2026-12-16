@@ -794,7 +794,9 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
         state.recovery_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut stopped = state.recovery_io.lock();
         *stopped = true;
-        recovery::clear_current(&recovery::current(&recovery::root()));
+        if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
+            eprintln!("잠긴 복구 자료를 그대로 두었습니다: {e:#}");
+        }
     }
     app.exit(0);
 }
@@ -807,7 +809,9 @@ fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     state.project.lock().load(vec![]);
     {
         let _io = state.recovery_io.lock();
-        recovery::clear_current(&recovery::current(&recovery::root()));
+        if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
+            let _ = app.emit("notice", format!("잠긴 복구 자료를 그대로 두었습니다. {e:#}"));
+        }
         state.recovery_stop.store(false, Ordering::SeqCst);
     }
     if let Some(m) = app.get_webview_window("main") {
@@ -2100,69 +2104,130 @@ fn autosave_due(saved: Option<(u64, bool)>, key: (u64, bool), still: std::time::
     saved != Some(key) && still >= std::time::Duration::from_secs(3)
 }
 
+/// 실패한 판은 저장 완료로 치지 않는다. 쓰기 실패가 반복돼도 매초 큰 파일을 다시 쓰지 않는다.
+#[derive(Default)]
+struct Autosave {
+    saved: Option<(u64, bool)>,
+    failed: Option<((u64, bool), std::time::Instant)>,
+}
+
+impl Autosave {
+    fn due(&self, key: (u64, bool), still: std::time::Duration, now: std::time::Instant) -> bool {
+        autosave_due(self.saved, key, still)
+            && !self
+                .failed
+                .is_some_and(|(last, at)| last == key && now.duration_since(at) < std::time::Duration::from_secs(5))
+    }
+
+    fn finish(&mut self, key: (u64, bool), success: bool, now: std::time::Instant) {
+        self.saved = success.then_some(key);
+        self.failed = (!success).then_some((key, now));
+    }
+}
+
+fn save_work(
+    dir: &Path,
+    frames: &[frame::Frame],
+    enabled: bool,
+    min_free: u64,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    if recovery::holds_leftover(dir) {
+        anyhow::bail!("지난 작업이 아직 잠겨 있습니다. 잠금이 풀리면 다시 자동 저장합니다");
+    }
+    if frames.is_empty() || !enabled {
+        return recovery::clear_current(dir);
+    }
+    if !recovery::room_for(dir, frames, min_free) {
+        anyhow::bail!("디스크 공간이 모자랍니다. 자동 저장 뒤에도 1GB는 남아야 합니다");
+    }
+    recovery::save(dir, frames, stop)
+}
+
+fn damaged_notice(path: &Path) -> String {
+    format!("복구 목록이 손상되거나 없어 이전 자료를 따로 보관했습니다. 보관 위치 {}", path.display())
+}
+
 /// 프레임 목록이 바뀌고 3초 동안 더 바뀌지 않으면 자동 저장한다
 fn autosave_loop(app: AppHandle) {
+    use std::time::{Duration, Instant};
+
     let state = app.state::<AppState>();
-    let dir = recovery::current(&recovery::root());
-    let mut saved = None; // 마지막으로 저장(또는 비움)한 (판, 설정)
-    let mut seen = (0u64, std::time::Instant::now()); // 마지막으로 본 판과 처음 본 시각
-    let mut warned = false;
+    let root = recovery::root();
+    let dir = recovery::current(&root);
+    let mut schedule = Autosave::default();
+    let mut seen = (0u64, Instant::now());
+    let mut warned = None;
+    // 복구본이 네 개 이상이면 그림을 확인하는 데 시간이 걸릴 수 있다. 시작 화면을 막지 않는다.
+    {
+        let stopped = state.recovery_io.lock();
+        if !*stopped {
+            match recovery::prune(&root, &state.recovery_stop) {
+                Ok(true) => {
+                    let _ = app.emit("recovery-changed", ());
+                }
+                Err(e) => eprintln!("오래된 복구본 정리 보류: {e:#}"),
+                Ok(false) => {}
+            }
+        }
+    }
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
+        if state.recovery_stop.load(Ordering::SeqCst) && *state.recovery_io.lock() {
+            return;
+        }
         let rev = state.project.lock().revision;
         if rev != seen.0 {
-            seen = (rev, std::time::Instant::now());
+            seen = (rev, Instant::now());
             continue;
         }
-        if !autosave_due(saved, (rev, state.settings.lock().auto_recovery), seen.1.elapsed()) {
+        let key = (rev, state.settings.lock().auto_recovery);
+        if !schedule.due(key, seen.1.elapsed(), Instant::now()) {
             continue;
         }
         let stopped = state.recovery_io.lock();
         if *stopped {
             return;
         }
-        let (rev, frames) = {
-            let p = state.project.lock();
-            (p.revision, p.frames.clone())
-        };
-        let enabled = state.settings.lock().auto_recovery;
-        // 켤 때 복구 목록으로 옮기지 못한 지난 작업이 아직 여기 있으면(디스크 가득 참 등) 다시 옮겨 보고,
-        // 그래도 안 되면 건드리지 않는다. 그냥 두면 여기서 지우거나 덮어써서 복구할 작업이 사라졌다.
-        if recovery::holds_leftover(&dir) {
-            recovery::adopt_leftover(&recovery::root());
-        }
-        if recovery::holds_leftover(&dir) {
-            if !warned {
-                warned = true;
-                let msg = "지난번에 남은 작업을 복구 목록으로 옮기지 못해 작업 자동 저장을 멈췄습니다 (디스크 공간을 확인해 주세요)";
-                let _ = app.emit("notice", msg.to_string());
+        let result = (|| -> anyhow::Result<bool> {
+            if recovery::holds_leftover(&dir) {
+                match recovery::retry_leftover(&root, &state.recovery_stop)? {
+                    recovery::Adoption::Added => {
+                        if let Err(e) = recovery::prune(&root, &state.recovery_stop) {
+                            eprintln!("오래된 복구본 정리 보류: {e:#}");
+                        }
+                        let _ = app.emit("recovery-changed", ());
+                    }
+                    recovery::Adoption::Damaged(path) => {
+                        let _ = app.emit("notice", damaged_notice(&path));
+                    }
+                    recovery::Adoption::Unchanged => {}
+                }
             }
+            // 복구를 기다리는 사이 다른 작업을 열었거나 자동 저장 설정을 바꿨을 수 있다.
+            let frames = {
+                let p = state.project.lock();
+                if p.revision != rev || state.settings.lock().auto_recovery != key.1 {
+                    return Ok(false);
+                }
+                p.frames.clone()
+            };
+            save_work(&dir, &frames, key.1, AUTOSAVE_MIN_FREE, &state.recovery_stop)?;
+            Ok(true)
+        })();
+        if state.recovery_stop.load(Ordering::SeqCst) || matches!(result, Ok(false)) {
             continue;
         }
-        if frames.is_empty() || !enabled {
-            recovery::clear_current(&dir);
-        } else if !recovery::room_for(&dir, &frames, AUTOSAVE_MIN_FREE) {
-            if !warned {
-                warned = true;
-                let msg = "디스크 공간이 모자라 작업 자동 저장을 멈췄습니다 (저장 뒤에도 1GB는 남아야 합니다)";
-                let _ = app.emit("notice", msg.to_string());
+        schedule.finish(key, result.is_ok(), Instant::now());
+        if let Err(e) = result {
+            let msg = format!("작업 자동 저장을 잠시 멈췄습니다. {e:#}");
+            if warned.as_ref() != Some(&msg) {
+                let _ = app.emit("notice", msg.clone());
+                warned = Some(msg);
             }
-            continue;
-        } else if let Err(e) = recovery::save(&dir, &frames, &state.recovery_stop) {
-            if state.recovery_stop.load(std::sync::atomic::Ordering::SeqCst) {
-                continue; // 끝내기·녹화 틀로 돌아가기가 멈추게 했다
-            }
-            eprintln!("자동 저장 실패: {e:#}");
-            if !warned {
-                warned = true;
-                let _ = app.emit("notice", format!("작업을 자동 저장하지 못했습니다: {e}"));
-            }
-            // 같은 판을 1초마다 다시 쓰고 지우지 않게, 다음 편집 때 다시 해 본다
-            saved = Some((rev, enabled));
-            continue;
+        } else if warned.take().is_some() && key.1 && !state.project.lock().frames.is_empty() {
+            let _ = app.emit("notice", "작업 자동 저장을 다시 시작했습니다");
         }
-        warned = false;
-        saved = Some((rev, enabled));
     }
 }
 
@@ -2187,43 +2252,59 @@ async fn recovery_thumb(id: String) -> CmdResult<tauri::ipc::Response> {
     .map_err(|e| format!("{e:#}"))
 }
 
-/// 남은 작업을 편집 창으로 불러온다. 바로 자동 저장해 두고 복구 목록에서는 지운다.
+/// 읽는 동안 편집 창에 다른 작업이 들어왔으면 덮어쓰지 않는다.
+fn accept_recovery(p: &mut Project, expected: u64, frames: Vec<frame::Frame>, undo: bool) -> CmdResult<ProjectView> {
+    if p.revision != expected || !p.frames.is_empty() {
+        return Err("편집 중인 작업이 바뀌어 복구를 중단했습니다. 복구 목록에 원본이 남아 있습니다".into());
+    }
+    p.set_undo_enabled(undo);
+    p.load(frames);
+    p.dirty = true;
+    Ok(view(p, Some(vec![]), Some("작업을 복구했습니다 (되돌리기 기록은 없습니다)".into())))
+}
+
+/// 복구한 바로 그 작업을 다시 저장한 경우에만 목록에서 원본을 지운다.
+fn resave_recovery(
+    root: &Path,
+    id: &str,
+    frames: &[frame::Frame],
+    min_free: u64,
+    stop: &AtomicBool,
+    still_current: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    if !still_current() || stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    save_work(&recovery::current(root), frames, true, min_free, stop)?;
+    if still_current() && !stop.load(Ordering::SeqCst) {
+        recovery::discard(root, id)?;
+    }
+    Ok(())
+}
+
+/// 남은 작업을 빈 편집 창으로 불러온다.
 #[tauri::command]
 async fn recovery_open(app: AppHandle, id: String) -> CmdResult<ProjectView> {
+    let expected = app.state::<AppState>().project.lock().revision;
     tauri::async_runtime::spawn_blocking(move || {
-        let root = recovery::root();
-        let dir = recovery::entry_dir(&root, &id).map_err(|e| format!("{e:#}"))?;
-        let frames = recovery::load(&dir).map_err(|e| format!("복구하지 못했습니다: {e:#}"))?;
         let state = app.state::<AppState>();
-        let v = start_editing(
-            &app,
-            import::Loaded {
-                frames,
-                warning: Some("작업을 복구했습니다 (되돌리기 기록은 없습니다)".into()),
-                memory_limited: false,
-            },
-            true,
-        );
-        // 새로 저장하지 못하면 복구 목록에 그대로 남겨 둔다
         let stopped = state.recovery_io.lock();
-        if *stopped {
-            return Ok(v); // 프로그램을 끝내는 중
+        if *stopped || state.recovery_stop.load(Ordering::SeqCst) {
+            return Err("편집을 끝내는 중입니다".into());
         }
-        let frames = state.project.lock().frames.clone();
-        if frames.is_empty() {
-            // 그사이 녹화 틀로 돌아가 편집 내용이 비었다: 복구할 작업을 지우지 않고 목록에 남겨 둔다
-            return Ok(v);
-        }
-        let cur = recovery::current(&root);
-        if recovery::holds_leftover(&cur) {
-            return Ok(v);
-        }
-        let enabled = state.settings.lock().auto_recovery;
-        if enabled
-            && recovery::room_for(&cur, &frames, AUTOSAVE_MIN_FREE)
-            && recovery::save(&cur, &frames, &state.recovery_stop).is_ok()
-        {
-            recovery::clear(&dir);
+        let root = recovery::root();
+        let dir = recovery::entry_dir(&root, &id).map_err(err)?;
+        let frames = recovery::load(&dir).map_err(|e| format!("복구하지 못했습니다: {e:#}"))?;
+        let undo = state.settings.lock().enable_undo;
+        let (mut v, revision) = {
+            let mut p = state.project.lock();
+            let v = accept_recovery(&mut p, expected, frames.clone(), undo)?;
+            (v, p.revision)
+        };
+        if let Err(e) = resave_recovery(&root, &id, &frames, AUTOSAVE_MIN_FREE, &state.recovery_stop, || {
+            state.project.lock().revision == revision && state.settings.lock().auto_recovery
+        }) {
+            v.message = Some(format!("작업을 열었습니다. 원래 복구본도 남겨 두었습니다. {e:#}"));
         }
         Ok(v)
     })
@@ -2232,9 +2313,12 @@ async fn recovery_open(app: AppHandle, id: String) -> CmdResult<ProjectView> {
 }
 
 #[tauri::command]
-fn recovery_discard(id: String) -> CmdResult<()> {
-    let dir = recovery::entry_dir(&recovery::root(), &id).map_err(|e| format!("{e:#}"))?;
-    std::fs::remove_dir_all(dir).map_err(|e| format!("지우지 못했습니다: {e}"))
+fn recovery_discard(state: State<AppState>, id: String) -> CmdResult<()> {
+    let stopped = state.recovery_io.try_lock().ok_or("복구 자료를 처리 중입니다. 잠시 후 다시 시도해 주세요")?;
+    if *stopped {
+        return Err("편집을 끝내는 중입니다".into());
+    }
+    recovery::discard(&recovery::root(), &id).map_err(|e| format!("지우지 못했습니다: {e:#}"))
 }
 
 fn import_progress(app: &AppHandle) -> impl Fn(f32, &str) + Sync + use<> {
@@ -2636,7 +2720,20 @@ pub fn run() {
             if let Ok(r) = recorder_window(&h) {
                 let _ = r.set_always_on_top(on_top);
             }
-            recovery::adopt_leftover(&recovery::root());
+            let root = recovery::root();
+            let notice = match recovery::adopt_leftover(&root) {
+                Ok(recovery::Adoption::Damaged(path)) => Some(damaged_notice(&path)),
+                Err(e) => Some(format!("지난 작업을 보존했습니다. 복구를 다시 시도합니다. {e:#}")),
+                _ => None,
+            };
+            if let Some(msg) = notice {
+                let state = h.state::<AppState>();
+                let mut startup = state.startup_notice.lock();
+                *startup = Some(match startup.take() {
+                    Some(prev) => format!("{prev}\n{msg}"),
+                    None => msg,
+                });
+            }
             let a = h.clone();
             std::thread::Builder::new().name("opencam-autosave".into()).spawn(move || autosave_loop(a))?;
             Ok(())
@@ -3087,6 +3184,108 @@ mod tests {
         assert_eq!(image::open(&path).unwrap().to_rgba8().as_raw(), &rgba);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn autosave_retries_without_an_edit_after_the_lock_or_space_problem_is_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("opencam_retry_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cur = recovery::current(&root);
+        let stop = AtomicBool::new(false);
+        let new = |color| frame::Frame::from_rgba(1, 1, &[color, 1, 2, 255], 100);
+        let (a, b) = ([new(1)], [new(2)]);
+        let mut schedule = Autosave::default();
+        let now = Instant::now();
+        let still = Duration::from_secs(6);
+        save_work(&cur, &a, true, 0, &stop).unwrap();
+        schedule.finish((1, true), true, now);
+        assert!(!schedule.due((1, true), still, now));
+        assert!(schedule.due((2, true), still, now));
+        assert!(save_work(&cur, &b, true, u64::MAX, &stop).is_err());
+        assert_eq!(recovery::load(&cur).unwrap()[0].rgba()[0], 1);
+
+        // 1차 저장은 읽을 수 있지만 목록 교체는 거부된다.
+        let lock = std::fs::File::options().read(true).share_mode(1).open(cur.join("manifest.json")).unwrap();
+        assert!(save_work(&cur, &b, true, 0, &stop).is_err());
+        schedule.finish((2, true), false, now);
+        assert!(!schedule.due((2, true), still, now + Duration::from_secs(1)));
+        assert!(schedule.due((2, false), still, now));
+        assert!(schedule.due((3, true), still, now));
+        assert_eq!(recovery::load(&cur).unwrap()[0].rgba()[0], 1);
+        assert_eq!(std::fs::read_dir(cur.join("frames")).unwrap().count(), 1);
+        assert!(!cur.join("manifest.tmp").exists());
+        assert!(save_work(&cur, &[], false, 0, &stop).is_err());
+        drop(lock);
+        assert!(schedule.due((2, true), still, now + still));
+        save_work(&cur, &b, true, 0, &stop).unwrap();
+        schedule.finish((2, true), true, now + still);
+        assert_eq!(recovery::load(&cur).unwrap()[0].rgba()[0], 2);
+        assert!(!schedule.due((2, true), still, now + still));
+        save_work(&cur, &b, false, 0, &stop).unwrap();
+        assert!(!cur.exists());
+        save_work(&cur, &b, true, 0, &stop).unwrap();
+        save_work(&cur, &[], true, 0, &stop).unwrap();
+        assert!(!cur.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_cannot_replace_an_intervening_edit_or_another_recovery() {
+        let mut p = Project::default();
+        let make = |v| vec![frame::Frame::from_rgba(1, 1, &[v, 0, 0, 255], 100)];
+        let before = p.revision;
+        p.load(make(1));
+        assert!(accept_recovery(&mut p, before, make(2), true).is_err());
+        let now = p.revision;
+        assert!(accept_recovery(&mut p, now, make(3), true).is_err());
+        assert_eq!(p.frames[0].rgba()[0], 1);
+        p.load(vec![]);
+        assert!(accept_recovery(&mut p, before, make(4), true).is_err());
+        let empty = p.revision;
+        let loaded = accept_recovery(&mut p, empty, make(5), true).unwrap();
+        assert!(loaded.dirty && !loaded.can_undo && !loaded.can_redo);
+        assert!(accept_recovery(&mut p, empty, make(6), true).is_err());
+        assert_eq!(p.frames[0].rgba()[0], 5);
+    }
+
+    #[test]
+    fn recovery_source_stays_until_the_same_job_is_safely_saved() {
+        use std::cell::Cell;
+        let root = std::env::temp_dir().join(format!("opencam_restore_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cur = recovery::current(&root);
+        let stop = AtomicBool::new(false);
+        let img = frame::Frame::from_rgba(1, 1, &[5, 10, 15, 255], 100);
+        let frames = [img.duplicate(), img.with_delay(60)];
+        recovery::save(&cur, &frames, &stop).unwrap();
+        recovery::adopt_leftover(&root).unwrap();
+        let id = &recovery::list(&root)[0].id;
+        let dir = root.join(id);
+        let frames = recovery::load(&dir).unwrap();
+        resave_recovery(&root, id, &frames, 0, &stop, || false).unwrap();
+        assert!(!cur.exists() && dir.exists());
+        assert!(resave_recovery(&root, id, &frames, u64::MAX, &stop, || true).is_err());
+        assert!(!cur.exists() && dir.exists());
+        stop.store(true, Ordering::SeqCst);
+        resave_recovery(&root, id, &frames, 0, &stop, || true).unwrap();
+        assert!(!cur.exists() && dir.exists());
+        stop.store(false, Ordering::SeqCst);
+        // 저장이 끝나자마자 다른 작업을 열었거나 설정이 꺼졌다.
+        let same = Cell::new(true);
+        resave_recovery(&root, id, &frames, 0, &stop, || same.replace(false)).unwrap();
+        assert!(cur.exists() && dir.exists());
+        assert_eq!(recovery::load(&dir).unwrap()[1].delay_ms, 60);
+        resave_recovery(&root, id, &frames, 0, &stop, || true).unwrap();
+        assert!(recovery::list(&root).is_empty());
+        let back = recovery::load(&cur).unwrap();
+        assert_eq!(back[0].rgba(), [5, 10, 15, 255]);
+        assert_eq!(back[1].delay_ms, 60);
+        assert_eq!(back[0].packed_key(), back[1].packed_key());
+        recovery::clear_current(&cur).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

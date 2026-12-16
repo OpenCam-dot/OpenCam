@@ -74,13 +74,13 @@ interface Props {
   frames: FrameInfo[];
   onClose: () => void;
   onSaved: () => void;
-  /** 방금 저장한 파일을 지웠다 (다시 저장하지 않은 상태로) */
-  onDeleted: () => void;
+  /** 삭제에 동의한 뒤에는 첫 파일부터 없어졌거나 교체됐을 수도 있다. */
+  onDeleteConfirmed: () => void;
   onNewRecording: () => void;
   onSavingChange?: (saving: boolean) => void;
 }
 
-export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleted, onNewRecording, onSavingChange }: Props) {
+export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleteConfirmed, onNewRecording, onSavingChange }: Props) {
   const [format, setFormat] = useState<Format>("webp");
   const [quality, setQuality] = useState(settings.webpQuality);
   const [fitBySize, setFitBySize] = useState(settings.fitBySize);
@@ -370,14 +370,13 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             disabled={deleting}
             onClick={async () => {
               if (!(await confirmAsk("방금 저장한 파일을 지울까요?", "지우기"))) return;
+              onDeleteConfirmed();
               setDeleting(true);
               let deleted = 0;
               try {
                 for (const path of done.paths) {
                   await api.deleteFile(path, done.versions[path]);
                   deleted++;
-                  // 한 장만 지워져도 편집 중인 작업이 유일한 완성본일 수 있다.
-                  if (deleted === 1) onDeleted();
                 }
                 onClose();
               } catch (e) {
