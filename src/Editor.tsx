@@ -145,8 +145,6 @@ export default function Editor() {
    * 다른 작업을 열거나 다시 저장할 때까지 화면에서 기억해 두고 버릴 때 묻는다.
    */
   const [savedFileDeleted, setSavedFileDeleted] = useState(false);
-  /** 저장하기 직전에 저장 안 한 내용이 있었나 (저장한 파일을 지우면 그 상태로 돌아간다) */
-  const dirtyBeforeSave = useRef(false);
   /** 녹화 틀의 열기·☰ 메뉴·설정에서 넘어왔나. 그랬다면 취소할 때 녹화 틀로 돌아간다. */
   const fromRecorder = useRef(false);
   const [stage, setStage] = useState({ w: 800, h: 500 });
@@ -1172,19 +1170,11 @@ export default function Editor() {
             saveWorkingRef.current = v;
           }}
           onSaved={() => {
-            dirtyBeforeSave.current = view.dirty || savedFileDeleted;
             setSavedFileDeleted(false);
             setView((v) => ({ ...v, dirty: false }));
           }}
-          onDeleted={() => setSavedFileDeleted(dirtyBeforeSave.current)}
-          onNewRecording={async () => {
-            if (blockWhileAppending()) return;
-            setView(EMPTY);
-            setModeRaw(null);
-            setSavedFileDeleted(false);
-            setDialog(null);
-            await api.showRecorder();
-          }}
+          onDeleted={() => setSavedFileDeleted(true)}
+          onNewRecording={backToRecorder}
         />
       )}
       {dialog === "upscale" && cur && (

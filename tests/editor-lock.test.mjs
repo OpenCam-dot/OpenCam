@@ -31,6 +31,36 @@ function calls(node, name) {
   return findAll(node, (item) => ts.isCallExpression(item) && item.expression.getText(source) === name);
 }
 
+test("저장한 PNG 일부만 삭제되면 남은 파일 번호와 버리기 확인을 유지한다", async () => {
+  const dialog = ts.createSourceFile(
+    "SaveDialog.tsx", readFileSync(new URL("../src/SaveDialog.tsx", import.meta.url), "utf8"),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX,
+  );
+  const [remove] = findAll(dialog, (node) => ts.isArrowFunction(node) &&
+    findAll(node, (n) => ts.isCallExpression(n) && n.expression.getText(dialog) === "api.deleteFile").length > 0);
+  const run = new Function("api", "done", "confirmAsk", "setDeleting", "onDeleted", "onClose", "setDone",
+    "setError", "errText", `return (${remove.getText(dialog)})();`);
+  let done = { paths: ["1.png", "2.png", "3.png"], versions: { "1.png": "a", "2.png": "b", "3.png": "c" } };
+  const sent = [];
+  const api = { async deleteFile(path, version) {
+    sent.push([path, version]);
+    if (path === "2.png") throw "바뀐 파일";
+  } };
+  let discarded = false;
+  let closed = false;
+  const erase = () => run(api, done, async () => true, () => {}, () => { discarded = true; },
+    () => { closed = true; }, (v) => { done = v; }, (e) => assert.equal(e, "바뀐 파일"), String);
+  await erase();
+  assert.equal(discarded, true);
+  assert.equal(closed, false);
+  assert.deepEqual(done.paths, ["2.png", "3.png"]);
+  await erase();
+  assert.deepEqual(sent, [["1.png", "a"], ["2.png", "b"], ["2.png", "b"]]);
+  const [next] = findAll(source, (node) => ts.isJsxAttribute(node) && node.name.getText(source) === "onNewRecording");
+  assert.equal(next.initializer.expression.getText(source), "backToRecorder");
+  assert.equal(calls(callback("backToRecorder"), "confirmAsk").length, 1);
+});
+
 test("새 녹화·열기·새로 만들기 버튼은 처리 중일 때 모두 비활성화된다", () => {
   const controls = findAll(source, (node) =>
     (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&

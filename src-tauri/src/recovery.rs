@@ -77,6 +77,9 @@ pub fn current(root: &Path) -> PathBuf {
 /// 쓰다 실패하면(디스크 가득 참 등) 이번에 새로 쓴 파일은 지운다. 이전 목록은 그 파일들을 쓰지 않는다.
 /// stop이 켜지면 프레임 사이에서 그만두고 오류를 돌려준다 (실패와 같이 정리한다).
 pub fn save(dir: &Path, frames: &[Frame], stop: &AtomicBool) -> Result<()> {
+    if holds_leftover(dir) {
+        bail!("이전 작업을 보호하기 위해 자동 저장을 보류했습니다");
+    }
     let fdir = dir.join("frames");
     std::fs::create_dir_all(&fdir)?;
     let mut written = vec![];
@@ -164,6 +167,13 @@ pub fn clear(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 종료할 때나 녹화 틀로 돌아갈 때는 이번 실행에서 저장한 작업만 지운다.
+pub fn clear_current(dir: &Path) {
+    if read_manifest(dir).is_ok_and(|m| m.session == session()) {
+        clear(dir);
+    }
+}
+
 /// 켤 때 부른다. 지난번에 지우지 못한 작업(비정상 종료)을 복구 목록으로 옮기고, 오래된 것은 지운다.
 pub fn adopt_leftover(root: &Path) {
     let cur = current(root);
@@ -187,7 +197,11 @@ pub fn adopt_leftover(root: &Path) {
                 }
             }
         }
-        _ => clear(&cur),
+        Ok(_) => clear(&cur),
+        // 잠금·읽기 오류로 목록을 확인하지 못해도 프레임은 온전할 수 있다.
+        Err(_) => {
+            let _ = std::fs::remove_dir(&cur); // 빈 폴더만 정리한다.
+        }
     }
     let mut all = list(root);
     for old in all.split_off(KEEP.min(all.len())) {
@@ -277,7 +291,10 @@ pub fn load(dir: &Path) -> Result<Vec<Frame>> {
 /// dir에 다른 실행이 남긴 작업(아직 복구 목록으로 옮기지 못한 것)이 있는가.
 /// 있으면 자동 저장이 이 폴더를 지우거나 덮어쓰면 안 된다.
 pub fn holds_leftover(dir: &Path) -> bool {
-    read_manifest(dir).is_ok_and(|m| !m.frames.is_empty() && m.session != session())
+    match read_manifest(dir) {
+        Ok(m) => !m.frames.is_empty() && m.session != session(),
+        Err(e) => !e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+    }
 }
 
 /// 첫 프레임 (미리보기용)
@@ -373,7 +390,7 @@ mod tests {
         let dir = entry_dir(&root, &entries[0].id).unwrap();
         assert_eq!(load(&dir).unwrap().len(), 2);
         assert_eq!(first_frame(&dir).unwrap().rgba()[0], 4);
-        // 빈 작업이나 목록 파일이 없는 폴더는 남기지 않는다
+        // 비어 있는 작업 폴더는 남기지 않는다
         std::fs::create_dir_all(current(&root)).unwrap();
         adopt_leftover(&root);
         assert!(!current(&root).exists());
@@ -429,6 +446,54 @@ mod tests {
         assert_eq!(load(&entry_dir(&root, &entries[0].id).unwrap()).unwrap()[0].rgba()[0], 3);
         drop(held);
         clear(&root);
+    }
+
+    #[test]
+    fn locked_manifest_keeps_every_picture_until_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root("locked_manifest");
+        let cur = current(&root);
+        let frames = [frame(1, 10), frame(2, 20), frame(3, 30)];
+        save(&cur, &frames, &GO).unwrap();
+        let lock = std::fs::File::options().read(true).share_mode(0).open(cur.join(MANIFEST)).unwrap();
+        adopt_leftover(&root);
+        assert!(holds_leftover(&cur));
+        assert!(save(&cur, &[frame(4, 10)], &GO).is_err());
+        clear_current(&cur);
+        drop(lock);
+        adopt_leftover(&root);
+        let back = load(&root.join(&list(&root)[0].id)).unwrap();
+        assert_eq!(back.iter().map(|f| f.rgba()[0]).collect::<Vec<_>>(), [1, 2, 3]);
+        clear(&root);
+    }
+
+    #[test]
+    fn exit_keeps_unmoved_previous_session_and_unreadable_list() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root("exit_previous");
+        let cur = current(&root);
+        let f = frame(7, 50);
+        save(&cur, std::slice::from_ref(&f), &GO).unwrap();
+        let path = cur.join(MANIFEST);
+        let mut m = read_manifest(&cur).unwrap();
+        m.session = "previous".into();
+        let old = cur.join("frames").join(format!("previous-{}.lz4", f.pixels_id()));
+        std::fs::rename(file_of(&cur, &f), &old).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        let lock = std::fs::File::options().read(true).share_mode(0).open(&old).unwrap();
+        adopt_leftover(&root);
+        assert!(holds_leftover(&cur));
+        drop(lock);
+        clear_current(&cur);
+        assert_eq!(load(&cur).unwrap()[0].rgba()[0], 7);
+        std::fs::write(&path, b"{").unwrap();
+        adopt_leftover(&root);
+        clear_current(&cur);
+        assert!(path.exists() && old.exists() && holds_leftover(&cur));
+        clear(&root);
+        save(&cur, &[f], &GO).unwrap();
+        clear_current(&cur);
+        assert!(!cur.exists());
     }
 
     #[test]

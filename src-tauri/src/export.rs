@@ -17,6 +17,45 @@ use std::time::Duration;
 /// 덮어쓰기를 물어본 파일의 실제 이름과 그때의 상태. 연속 이미지의 번호까지 포함한다.
 pub type Overwrites = std::collections::HashMap<PathBuf, String>;
 
+#[derive(Debug)]
+pub struct SavedFiles {
+    pub paths: Vec<PathBuf>,
+    pub versions: Overwrites,
+}
+
+/// 경로와 크기, 저장 시각이 같아도 Windows가 부여한 파일 번호로 구별한다.
+#[cfg(windows)]
+fn opened_state(file: &std::fs::File) -> Result<FileState> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0
+        || (info.nFileIndexHigh, info.nFileIndexLow) == (0, 0)
+    {
+        bail!("원본 파일을 확인할 수 없습니다");
+    }
+    let meta = file.metadata()?;
+    Ok(FileState {
+        id: (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        readonly: meta.permissions().readonly(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn media_version(file: &std::fs::File) -> Result<String> {
+    Ok(opened_state(file)?.version())
+}
+
+pub(crate) fn media_version_at(path: &Path) -> Result<String> {
+    file_version(path)?.context("파일이 없습니다")
+}
+
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -224,7 +263,7 @@ pub fn export_fit(
     s: &Settings,
     confirmed: Option<&Overwrites>,
     progress: Progress,
-) -> Result<(Vec<PathBuf>, FitInfo)> {
+) -> Result<(SavedFiles, FitInfo)> {
     if !matches!(opt.format, Format::Gif | Format::Webp) {
         bail!("용량에 맞추기는 GIF와 WebP만 사용할 수 있습니다");
     }
@@ -307,7 +346,7 @@ pub fn export_fit(
 
     let dir = create_temp_dir(&std::env::temp_dir(), "opencam_fit")?;
     // 실제 저장은 진행률 50~100%, 한 번에 12.5%씩
-    let result = (|| -> Result<(Vec<PathBuf>, FitInfo)> {
+    let result = (|| -> Result<(SavedFiles, FitInfo)> {
         // 실제로 저장해 본 (단계, 크기)와 그 임시 파일
         let mut real: Vec<(usize, u64)> = vec![];
         let mut temps: Vec<PathBuf> = vec![];
@@ -361,7 +400,7 @@ pub fn export_fit(
             check_cancel()?;
             check_unchanged(path, before).map(|_| ())
         };
-        write_files(&paths, confirmed, check, |_, pending| {
+        let versions = publish_files(&paths, confirmed, check, |_, pending| {
             if std::fs::rename(&temp, pending).is_err() {
                 std::fs::copy(&temp, pending)?;
             }
@@ -375,7 +414,7 @@ pub fn export_fit(
             fitted,
             target_bytes: fit.target_bytes,
         };
-        Ok((paths, info))
+        Ok((SavedFiles { paths, versions }, info))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -597,7 +636,7 @@ fn draw_progress(px: &mut [u8], w: u32, h: u32, pos: f32, s: &Settings) {
 }
 
 pub fn export(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings, progress: Progress) -> Result<Vec<PathBuf>> {
-    export_checked(frames, path, opt, s, None, progress)
+    export_checked(frames, path, opt, s, None, progress).map(|saved| saved.paths)
 }
 
 pub fn export_checked(
@@ -607,7 +646,7 @@ pub fn export_checked(
     s: &Settings,
     confirmed: Option<&Overwrites>,
     progress: Progress,
-) -> Result<Vec<PathBuf>> {
+) -> Result<SavedFiles> {
     let Some(first) = frames.first() else {
         bail!("저장할 프레임이 없습니다");
     };
@@ -621,7 +660,7 @@ pub fn export_checked(
         return png_sequence(&frames, path, confirmed, progress, check_cancel);
     }
     let paths = vec![path.to_path_buf()];
-    write_files(&paths, confirmed, check_cancel, |_, tmp| {
+    let versions = publish_files(&paths, confirmed, check_cancel, |_, tmp| {
         let frames = prepare(frames, opt, s)?;
         match opt.format {
             Format::Gif => gif_direct(&frames, tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress),
@@ -630,7 +669,7 @@ pub fn export_checked(
             _ => video(&frames, tmp, opt.format, opt.quality, s, progress),
         }
     })?;
-    Ok(paths)
+    Ok(SavedFiles { paths, versions })
 }
 
 /// 저장하지 않고 예상 크기만 계산 (임시 폴더에 써 보고 지운다).
@@ -2105,8 +2144,8 @@ pub(crate) struct VideoForMux<'a> {
 
 impl<'a> VideoForMux<'a> {
     pub(crate) fn new(path: &'a Path) -> Result<Self> {
-        let meta = file_state(path)?.filter(|m| m.is_file()).context("녹화한 영상을 찾을 수 없습니다")?;
-        Ok(Self { path, original: FileState::of(&meta) })
+        let original = file_state(path)?.context("녹화한 영상을 찾을 수 없습니다")?;
+        Ok(Self { path, original })
     }
 }
 
@@ -2195,17 +2234,17 @@ fn png_sequence(
     confirmed: Option<&Overwrites>,
     progress: Progress,
     check: impl Fn() -> Result<()> + Sync,
-) -> Result<Vec<PathBuf>> {
+) -> Result<SavedFiles> {
     let paths = png_sequence_paths(path, frames.len());
     let done = std::sync::atomic::AtomicUsize::new(0);
-    write_files(&paths, confirmed, &check, |i, temp| {
+    let versions = publish_files(&paths, confirmed, &check, |i, temp| {
         let f = &frames[i];
         write_png(temp, f.width, f.height, &f.rgba())?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         progress(n as f32 / frames.len() as f32, "PNG 저장 중");
         Ok(())
     })?;
-    Ok(paths)
+    Ok(SavedFiles { paths, versions })
 }
 
 /// 이전 실행에서 남긴 원본이나 다른 저장 작업의 파일을 건드리지 않도록 새 폴더만 쓴다.
@@ -2231,8 +2270,17 @@ pub(crate) fn write_files(
     check: impl Fn() -> Result<()> + Sync,
     write: impl Fn(usize, &Path) -> Result<()> + Sync,
 ) -> Result<()> {
+    publish_files(paths, confirmed, check, write).map(|_| ())
+}
+
+fn publish_files(
+    paths: &[PathBuf],
+    confirmed: Option<&Overwrites>,
+    check: impl Fn() -> Result<()> + Sync,
+    write: impl Fn(usize, &Path) -> Result<()> + Sync,
+) -> Result<Overwrites> {
     use std::fs;
-    let Some(first) = paths.first() else { return Ok(()) };
+    let Some(first) = paths.first() else { return Ok(Overwrites::new()) };
     let dir = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let originals = paths.iter().map(|path| original(path, confirmed)).collect::<Result<Vec<_>>>()?;
@@ -2258,14 +2306,22 @@ pub(crate) fn write_files(
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
         let mut backups = Vec::with_capacity(paths.len());
+        let mut versions = Overwrites::new();
         let result: Result<()> = temps.iter().zip(paths).enumerate().try_for_each(|(index, (src, dst))| {
             check()?;
-            // 다음 파일에서 실패하면 이번 파일을 되돌려야 한다. 내보낸 뒤 다른 곳에서 고친 파일은 건드리지 않는다.
+            // 옮기기 전에 기록한다. 완료 창이 뜨기 전에 같은 경로에 생긴 다른 파일을 지우면 안 된다.
             let more = index + 1 < paths.len();
-            let written = if more { Some(FileState::of(&fs::metadata(src)?)) } else { None };
+            let written = if more || confirmed.is_some() { file_state(src)? } else { None };
+            if let Some(state) = written
+                && confirmed.is_some()
+            {
+                versions.insert(dst.clone(), state.version());
+            }
             let backup = replace_file(src, dst, &stage, more, originals[index])
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
-            if let Some(written) = written {
+            if more
+                && let Some(written) = written
+            {
                 backups.push((backup, written));
             }
             Ok(())
@@ -2288,7 +2344,7 @@ pub(crate) fn write_files(
             }
             return Err(error);
         }
-        Ok(())
+        Ok(versions)
     })();
     if !keep {
         let _ = fs::remove_dir_all(&stage);
@@ -2298,16 +2354,16 @@ pub(crate) fn write_files(
 
 #[derive(Clone, Copy, PartialEq)]
 struct FileState {
+    #[cfg(windows)]
+    id: (u32, u32, u32),
     len: u64,
     modified: Option<std::time::SystemTime>,
+    readonly: bool,
+    #[cfg(not(windows))]
     created: Option<std::time::SystemTime>,
 }
 
 impl FileState {
-    fn of(m: &std::fs::Metadata) -> Self {
-        Self { len: m.len(), modified: m.modified().ok(), created: m.created().ok() }
-    }
-
     // 웹뷰의 숫자로 왕복하면 나노초 단위의 차이가 사라지므로 문자열로 보낸다.
     fn version(self) -> String {
         let nanos = |time: Option<std::time::SystemTime>| {
@@ -2316,16 +2372,20 @@ impl FileState {
                 Err(e) => -(e.duration().as_nanos() as i128),
             })
         };
-        format!("{}:{:?}:{:?}", self.len, nanos(self.created), nanos(self.modified))
+        #[cfg(windows)]
+        let id = self.id;
+        #[cfg(not(windows))]
+        let id = nanos(self.created);
+        format!("{}:{id:?}:{:?}", self.len, nanos(self.modified))
     }
 }
 
 pub fn file_version(path: &Path) -> Result<Option<String>> {
-    Ok(file_state(path)?.as_ref().map(|m| FileState::of(m).version()))
+    Ok(file_state(path)?.map(FileState::version))
 }
 
 fn original(path: &Path, confirmed: Option<&Overwrites>) -> Result<Option<FileState>> {
-    let current = file_state(path)?.as_ref().map(FileState::of);
+    let current = file_state(path)?;
     if let Some(known) = confirmed
         && current.map(FileState::version).as_ref() != known.get(path)
     {
@@ -2334,17 +2394,38 @@ fn original(path: &Path, confirmed: Option<&Overwrites>) -> Result<Option<FileSt
     Ok(current)
 }
 
-fn file_state(path: &Path) -> Result<Option<std::fs::Metadata>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) => Ok(Some(m)),
+fn file_state(path: &Path) -> Result<Option<FileState>> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        std::fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::symlink_metadata(path);
+    match file {
+        #[cfg(windows)]
+        Ok(file) => opened_state(&file).map(Some),
+        #[cfg(not(windows))]
+        Ok(m) if m.is_file() => Ok(Some(FileState {
+            len: m.len(),
+            modified: m.modified().ok(),
+            created: m.created().ok(),
+            readonly: m.permissions().readonly(),
+        })),
+        #[cfg(not(windows))]
+        Ok(_) => bail!("원본 파일을 확인할 수 없습니다"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("{}을 확인할 수 없습니다", path.display())),
     }
 }
 
-fn check_unchanged(path: &Path, before: Option<FileState>) -> Result<Option<std::fs::Metadata>> {
+fn check_unchanged(path: &Path, before: Option<FileState>) -> Result<Option<FileState>> {
     let current = file_state(path)?;
-    if current.as_ref().map(FileState::of) != before {
+    if current != before {
         bail!("저장 중에 원본이 바뀌었습니다. 파일을 확인하고 다시 저장해 주세요");
     }
     Ok(current)
@@ -2403,7 +2484,7 @@ fn replace_file(
         return Ok(None);
     }
     let backup = match check_unchanged(dst, before)? {
-        Some(meta) if !meta.is_file() || meta.permissions().readonly() => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
+        Some(state) if state.readonly => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
         Some(_) if needs_backup => {
             // 이름 변경을 막은 파일도 하드 링크는 생길 수 있다. 잠긴 동안은 그 링크도 지울 수 없다.
             #[cfg(windows)]
@@ -4275,7 +4356,12 @@ mod tests {
         assert_eq!(std::fs::read(&paths[0])?, b"first");
         assert_eq!(std::fs::read(&paths[1])?, b"changed");
         let allowed = existing_files(&paths, || Ok(()))?;
-        assert_eq!(save(&allowed)?, paths);
+        let saved = save(&allowed)?;
+        assert_eq!(saved.paths, paths);
+        #[cfg(windows)]
+        for path in &paths {
+            assert_eq!(saved.versions[path], media_version_at(path)?);
+        }
         assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
         std::fs::remove_dir_all(dir)?;
         Ok(())
@@ -4283,6 +4369,7 @@ mod tests {
 
     #[test]
     fn a_change_while_waiting_for_overwrite_confirmation_is_preserved() -> Result<()> {
+        let _guard = ESTIMATE_TEST_LOCK.lock().unwrap();
         let dir = image_test_dir("waiting_for_confirmation");
         let path = dir.join("작업.gif");
         let input = frames(2, 100);
@@ -4296,8 +4383,39 @@ mod tests {
         assert!(export_fit(&input, &path, &gif, &fit(1_000_000), &s, Some(&confirmed), &|_, _| {}).is_err());
         assert_eq!(std::fs::read(&path)?, b"updated before clicking OK");
         let confirmed = conflicts(&input, &path, &gif, &s)?;
-        assert!(export_checked(&input, &path, &gif, &s, Some(&confirmed), &|_, _| {}).is_ok());
+        let saved = export_checked(&input, &path, &gif, &s, Some(&confirmed), &|_, _| {})?;
+        assert_eq!(saved.versions[&path], media_version_at(&path)?);
+        let (fitted, _) = export_fit(&input, &path, &gif, &fit(1_000_000), &s, Some(&saved.versions), &|_, _| {})?;
+        assert_eq!(fitted.versions[&path], media_version_at(&path)?);
+        #[cfg(windows)]
+        assert_ne!(saved.versions[&path], fitted.versions[&path]);
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn matching_size_and_timestamps_do_not_authorize_a_replacement() -> Result<()> {
+        use std::fs::{self, File, FileTimes};
+        use std::os::windows::fs::FileTimesExt;
+        let dir = image_test_dir("same_metadata");
+        let path = dir.join("그림.png");
+        fs::write(&path, b"old")?;
+        let before = fs::metadata(&path)?;
+        let confirmed = existing_files(std::slice::from_ref(&path), || Ok(()))?;
+        fs::rename(&path, dir.join("원본.png"))?;
+        fs::write(&path, b"new")?;
+        let times = FileTimes::new().set_created(before.created()?).set_modified(before.modified()?);
+        File::options().write(true).open(&path)?.set_times(times)?;
+        let result = write_files(
+            std::slice::from_ref(&path),
+            Some(&confirmed),
+            || Ok(()),
+            |_, temp| Ok(fs::write(temp, b"exported")?),
+        );
+        assert_eq!(fs::read(&path)?, b"new");
+        assert!(result.is_err());
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -4466,7 +4584,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         drop(lock);
-        assert_eq!(png_sequence(&images, &target, None, &|_, _| {}, check_cancel).unwrap(), paths);
+        assert_eq!(png_sequence(&images, &target, None, &|_, _| {}, check_cancel).unwrap().paths, paths);
         for (f, p) in images.iter().zip(paths) {
             assert_eq!(image::open(p).unwrap().into_rgba8().as_raw(), &f.rgba());
         }

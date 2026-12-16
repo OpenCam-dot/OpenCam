@@ -549,7 +549,18 @@ fn finish_direct(
 ) -> (Result<PathBuf, String>, Option<String>) {
     let saved = match saved {
         Ok(saved) => saved,
-        Err(e) => return (Err(e), None),
+        Err(mut e) => {
+            // 영상 인코더가 실패했어도 따로 만든 녹음은 살아 있을 수 있다.
+            let warning = audio.and_then(|a| match a.finish(total) {
+                Ok(file) if file.frames > 0 => Some(format!("소리는 따로 저장했습니다 ({})", file.keep().display())),
+                Ok(_) => None,
+                Err(err) => Some(format!("소리 마무리 중 문제 발생 ({err:#})")),
+            });
+            if let Some(w) = &warning {
+                e.push_str(&format!(" · {w}"));
+            }
+            return (Err(e), warning);
+        }
     };
     let warning = audio.and_then(|a| finish_sound(a, &saved, total));
     if saved.partial {
@@ -986,6 +997,20 @@ mod tests {
         assert!(out.status.success());
         assert!((47_000..50_000).contains(&(out.stdout.len() / 2)));
         assert!(out.stdout.as_chunks::<2>().0.iter().any(|s| i16::from_le_bytes(*s).unsigned_abs() > 2000));
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_video_preserves_completed_audio_and_reports_it() -> anyhow::Result<()> {
+        let (capture, tx, mut file) = audio::pending_capture();
+        let path = file.path().to_owned();
+        file.encode_tone(48_000)?;
+        tx.send(Ok(file)).unwrap();
+        let (video, warning) = finish_direct(Err("영상 실패".into()), Some(capture), Duration::from_secs(1));
+        let notice = video.unwrap_err();
+        assert!(notice.contains("영상 실패") && notice.contains(&warning.unwrap()));
+        assert!(notice.contains(path.to_string_lossy().as_ref()) && crate::export::probe_audio(&path).0);
         std::fs::remove_file(path)?;
         Ok(())
     }

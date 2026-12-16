@@ -412,7 +412,7 @@ export function ManageDialog({
         </div>
         <div className="manage-preview">
           {cur ? (
-            <FilePreview key={`${cur.path}:${cur.size}:${cur.modifiedMs}`} file={cur} />
+            <FilePreview key={`${cur.path}:${cur.version}:${cur.modifiedMs}`} file={cur} />
           ) : (
             <div className="scene-empty">파일을 고르세요</div>
           )}
@@ -429,7 +429,7 @@ export function ManageDialog({
               if (!cur) return;
               const name = await promptAsk("새 파일 이름", cur.name.replace(/\.[^.]+$/, ""));
               if (!name) return;
-              const np = await api.renameFile(cur.path, name);
+              const np = await api.renameFile(cur.path, name, cur.version);
               await reload();
               setSel(np);
             })
@@ -446,7 +446,7 @@ export function ManageDialog({
                 !(await confirmAsk(`${cur.name} 파일을 삭제할까요?${settings.deleteToRecycleBin ? " (휴지통으로)" : ""}`, "삭제"))
               )
                 return;
-              await api.deleteFile(cur.path);
+              await api.deleteFile(cur.path, cur.version);
               setSel(null);
               await reload();
             })

@@ -8,6 +8,7 @@ mod effects;
 #[cfg(test)]
 mod e2e_tests;
 mod export;
+mod file_actions;
 mod filters;
 mod frame;
 mod gpu_blur;
@@ -793,7 +794,7 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
         state.recovery_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut stopped = state.recovery_io.lock();
         *stopped = true;
-        recovery::clear(&recovery::current(&recovery::root()));
+        recovery::clear_current(&recovery::current(&recovery::root()));
     }
     app.exit(0);
 }
@@ -806,7 +807,7 @@ fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     state.project.lock().load(vec![]);
     {
         let _io = state.recovery_io.lock();
-        recovery::clear(&recovery::current(&recovery::root()));
+        recovery::clear_current(&recovery::current(&recovery::root()));
         state.recovery_stop.store(false, Ordering::SeqCst);
     }
     if let Some(m) = app.get_webview_window("main") {
@@ -1152,6 +1153,7 @@ struct ExportProgress {
 #[derive(Serialize)]
 struct ExportResult {
     paths: Vec<PathBuf>,
+    versions: export::Overwrites,
     size: u64,
     fit: Option<export::FitInfo>,
 }
@@ -1237,13 +1239,13 @@ async fn export_project(
         })
     })
     .await;
-    let paths = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
+    let export::SavedFiles { paths, versions } = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
     mark_saved(&app, revision);
-    Ok(ExportResult { paths, size, fit: None })
+    Ok(ExportResult { paths, versions, size, fit: None })
 }
 
 #[tauri::command]
@@ -1266,13 +1268,13 @@ async fn export_project_fit(
         })
     })
     .await;
-    let (paths, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
+    let (export::SavedFiles { paths, versions }, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
     mark_saved(&app, revision);
-    Ok(ExportResult { paths, size, fit: Some(fit) })
+    Ok(ExportResult { paths, versions, size, fit: Some(fit) })
 }
 
 #[tauri::command]
@@ -1312,13 +1314,10 @@ fn managed_file(path: &str) -> CmdResult<PathBuf> {
 
 /// 저장한 파일 지우기 (설정에 따라 휴지통으로)
 #[tauri::command]
-fn delete_file(state: State<AppState>, path: String) -> CmdResult<()> {
+fn delete_file(state: State<AppState>, path: String, version: String) -> CmdResult<()> {
     let file = managed_file(&path)?;
-    if state.settings.lock().delete_to_recycle_bin {
-        recycle(&file.to_string_lossy())
-    } else {
-        std::fs::remove_file(&file).map_err(err)
-    }
+    let to_bin = state.settings.lock().delete_to_recycle_bin;
+    file_actions::delete(&file, &version, to_bin, recycle)
 }
 
 #[cfg(windows)]
@@ -1336,7 +1335,13 @@ fn recycle(path: &str) -> CmdResult<()> {
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };
-    if r == 0 { Ok(()) } else { Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})")) }
+    if op.fAnyOperationsAborted.as_bool() {
+        Err("휴지통으로 옮기지 못했습니다".into())
+    } else if r != 0 {
+        Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})"))
+    } else {
+        Ok(())
+    }
 }
 
 fn build_dropfiles_payload(paths: &[&Path]) -> Vec<u8> {
@@ -1770,6 +1775,7 @@ async fn make_collage(
 struct FileEntry {
     name: String,
     path: String,
+    version: Option<String>,
     size: u64,
     modified_ms: u64,
 }
@@ -1802,6 +1808,7 @@ fn list_files(dir: String) -> CmdResult<Vec<FileEntry>> {
         out.push(FileEntry {
             name: e.file_name().to_string_lossy().into_owned(),
             path: p.to_string_lossy().into_owned(),
+            version: export::media_version_at(&p).ok(),
             size: m.len(),
             modified_ms,
         });
@@ -1812,10 +1819,10 @@ fn list_files(dir: String) -> CmdResult<Vec<FileEntry>> {
 /// 같은 폴더 안에서 이름만 바꾼다. 움짤·동영상·이미지 확장자로 끝나지 않으면 원래 확장자를 붙인다
 /// ("2026.10.29"의 ".29"는 확장자가 아니다).
 #[tauri::command]
-fn rename_file(path: String, new_name: String) -> CmdResult<String> {
+fn rename_file(path: String, new_name: String, version: String) -> CmdResult<String> {
     let new_name = new_name.trim();
     const BAD: &str = "\\/:*?\"<>|";
-    if new_name.is_empty() || new_name.chars().any(|c| BAD.contains(c)) {
+    if new_name.is_empty() || new_name.chars().any(|c| BAD.contains(c) || c.is_control()) {
         return Err("파일 이름에 쓸 수 없는 글자가 있습니다 (\\ / : * ? \" < > |)".into());
     }
     let old = managed_file(&path)?;
@@ -1827,14 +1834,7 @@ fn rename_file(path: String, new_name: String) -> CmdResult<String> {
         name = format!("{name}.{}", ext.to_string_lossy());
     }
     let new = old.with_file_name(name);
-    // Windows는 대소문자를 가리지 않아 a.gif → A.gif는 "이미 있는 파일"로 보인다. 같은 파일이면 그대로 바꾼다.
-    // (폴더는 같으므로 파일 이름만 견준다. 경로 전체를 글자로 견주면 / 와 \ 가 섞였을 때 다르게 보인다.)
-    let lower = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let same_file = lower(&new) == lower(&old);
-    if !same_file && new.exists() {
-        return Err("같은 이름의 파일이 이미 있습니다".into());
-    }
-    std::fs::rename(&old, &new).map_err(err)?;
+    file_actions::rename(&old, &new, &version)?;
     Ok(new.to_string_lossy().into_owned())
 }
 
@@ -2140,7 +2140,7 @@ fn autosave_loop(app: AppHandle) {
             continue;
         }
         if frames.is_empty() || !enabled {
-            recovery::clear(&dir);
+            recovery::clear_current(&dir);
         } else if !recovery::room_for(&dir, &frames, AUTOSAVE_MIN_FREE) {
             if !warned {
                 warned = true;
@@ -2218,9 +2218,10 @@ async fn recovery_open(app: AppHandle, id: String) -> CmdResult<ProjectView> {
         if recovery::holds_leftover(&cur) {
             return Ok(v);
         }
-        if !state.settings.lock().auto_recovery
-            || (recovery::room_for(&cur, &frames, AUTOSAVE_MIN_FREE)
-                && recovery::save(&cur, &frames, &state.recovery_stop).is_ok())
+        let enabled = state.settings.lock().auto_recovery;
+        if enabled
+            && recovery::room_for(&cur, &frames, AUTOSAVE_MIN_FREE)
+            && recovery::save(&cur, &frames, &state.recovery_stop).is_ok()
         {
             recovery::clear(&dir);
         }
@@ -3122,6 +3123,10 @@ mod tests {
 
     #[test]
     fn rename_keeps_extension_and_refuses_bad_names() {
+        let rename_file = |path: String, name: String| {
+            let version = export::media_version_at(Path::new(&path)).unwrap();
+            super::rename_file(path, name, version)
+        };
         let dir = std::env::temp_dir().join(format!("opencam_rename_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.gif");

@@ -104,6 +104,24 @@ impl AudioClock {
 }
 
 impl AudioCapture {
+    fn pending(temp: &RecordingTemp) -> (Self, mpsc::SyncSender<Result<AudioFile>>) {
+        let shared =
+            Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
+        // 받는 쪽이 실제로 가져갔을 때만 전송 성공이다. 시간 초과 직후 대기열에서 파일을 잃지 않는다.
+        let (tx, done_rx) = mpsc::sync_channel(0);
+        (Self { shared, done_rx, path: temp.path().to_owned() }, tx)
+    }
+
+    fn deliver(shared: &Shared, tx: mpsc::SyncSender<Result<AudioFile>>, result: Result<AudioFile>) {
+        if let Err(mpsc::SendError(Ok(file))) = tx.send(result)
+            && shared.total.lock().is_some()
+            && file.frames > 0
+        {
+            // 녹화 시작을 취소하면 total은 비어 있다. 마무리를 기다리다 떠난 경우에만 소리를 남긴다.
+            file.keep();
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -112,19 +130,13 @@ impl AudioCapture {
     /// `AudioClock::mark(true)`를 부르기 전의 소리는 버린다.
     pub fn start(video: &Path) -> Result<Self> {
         let temp = RecordingTemp::audio(video)?;
-        let path = temp.path().to_owned();
-        let shared =
-            Arc::new(Shared { stop: AtomicBool::new(false), marks: Mutex::new(VecDeque::new()), total: Mutex::new(None) });
+        let (capture, done_tx) = Self::pending(&temp);
         let (tx, rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let s = shared.clone();
-        // 녹음 스레드가 파일을 맡고, 인코더가 끝나야 영상에 붙일 수 있게 넘긴다.
-        // 취소하거나 기다리다 그만둔 경우에도 쓰기가 끝난 뒤 이 파일만 지워진다.
+        let s = capture.shared.clone();
         std::thread::Builder::new().name("opencam-audio".into()).spawn(move || {
             let res = capture_thread(&s, &temp, tx).map(|(frames, warning)| AudioFile { temp, frames, warning });
-            let _ = done_tx.send(res);
+            Self::deliver(&s, done_tx, res);
         })?;
-        let capture = AudioCapture { shared, done_rx, path };
         // 보통 0.1초 안에 열린다. 녹화 시작이 오래 멈추지 않게 2초만 기다린다.
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(capture),
@@ -149,7 +161,10 @@ impl AudioCapture {
         match self.done_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(anyhow!("소리 장치가 응답하지 않아 소리를 마무리하지 못했습니다"))
+                Err(anyhow!(
+                    "소리 장치가 응답하지 않아 기다리기를 중단했습니다. 소리가 완성되면 따로 저장합니다 ({})",
+                    self.path.display()
+                ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("소리 녹음이 비정상으로 끝났습니다")),
         }
@@ -892,7 +907,10 @@ mod tests {
 
     #[test]
     fn finishing_a_stuck_capture_times_out_without_hanging() {
-        let (cap, tx, file) = pending_capture();
+        let (_, _, mut file) = pending_capture();
+        file.encode_tone(4800).unwrap();
+        let (cap, tx) = AudioCapture::pending(&file.temp);
+        let shared = cap.shared.clone();
         let path = cap.path().to_owned();
         let t = Instant::now();
         let err = cap.finish_within(Duration::from_millis(500), Duration::from_millis(80)).unwrap_err();
@@ -901,8 +919,28 @@ mod tests {
         assert!(path.exists());
         let (next, _, next_file) = pending_capture();
         assert_ne!(next.path(), path);
-        assert!(tx.send(Ok(file)).is_err());
-        assert!(!path.exists());
+        assert!(err.to_string().contains(path.to_string_lossy().as_ref()));
+        AudioCapture::deliver(&shared, tx, Ok(file));
+        assert!(crate::export::probe_audio(&path).0);
+        std::fs::remove_file(&path).unwrap();
         assert!(next_file.path().exists());
+    }
+
+    #[test]
+    fn late_sound_after_cancel_or_without_samples_is_not_saved() {
+        for cancel in [true, false] {
+            let (_, _, mut file) = pending_capture();
+            let path = file.path().to_owned();
+            let (cap, tx) = AudioCapture::pending(&file.temp);
+            let shared = cap.shared.clone();
+            if cancel {
+                drop(cap);
+            } else {
+                file.frames = 0;
+                assert!(cap.finish_within(Duration::ZERO, Duration::ZERO).is_err());
+            }
+            AudioCapture::deliver(&shared, tx, Ok(file));
+            assert!(!path.exists());
+        }
     }
 }
