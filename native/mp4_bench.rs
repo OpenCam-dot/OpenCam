@@ -66,11 +66,11 @@ fn measure(
     format: CaptureFormat,
 ) -> Result<u128> {
     let start = Instant::now();
-    let out = export::Mp4Stream::start_with(path, (W, H), FPS, 90, true, encoder, format)?;
+    let mut out = export::Mp4Stream::start_with(path, (W, H), FPS, 90, true, encoder, format)?;
     let mut edit = Vec::new();
     for i in 0..FRAMES {
         let px = &input[i as usize % input.len()];
-        out.push(px.clone(), 1);
+        out.push(px.clone(), 1)?;
         if keep {
             edit.push(frame::Frame::from_rgba(W, H, px, 0));
         }

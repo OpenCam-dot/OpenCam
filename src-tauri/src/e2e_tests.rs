@@ -477,6 +477,124 @@ fn video_flow(kind: VideoFixture) {
     export_and_check(&dir, &project);
 }
 
+/// 프레임 작업을 여러 번 이어서 해도 그림, 순서, 시간과 효과를 한 단계씩 복원해야 한다.
+#[test]
+fn timeline_edits_undo_redo_and_recovery_keep_the_same_frames() -> anyhow::Result<()> {
+    use crate::project::{ReduceMode, Rotate};
+    let mut p = Project::default();
+    p.set_undo_enabled(true);
+    let snapshot = |frames: &[Frame]| {
+        frames.iter().map(|f| (f.width, f.height, f.delay_ms, f.tags, f.rgba())).collect::<Vec<_>>()
+    };
+    p.load((1..=6).map(|i| frame(&blocks([i, 90, 75, 255], GREEN), 100)).collect());
+    let ids = |p: &Project| p.frames.iter().map(|f| f.rgba()[0]).collect::<Vec<_>>();
+    let mut history = vec![snapshot(&p.frames)];
+    macro_rules! step {
+        ($edit:expr, $expected:expr) => {{
+            $edit;
+            assert_eq!(ids(&p), $expected);
+            history.push(snapshot(&p.frames));
+        }};
+    }
+    step!(p.cut(&[3, 1, 3]), [1, 3, 5, 6]);
+    step!(assert!(p.paste(2)), [1, 3, 2, 4, 5, 6]);
+    step!(p.move_by(&[2, 3], -1), [1, 2, 4, 3, 5, 6]);
+    step!(p.move_to_end(&[0, 2], false, true), [1, 2, 4, 3, 5, 6, 1, 4]);
+    step!(p.move_to_end(&[4, 5], true, false), [5, 6, 1, 2, 4, 3, 1, 4]);
+    step!(p.delete(&[7, 6]), [5, 6, 1, 2, 4, 3]);
+    step!(p.reverse(&[0, 2, 4]), [4, 6, 1, 2, 5, 3]);
+    step!(p.cut_range(1, 4), [6, 1, 2, 5]);
+    step!(p.yoyo(&[]), [6, 1, 2, 5, 2, 1]);
+    step!(p.set_delay(&[1, 2], 200), [6, 1, 2, 5, 2, 1]);
+    step!(p.scale_speed(&[1, 2], 0.9), [6, 1, 2, 5, 2, 1]);
+    step!(p.merge(&[1, 2]), [6, 1, 5, 2, 1]);
+    assert_eq!(p.frames[1].delay_ms, 360);
+    step!(p.reduce(&[], ReduceMode::Nth, 3, true), [6, 1, 2, 1]);
+    assert_eq!(p.frames.iter().map(|f| f.delay_ms).sum::<u32>(), 760);
+    step!(p.delete_unselected(&[0, 2]), [6, 2]);
+    p.copy(&[0]);
+    p.resize_rotate(Some(16), Some(12), true, Some(Rotate::Left));
+    assert!(!p.paste(0));
+    assert_eq!((p.frames[0].width, p.frames[0].height), (12, 16));
+    history.push(snapshot(&p.frames));
+    for previous in history.iter().rev().skip(1) {
+        assert!(p.undo());
+        assert_eq!(&snapshot(&p.frames), previous);
+    }
+    assert!(!p.undo());
+    for next in history.iter().skip(1) {
+        assert!(p.redo());
+        assert_eq!(&snapshot(&p.frames), next);
+    }
+    assert!(!p.redo());
+    let dir = TempDir::new();
+    let recovery = dir.path("복구");
+    crate::recovery::save(&recovery, &p.frames, &AtomicBool::new(false))?;
+    assert_eq!(snapshot(&crate::recovery::load(&recovery)?), snapshot(&p.frames));
+    p.restore_initial();
+    assert_eq!(snapshot(&p.frames), history[0]);
+    Ok(())
+}
+
+#[test]
+fn effects_keep_neighbors_timing_and_undo_on_odd_sized_images() {
+    use crate::effects::{Anim, Filter::*, Overlay, Region, TransitionKind::*};
+    use crate::frame::tag;
+    let mut p = Project::default();
+    p.set_undo_enabled(true);
+    let image = RgbaImage::from_fn(17, 13, |x, y| Rgba([(x * 15) as u8, (y * 19) as u8, 70, 255]));
+    let mut other = image.clone();
+    other.get_pixel_mut(3, 4).0 = RED;
+    p.load(vec![frame(&image, 70), frame(&image, 110), frame(&other, 130)]);
+    let original = p.frames.clone();
+    let check = |p: &mut Project, kind: u8| {
+        assert_eq!(p.frames.len(), 3);
+        assert_eq!(p.frames[0].id, original[0].id);
+        for (f, before) in p.frames.iter().zip(&original) {
+            assert_eq!((f.width, f.height, f.delay_ms), (17, 13, before.delay_ms));
+            assert_eq!(f.rgba().len(), 17 * 13 * 4);
+        }
+        assert!(p.frames[1..].iter().any(|f| f.tags & kind != 0));
+        assert!(p.undo());
+        for (f, before) in p.frames.iter().zip(&original) {
+            assert_eq!(f.rgba(), before.rgba());
+            assert_eq!(f.tags, before.tags);
+        }
+    };
+    let region = || Some(Region { x: -1, y: 4, w: 12, h: 13, ellipse: true });
+    for filter in [
+        Brightness { value: 10.0 }, Contrast { value: -20.0 }, Gamma { value: 1.8 },
+        Saturation { value: 50.0 }, Grayscale, Sepia { amount: 50.0 }, Invert, Sharpen { amount: 28.0 },
+        Blur { radius: 2, region: region() }, Mosaic { size: 7, region: region() }, Vignette { amount: 65.0 },
+        Scanline { gap: 3, strength: 40.0 }, Temperature { value: -10.0 }, Monotone { color: [10, 70, 60] },
+        Duotone { dark: [20, 40, 90], light: [200, 250, 242] }, TiltShift { center: 50.0, band: 20.0, radius: 4 },
+        IrisBlur { cx: 50.0, cy: 40.0, rx: 25.0, ry: 30.0, radius: 3, feather: 8.0 },
+        Curve { shadows: 40.0, midtones: 115.0, highlights: 210.0 },
+        Channels { brightness: 5.0, red: 22.0, green: 0.0, blue: -10.0 },
+        WhiteBalance { reference: None }, WhiteBalance { reference: Some([10, 180, 70]) }, Denoise { strength: 2 },
+        Bloom { radius: 3, amount: 50.0, shiny: true }, Cartoon { edges: 30.0, levels: 4 },
+        Print { threshold: 60.0 }, Ascii { cell: 5, color: true }, Afterimage { strength: 60.0 },
+        ChromaKey { color: [0, 0, 70], range: 10.0, adjacent: true, replace: None }, Eraser { region: region() },
+    ] {
+        p.apply_filters(&[1, 2], &[filter]);
+        check(&mut p, tag::FILTER);
+    }
+    for transition in [FadeInWhite, FadeInBlack, FadeOutWhite, FadeOutBlack, Flash, CrossfadeLoop] {
+        p.transition(&[1, 2], transition, 190);
+        check(&mut p, tag::TRANSITION);
+    }
+    for anim in [
+        Anim::None, Anim::Fade, Anim::ZoomIn, Anim::ZoomOut, Anim::Left, Anim::Right, Anim::Top, Anim::Bottom,
+        Anim::FadeSmall, Anim::RotateBig, Anim::RotateSmall,
+    ] {
+        let layer = Overlay {
+            rgba: RED.repeat(25), w: 5, h: 5, x: 4.5, y: 2.0, anim_in: anim, anim_out: anim, in_ms: 100.0, out_ms: 90.0,
+        };
+        p.overlays(&[1, 2], &[layer], tag::INSERT);
+        check(&mut p, tag::INSERT);
+    }
+}
+
 #[test]
 fn png_import_append_export_all_formats() {
     image_flow(|dir| png_fixture(dir, false));

@@ -12,9 +12,49 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 /// 덮어쓰기를 물어본 파일의 실제 이름과 그때의 상태. 연속 이미지의 번호까지 포함한다.
 pub type Overwrites = std::collections::HashMap<PathBuf, String>;
+
+#[derive(Debug)]
+pub struct SavedFiles {
+    pub paths: Vec<PathBuf>,
+    pub versions: Overwrites,
+}
+
+/// 경로와 크기, 저장 시각이 같아도 Windows가 부여한 파일 번호로 구별한다.
+#[cfg(windows)]
+fn opened_state(file: &std::fs::File) -> Result<FileState> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0
+        || (info.nFileIndexHigh, info.nFileIndexLow) == (0, 0)
+    {
+        bail!("원본 파일을 확인할 수 없습니다");
+    }
+    let meta = file.metadata()?;
+    Ok(FileState {
+        id: (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        readonly: meta.permissions().readonly(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn media_version(file: &std::fs::File) -> Result<String> {
+    Ok(opened_state(file)?.version())
+}
+
+pub(crate) fn media_version_at(path: &Path) -> Result<String> {
+    file_version(path)?.context("파일이 없습니다")
+}
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -223,7 +263,7 @@ pub fn export_fit(
     s: &Settings,
     confirmed: Option<&Overwrites>,
     progress: Progress,
-) -> Result<(Vec<PathBuf>, FitInfo)> {
+) -> Result<(SavedFiles, FitInfo)> {
     if !matches!(opt.format, Format::Gif | Format::Webp) {
         bail!("용량에 맞추기는 GIF와 WebP만 사용할 수 있습니다");
     }
@@ -306,7 +346,7 @@ pub fn export_fit(
 
     let dir = create_temp_dir(&std::env::temp_dir(), "opencam_fit")?;
     // 실제 저장은 진행률 50~100%, 한 번에 12.5%씩
-    let result = (|| -> Result<(Vec<PathBuf>, FitInfo)> {
+    let result = (|| -> Result<(SavedFiles, FitInfo)> {
         // 실제로 저장해 본 (단계, 크기)와 그 임시 파일
         let mut real: Vec<(usize, u64)> = vec![];
         let mut temps: Vec<PathBuf> = vec![];
@@ -360,7 +400,7 @@ pub fn export_fit(
             check_cancel()?;
             check_unchanged(path, before).map(|_| ())
         };
-        write_files(&paths, confirmed, check, |_, pending| {
+        let versions = publish_files(&paths, confirmed, check, |_, pending| {
             if std::fs::rename(&temp, pending).is_err() {
                 std::fs::copy(&temp, pending)?;
             }
@@ -374,7 +414,7 @@ pub fn export_fit(
             fitted,
             target_bytes: fit.target_bytes,
         };
-        Ok((paths, info))
+        Ok((SavedFiles { paths, versions }, info))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -596,7 +636,7 @@ fn draw_progress(px: &mut [u8], w: u32, h: u32, pos: f32, s: &Settings) {
 }
 
 pub fn export(frames: &[Frame], path: &Path, opt: &ExportOptions, s: &Settings, progress: Progress) -> Result<Vec<PathBuf>> {
-    export_checked(frames, path, opt, s, None, progress)
+    export_checked(frames, path, opt, s, None, progress).map(|saved| saved.paths)
 }
 
 pub fn export_checked(
@@ -606,7 +646,7 @@ pub fn export_checked(
     s: &Settings,
     confirmed: Option<&Overwrites>,
     progress: Progress,
-) -> Result<Vec<PathBuf>> {
+) -> Result<SavedFiles> {
     let Some(first) = frames.first() else {
         bail!("저장할 프레임이 없습니다");
     };
@@ -620,7 +660,7 @@ pub fn export_checked(
         return png_sequence(&frames, path, confirmed, progress, check_cancel);
     }
     let paths = vec![path.to_path_buf()];
-    write_files(&paths, confirmed, check_cancel, |_, tmp| {
+    let versions = publish_files(&paths, confirmed, check_cancel, |_, tmp| {
         let frames = prepare(frames, opt, s)?;
         match opt.format {
             Format::Gif => gif_direct(&frames, tmp, opt.quality, &opt.protect_colors, gif_keep_tolerance(opt.quality), s, progress),
@@ -629,7 +669,7 @@ pub fn export_checked(
             _ => video(&frames, tmp, opt.format, opt.quality, s, progress),
         }
     })?;
-    Ok(paths)
+    Ok(SavedFiles { paths, versions })
 }
 
 /// 저장하지 않고 예상 크기만 계산 (임시 폴더에 써 보고 지운다).
@@ -1249,56 +1289,98 @@ fn join_webp_parts(parts: &[Vec<u8>]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 모든 프레임이 함께 쓸 256색 팔레트로 줄인다 (APNG는 팔레트가 하나뿐이라서).
-/// 돌려주는 값: (RGB 팔레트, 투명도 표, 프레임마다 색 번호)
-/// 색 번호 매기기는 공유 상태를 바꾸지 않아 결과를 복사해 여러 코어에서 나눠 해도 한 줄로 할 때와 같다.
-fn quantize_shared(frames: &[Frame], quality: u8) -> Result<(Vec<u8>, Vec<u8>, Vec<Vec<u8>>)> {
+/// 모든 프레임이 함께 쓸 256색 팔레트를 만든 뒤 색 번호를 나눠서 저장한다.
+fn indexed_apng(
+    frames: &[Frame],
+    quality: u8,
+    mut enc: png::Encoder<'_, impl Write + Send>,
+    progress: Progress,
+) -> Result<()> {
     let mut attr = imagequant::new();
     attr.set_quality(0, quality.clamp(1, 100))?;
     let mut hist = imagequant::Histogram::new(&attr);
     // 팔레트를 만들 때와 색 번호를 매길 때 모두 압축을 푼 메모리를 그대로 빌려 쓴다.
     let mut pixels = Vec::new();
-    for f in frames {
-        check_cancel()?;
-        f.decode_into(&mut pixels);
-        let mut img = attr.new_image_borrowed(rgba_colors(&pixels), f.width as usize, f.height as usize, 0.0)?;
-        hist.add_image(&attr, &mut img)?;
+    // 복제한 장면은 압축을 한 번만 푼다. 팔레트에는 원래 등장 횟수대로 반영한다.
+    let runs: Vec<_> = frames.chunk_by(|a, b| a.pixels_id() == b.pixels_id()).collect();
+    for run in &runs {
+        run[0].decode_into(&mut pixels);
+        for f in *run {
+            check_cancel()?;
+            let mut img = attr.new_image_borrowed(rgba_colors(&pixels), f.width as usize, f.height as usize, 0.0)?;
+            hist.add_image(&attr, &mut img)?;
+        }
     }
     drop(pixels);
     let mut res = hist.quantize(&attr)?;
     res.set_dithering_level(1.0)?;
-    let mapped = frames
-        .par_iter()
-        .map_init(
-            || (res.clone(), Vec::new()),
-            |(res, pixels), f| -> Result<_> {
-                check_cancel()?;
-                f.decode_into(pixels);
-                let mut img = attr.new_image_borrowed(rgba_colors(pixels), f.width as usize, f.height as usize, 0.0)?;
-                Ok(res.remapped(&mut img)?)
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
-    // 파일에는 팔레트가 하나만 들어간다. 그런데 색 번호를 매길 때마다 팔레트가 조금씩 다듬어져
-    // 프레임마다 팔레트가 다를 수 있다. 마지막 프레임 것을 쓰되, 팔레트가 다른 프레임은
-    // 그 프레임의 색 번호를 파일의 팔레트에서 가장 가까운 색의 번호로 바꿔 준다.
-    // (예전에는 번호를 그대로 써서 앞 프레임의 색이 조금 어긋났다.)
-    let palette = mapped.last().map(|(pal, _)| pal.clone()).unwrap_or_default();
-    let rgb = palette.iter().flat_map(|c| [c.r, c.g, c.b]).collect();
-    let trns = palette.iter().map(|c| c.a).collect();
-    let indices = mapped
-        .into_par_iter()
-        .map(|(pal, mut idx)| {
-            if pal != palette {
-                let table = palette_map(&pal, &palette);
-                for i in idx.iter_mut() {
-                    *i = table[*i as usize];
+    // 마지막 장의 팔레트를 파일 전체에 쓴다. 첫 묶음에서 마지막 장도 함께 변환한다.
+    // 앞 묶음을 쓰는 동안 다음 묶음을 만든다. 한 묶음의 색 번호는 약 16MiB 또는 한 장까지.
+    // 아주 작은 그림은 장마다 붙는 팔레트와 작업 목록도 길어지지 않게 한다.
+    let (last, rest) = runs.split_last().unwrap();
+    let batch = (16 * 1024 * 1024 / (last[0].width as usize * last[0].height as usize)).clamp(1, 128);
+    let mut groups = rest.chunks(batch);
+    let map = |group: &[&[Frame]], extra: &[&[Frame]]| {
+        group
+            .par_iter()
+            .chain(extra.par_iter())
+            .map_init(
+                || (res.clone(), Vec::new()),
+                |(res, pixels), run| -> Result<_> {
+                    check_cancel()?;
+                    let f = &run[0];
+                    f.decode_into(pixels);
+                    let mut img =
+                        attr.new_image_borrowed(rgba_colors(pixels), f.width as usize, f.height as usize, 0.0)?;
+                    Ok(res.remapped(&mut img)?)
+                },
+            )
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut current = map(groups.next().unwrap_or_default(), std::slice::from_ref(last))?;
+    let (palette, last_pixels) = current.pop().unwrap();
+    let rgb: Vec<u8> = palette.iter().flat_map(|c| [c.r, c.g, c.b]).collect();
+    let trns: Vec<u8> = palette.iter().map(|c| c.a).collect();
+    enc.set_color(png::ColorType::Indexed);
+    enc.set_palette(rgb);
+    if trns.iter().any(|&a| a < 255) {
+        enc.set_trns(trns);
+    }
+    let mut writer = enc.write_header()?;
+    let mut i = 0;
+    let mut remaining = runs.iter();
+    let mut write_run = |idx: &[u8]| -> Result<()> {
+        for f in *remaining.next().unwrap() {
+            write_apng_frame(&mut writer, f.delay_ms, idx)?;
+            i += 1;
+            progress(i as f32 / frames.len() as f32, "APNG 저장 중");
+        }
+        Ok(())
+    };
+    while !current.is_empty() {
+        let next = groups.next().unwrap_or_default();
+        let (written, mapped) = rayon::join(
+            || -> Result<()> {
+                for (pal, mut idx) in current {
+                    // 색 번호를 매길 때 각 장의 팔레트가 조금씩 달라질 수 있다.
+                    if pal != palette {
+                        let table = palette_map(&pal, &palette);
+                        for i in idx.iter_mut() {
+                            *i = table[*i as usize];
+                        }
+                    }
+                    write_run(&idx)?;
                 }
-            }
-            idx
-        })
-        .collect();
-    Ok((rgb, trns, indices))
+                Ok(())
+            },
+            || map(next, &[]),
+        );
+        written?;
+        current = mapped?;
+    }
+    write_run(&last_pixels)?;
+    writer.finish()?;
+    Ok(())
 }
 
 /// from 팔레트의 색 번호를 to 팔레트에서 가장 가까운 색의 번호로 바꾸는 표
@@ -1350,42 +1432,30 @@ fn apng(frames: &[Frame], path: &Path, s: &Settings, progress: Progress) -> Resu
     let file = BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(file, w, h);
     enc.set_depth(png::BitDepth::Eight);
-    // 256색: 모든 프레임에 같은 팔레트
-    let indexed = if s.apng_256_colors {
-        progress(0.0, "APNG 색 줄이는 중");
-        let (rgb, trns, idx) = quantize_shared(frames, 90)?;
-        enc.set_color(png::ColorType::Indexed);
-        enc.set_palette(rgb);
-        if trns.iter().any(|&a| a < 255) {
-            enc.set_trns(trns);
-        }
-        Some(idx)
-    } else {
-        enc.set_color(png::ColorType::Rgba);
-        None
-    };
     enc.set_compression(png::Compression::Fast);
     // APNG의 num_plays는 0이면 무한 반복
     let count = frames.iter().map(|f| apng_delays(f.delay_ms).count()).sum::<usize>();
     enc.set_animated(u32::try_from(count)?, plays(s.apng_finite_loop, s.apng_loop_count).map_or(0, u32::from))?;
+    if s.apng_256_colors {
+        progress(0.0, "APNG 색 줄이는 중");
+        return indexed_apng(frames, 90, enc, progress);
+    }
+    enc.set_color(png::ColorType::Rgba);
     let mut writer = enc.write_header()?;
     for (i, f) in frames.iter().enumerate() {
-        let rgba;
-        let pixels = match &indexed {
-            Some(idx) => &idx[i],
-            None => {
-                rgba = f.rgba();
-                &rgba
-            }
-        };
-        for (num, den) in apng_delays(f.delay_ms) {
-            check_cancel()?;
-            writer.set_frame_delay(num, den)?;
-            writer.write_image_data(pixels)?;
-        }
+        write_apng_frame(&mut writer, f.delay_ms, &f.rgba())?;
         progress((i + 1) as f32 / frames.len() as f32, "APNG 저장 중");
     }
     writer.finish()?;
+    Ok(())
+}
+
+fn write_apng_frame(writer: &mut png::Writer<impl Write>, ms: u32, pixels: &[u8]) -> Result<()> {
+    for (num, den) in apng_delays(ms) {
+        check_cancel()?;
+        writer.set_frame_delay(num, den)?;
+        writer.write_image_data(pixels)?;
+    }
     Ok(())
 }
 
@@ -1482,6 +1552,28 @@ fn output_frames_until(t: u64, fps_num: u64, fps_den: u64, written: u64) -> u64 
     (((n * 2 + d) / (d * 2)) as u64).max(written)
 }
 
+/// 긴 정지 화면은 픽셀을 한 번만 보내고 내장 인코더에서 같은 시간만큼 반복한다.
+/// (원본 번호, 다음 전송 프레임 번호, 생략한 칸 수). 시간 식이 너무 길어지지 않게 32곳만 줄인다.
+fn video_holds(frames: &[Frame], fps: (u64, u64)) -> Vec<(usize, u64, u64)> {
+    let mut holds = Vec::new();
+    let (mut ms, mut written, mut skipped) = (0, 0, 0);
+    for (i, f) in frames.iter().enumerate() {
+        ms += u64::from(f.delay_ms);
+        let until = output_frames_until(ms, fps.0, fps.1, written);
+        let count = until - written;
+        if count >= 12 && holds.len() < 32 {
+            holds.push((i, written + 1 - skipped, count - 1));
+            skipped += count - 1;
+        }
+        written = until;
+    }
+    // 짧은 장면이 대부분이면 시간 변환을 거치지 않는 편이 낫다.
+    if skipped < written.div_ceil(2) || written > (1 << 53) {
+        holds.clear();
+    }
+    holds
+}
+
 fn video(frames: &[Frame], path: &Path, format: Format, quality: u8, s: &Settings, progress: Progress) -> Result<()> {
     check_cancel()?;
     let fps = video_rate(frames.iter().map(|f| f.delay_ms));
@@ -1526,10 +1618,21 @@ fn encode_video(
     let matte = matches!(format, Format::Mp4 | Format::Avif)
         .then(|| if s.mp4_replace_transparent { bgr(s.transparent_replace_color) } else { [0, 0, 0] });
     // 홀수 크기 WebM(yuva420p)에서 기본 검은 테두리가 남지 않게 투명으로 채운다
-    let pad = match matte {
+    let mut pad = match matte {
         Some([r, g, b]) => format!("pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=#{r:02x}{g:02x}{b:02x}"),
         None => "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=black@0".into(),
     };
+    let holds =
+        if format == Format::Mp4 && enc == H264::Cpu { video_holds(frames, (fps_num, fps_den)) } else { Vec::new() };
+    if !holds.is_empty() {
+        // N은 0부터 시작한다. 다음 장면과 영상 끝의 시각을 생략한 칸만큼 뒤로 옮긴다.
+        // 인코더에 필요한 색으로 한 번 바꾼 뒤 반복해야 같은 화면을 매번 다시 변환하지 않는다.
+        pad.push_str(",format=yuv420p,setpts='N");
+        for (_, start, skip) in &holds {
+            pad.push_str(&format!("+{skip}*gte(N,{start})"));
+        }
+        pad.push_str(&format!("',fps={fps_num}/{fps_den}"));
+    }
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
         .args(["-s", &format!("{w}x{h}"), "-r", &format!("{fps_num}/{fps_den}"), "-i", "pipe:0"])
         // yuv420p는 가로·세로가 짝수여야 한다
@@ -1556,6 +1659,7 @@ fn encode_video(
         let mut px = Vec::new();
         let mut decoded = None;
         let mut written = 0u64; // 지금까지 넣은 출력 프레임 수
+        let mut holds = holds.iter().peekable();
         let mut t = 0u64;
         for (i, f) in frames.iter().enumerate() {
             check_cancel()?;
@@ -1576,7 +1680,8 @@ fn encode_video(
                 }
                 decoded = Some(f.pixels_id());
             }
-            for _ in written..until {
+            let count = if holds.next_if(|h| h.0 == i).is_some() { 1 } else { until - written };
+            for _ in 0..count {
                 check_cancel()?;
                 stdin.write_all(&px)?;
             }
@@ -1647,13 +1752,79 @@ fn queue_frames(frame_bytes: usize) -> usize {
     (64 * 1024 * 1024 / frame_bytes.max(1)).clamp(1, 8)
 }
 
+// 전송 실패 직후에도 인코더가 앞서 받은 화면을 한동안 처리할 수 있다.
+const ENCODER_IDLE: Duration = Duration::from_secs(30);
+
+// Windows의 강제 종료는 파일을 바로 놓지 않을 수 있다. 정리할 시간을 주되 끝없이 기다리지 않는다.
+fn stop_encoder(child: &mut std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    let _ = child.kill();
+    let _ = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 2_000) };
+}
+
+fn encoder_progress(child: &std::process::Child, target: &RecordingTemp) -> impl PartialEq + use<> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+
+    let mut io = IO_COUNTERS::default();
+    let transferred = unsafe { GetProcessIoCounters(HANDLE(child.as_raw_handle()), &mut io) }
+        .ok()
+        .map(|_| (io.ReadTransferCount, io.WriteTransferCount));
+    // Wine에서는 쓰는 중에도 위 통계가 0일 수 있다. 처음 확보한 파일 자체도 확인한다.
+    let output = target.file.as_ref().and_then(|file| file.metadata().ok());
+    (transferred, output.map(|m| (m.len(), m.modified().ok())))
+}
+
+fn wait_for_encoder(
+    child: &mut std::process::Child,
+    target: &RecordingTemp,
+    idle: Duration,
+) -> Result<std::process::ExitStatus> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    let handle = HANDLE(child.as_raw_handle());
+    let mut last = encoder_progress(child, target);
+    loop {
+        match unsafe { WaitForSingleObject(handle, idle.as_millis() as u32) } {
+            WAIT_OBJECT_0 => return Ok(child.wait()?),
+            WAIT_TIMEOUT => {
+                let now = encoder_progress(child, target);
+                if now == last {
+                    break;
+                }
+                last = now;
+            }
+            _ => {
+                let err = std::io::Error::last_os_error();
+                stop_encoder(child);
+                return Err(err.into());
+            }
+        }
+    }
+    stop_encoder(child);
+    bail!("MP4를 마무리하는 중 인코더가 응답하지 않습니다")
+}
+
+/// 인코더가 정상적으로 마무리한 파일. 전송이 끊긴 경우에도 소리를 합칠 수 있도록 경로를 보존한다.
+#[derive(Debug)]
+pub struct SavedMp4 {
+    pub path: PathBuf,
+    pub partial: bool,
+}
+
 /// 녹화하면서 MP4로 바로 저장. 프레임은 다른 스레드에서 ffmpeg로 보낸다.
 pub struct Mp4Stream {
     target: RecordingTemp,
     pub format: CaptureFormat,
     child: std::process::Child,
     frame_bytes: usize,
-    tx: Option<std::sync::mpsc::SyncSender<(std::sync::Arc<Vec<u8>>, u32)>>,
+    tx: Option<crossbeam_channel::Sender<(std::sync::Arc<Vec<u8>>, u32)>>,
     writer: Option<std::thread::JoinHandle<()>>,
     /// ffmpeg가 더 받지 못하게 됐다 (디스크가 가득 참, ffmpeg가 꺼짐 등)
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1696,10 +1867,19 @@ impl Mp4Stream {
         cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         // 두 창에서 같은 시각에 녹화해도 다른 창의 영상을 덮어쓰지 않는다.
         let target = RecordingTemp::create(path).context("새 MP4 파일을 만들 수 없습니다")?;
-        let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
+        let child = cmd.spawn().context("ffmpeg 실행 실패")?;
+        Self::with_writer(target, child, format, frame_bytes)
+    }
+
+    fn with_writer(
+        target: RecordingTemp,
+        mut child: std::process::Child,
+        format: CaptureFormat,
+        frame_bytes: usize,
+    ) -> Result<Self> {
         let mut stdin = BufWriter::new(child.stdin.take().unwrap());
         // 녹화가 잠깐 밀려도 버틸 만큼만 쌓아 둔다 (너무 밀리면 녹화가 기다린다)
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(std::sync::Arc<Vec<u8>>, u32)>(queue_frames(frame_bytes));
+        let (tx, rx) = crossbeam_channel::bounded::<(std::sync::Arc<Vec<u8>>, u32)>(queue_frames(frame_bytes));
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = failed.clone();
         let writer = std::thread::Builder::new()
@@ -1717,10 +1897,7 @@ impl Mp4Stream {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             })
-            .inspect_err(|_| {
-                let _ = child.kill();
-                let _ = child.wait();
-            })
+            .inspect_err(|_| stop_encoder(&mut child))
             .context("MP4 기록을 시작할 수 없습니다")?;
         Ok(Mp4Stream {
             target,
@@ -1737,35 +1914,128 @@ impl Mp4Stream {
         self.target.path()
     }
 
+    /// GPU 영상은 큰 픽셀 배열과 전송 스레드 없이 이미 준비한 공유 화면을 쓴다.
+    pub(crate) fn start_shared(
+        path: &Path,
+        connect: impl FnOnce(&mut std::process::Child) -> Result<()>,
+    ) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let target = RecordingTemp::create(path)?;
+        let mut child = opencam_media::gpu_command(path)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let ready = (|| -> Result<()> {
+            connect(&mut child)?;
+            let mut stdout = child.stdout.take().context("GPU 응답 통로를 열 수 없습니다")?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new().name("opencam-gpu-ready".into()).spawn(move || {
+                let mut ack = [0];
+                let _ = tx.send(stdout.read_exact(&mut ack).is_ok() && ack == *b"1");
+            })?;
+            if !rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or(false) {
+                bail!("GPU 인코더를 시작할 수 없습니다");
+            }
+            Ok(())
+        })();
+        if let Err(err) = ready {
+            stop_encoder(&mut child);
+            return Err(err);
+        }
+        Ok(Self {
+            target,
+            format: CaptureFormat::Rgb24,
+            child,
+            frame_bytes: 0,
+            tx: None,
+            writer: None,
+            failed: Default::default(),
+        })
+    }
+
+    /// 공유 화면을 읽을 횟수. 0은 정상 종료다.
+    pub(crate) fn shared_frame(&mut self, copies: u32) -> Result<()> {
+        self.child.stdin.as_mut().context("GPU 전송이 끝났습니다")?.write_all(&copies.to_le_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn transfer_failed(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// 더 저장할 수 없게 됐나 (디스크가 가득 참 등). 녹화하는 쪽이 보고 녹화를 멈춘다.
     pub fn failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// 같은 화면을 copies장 넣는다 (화면이 안 바뀐 시간만큼)
-    pub fn push(&self, px: std::sync::Arc<Vec<u8>>, copies: u32) {
-        if copies > 0
-            && let Some(tx) = &self.tx
-            && (px.len() != self.frame_bytes || tx.send((px, copies)).is_err())
-        {
-            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+    /// 대기열이 찼으면 자리가 날 때까지 기다리되 읽기와 쓰기가 모두 멈추면 녹화를 중단한다.
+    pub fn push(&mut self, px: std::sync::Arc<Vec<u8>>, copies: u32) -> Result<()> {
+        self.push_with_timeout(px, copies, ENCODER_IDLE)
     }
 
-    /// 다 넣고 파일을 마무리한다
-    pub fn finish(mut self) -> Result<PathBuf> {
+    fn push_with_timeout(&mut self, px: std::sync::Arc<Vec<u8>>, copies: u32, idle: Duration) -> Result<()> {
+        use crossbeam_channel::{SendTimeoutError, TrySendError};
+
+        if copies == 0 {
+            return Ok(());
+        }
+        let tx = self.tx.as_ref().context("MP4 전송 통로가 닫혔습니다")?;
+        if px.len() != self.frame_bytes {
+            self.transfer_failed();
+            bail!("MP4에 넣을 화면 크기가 바뀌었습니다");
+        }
+        match tx.try_send((px, copies)) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(mut pending)) => loop {
+                let before = encoder_progress(&self.child, &self.target);
+                match tx.send_timeout(pending, idle) {
+                    Ok(()) => return Ok(()),
+                    Err(SendTimeoutError::Disconnected(_)) => break,
+                    Err(SendTimeoutError::Timeout(frame)) => {
+                        if encoder_progress(&self.child, &self.target) == before {
+                            self.transfer_failed();
+                            stop_encoder(&mut self.child);
+                            bail!("화면을 보내는 중 MP4 인코더가 응답하지 않습니다");
+                        }
+                        pending = frame;
+                    }
+                }
+            },
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+        self.transfer_failed();
+        bail!("MP4 인코더로 화면을 보낼 수 없습니다")
+    }
+
+    pub fn finish(self) -> Result<SavedMp4> {
+        self.finish_with_timeout(ENCODER_IDLE)
+    }
+
+    fn finish_with_timeout(mut self, idle: Duration) -> Result<SavedMp4> {
+        let shared = self.child.stdin.is_some();
+        if shared {
+            if self.shared_frame(0).is_err() {
+                self.transfer_failed();
+            }
+            drop(self.child.stdin.take());
+        }
         drop(self.tx.take());
+        // 전송 스레드는 가득 찬 파이프에서 기다릴 수 있다. 인코더가 종료돼야 쓰기도 풀린다.
+        let status = wait_for_encoder(&mut self.child, &self.target, idle);
         if let Some(w) = self.writer.take()
+            && status.is_ok()
             && w.join().is_err()
         {
-            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.transfer_failed();
         }
-        let status = self.child.wait().inspect_err(|_| {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        });
-        if status.as_ref().is_ok_and(|s| s.success()) && !self.failed() {
-            return Ok(self.target.keep());
+        if status.as_ref().is_ok_and(|s| s.success()) {
+            let partial = self.failed();
+            if !partial || (shared && self.target.path().metadata().is_ok_and(|m| m.len() > 0)) {
+                return Ok(SavedMp4 { path: self.target.keep(), partial });
+            }
         }
         // 기록이 중간에 끊겨도 이미 담은 영상은 복구할 수 있다. 빈 파일만 지운다.
         if !self.target.path().metadata().is_ok_and(|m| m.len() == 0) {
@@ -1779,15 +2049,11 @@ impl Drop for Mp4Stream {
     /// finish 없이 버려졌으면(녹화 시작 실패, 화면이 한 장도 없음) ffmpeg를 끄고 만들던 파일을 지운다.
     /// 그냥 두면 빈 MP4가 저장 폴더에 남았다.
     fn drop(&mut self) {
-        if self.tx.is_none() {
+        if self.tx.is_none() && self.child.stdin.is_none() {
             return; // finish가 이미 마무리했다
         }
         drop(self.tx.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
-        }
+        stop_encoder(&mut self.child);
         // 인코더가 파일을 놓은 뒤 target이 정리한다.
     }
 }
@@ -1822,7 +2088,7 @@ impl RecordingTemp {
         std::fs::create_dir_all(dir)?;
         loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".opencam-{}-{seq}.{kind}.tmp", std::process::id());
+            let name = format!(".opencam-{}-{seq}.{kind}", std::process::id());
             let path = dir.join(name);
             match Self::create(&path) {
                 Ok(temp) => return Ok(temp),
@@ -1833,14 +2099,15 @@ impl RecordingTemp {
     }
 
     pub(crate) fn audio(video: &Path) -> Result<Self> {
-        Self::reserve(video, "audio")
+        // 소리를 합치지 못하면 이름을 바꾸거나 복사하지 않고도 열 수 있게 한다.
+        Self::reserve(video, "audio.m4a")
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn keep(&mut self) -> PathBuf {
+    pub(crate) fn keep(&mut self) -> PathBuf {
         std::mem::take(&mut self.path)
     }
 }
@@ -1877,8 +2144,8 @@ pub(crate) struct VideoForMux<'a> {
 
 impl<'a> VideoForMux<'a> {
     pub(crate) fn new(path: &'a Path) -> Result<Self> {
-        let meta = file_state(path)?.filter(|m| m.is_file()).context("녹화한 영상을 찾을 수 없습니다")?;
-        Ok(Self { path, original: FileState::of(&meta) })
+        let original = file_state(path)?.context("녹화한 영상을 찾을 수 없습니다")?;
+        Ok(Self { path, original })
     }
 }
 
@@ -1890,7 +2157,7 @@ pub(crate) fn finish_mp4(input: &VideoForMux<'_>, audio: Option<&Path>, total: s
     check_unchanged(video, Some(input.original))?;
     let mut cmd = ffmpeg()?;
     // 새 파일로 만든 뒤 성공했을 때만 원래 파일과 바꾼다
-    let mut tmp = RecordingTemp::reserve(video, "mux")?;
+    let mut tmp = RecordingTemp::reserve(video, "mux.tmp")?;
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(video);
     if let Some(audio) = audio {
         cmd.arg("-i").arg(audio).args(["-map", "0:v:0", "-map", "1:a:0"]);
@@ -1902,7 +2169,8 @@ pub(crate) fn finish_mp4(input: &VideoForMux<'_>, audio: Option<&Path>, total: s
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let status = cmd.status().context("ffmpeg 실행 실패")?;
+    let mut child = cmd.spawn().context("ffmpeg 실행 실패")?;
+    let status = wait_for_encoder(&mut child, &tmp, ENCODER_IDLE)?;
     if !status.success() {
         bail!("ffmpeg 종료 코드 {:?}", status.code());
     }
@@ -1966,17 +2234,17 @@ fn png_sequence(
     confirmed: Option<&Overwrites>,
     progress: Progress,
     check: impl Fn() -> Result<()> + Sync,
-) -> Result<Vec<PathBuf>> {
+) -> Result<SavedFiles> {
     let paths = png_sequence_paths(path, frames.len());
     let done = std::sync::atomic::AtomicUsize::new(0);
-    write_files(&paths, confirmed, &check, |i, temp| {
+    let versions = publish_files(&paths, confirmed, &check, |i, temp| {
         let f = &frames[i];
         write_png(temp, f.width, f.height, &f.rgba())?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         progress(n as f32 / frames.len() as f32, "PNG 저장 중");
         Ok(())
     })?;
-    Ok(paths)
+    Ok(SavedFiles { paths, versions })
 }
 
 /// 이전 실행에서 남긴 원본이나 다른 저장 작업의 파일을 건드리지 않도록 새 폴더만 쓴다.
@@ -2002,8 +2270,17 @@ pub(crate) fn write_files(
     check: impl Fn() -> Result<()> + Sync,
     write: impl Fn(usize, &Path) -> Result<()> + Sync,
 ) -> Result<()> {
+    publish_files(paths, confirmed, check, write).map(|_| ())
+}
+
+fn publish_files(
+    paths: &[PathBuf],
+    confirmed: Option<&Overwrites>,
+    check: impl Fn() -> Result<()> + Sync,
+    write: impl Fn(usize, &Path) -> Result<()> + Sync,
+) -> Result<Overwrites> {
     use std::fs;
-    let Some(first) = paths.first() else { return Ok(()) };
+    let Some(first) = paths.first() else { return Ok(Overwrites::new()) };
     let dir = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let originals = paths.iter().map(|path| original(path, confirmed)).collect::<Result<Vec<_>>>()?;
@@ -2029,14 +2306,22 @@ pub(crate) fn write_files(
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
         let mut backups = Vec::with_capacity(paths.len());
+        let mut versions = Overwrites::new();
         let result: Result<()> = temps.iter().zip(paths).enumerate().try_for_each(|(index, (src, dst))| {
             check()?;
-            // 다음 파일에서 실패하면 이번 파일을 되돌려야 한다. 내보낸 뒤 다른 곳에서 고친 파일은 건드리지 않는다.
+            // 옮기기 전에 기록한다. 완료 창이 뜨기 전에 같은 경로에 생긴 다른 파일을 지우면 안 된다.
             let more = index + 1 < paths.len();
-            let written = if more { Some(FileState::of(&fs::metadata(src)?)) } else { None };
+            let written = if more || confirmed.is_some() { file_state(src)? } else { None };
+            if let Some(state) = written
+                && confirmed.is_some()
+            {
+                versions.insert(dst.clone(), state.version());
+            }
             let backup = replace_file(src, dst, &stage, more, originals[index])
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
-            if let Some(written) = written {
+            if more
+                && let Some(written) = written
+            {
                 backups.push((backup, written));
             }
             Ok(())
@@ -2059,7 +2344,7 @@ pub(crate) fn write_files(
             }
             return Err(error);
         }
-        Ok(())
+        Ok(versions)
     })();
     if !keep {
         let _ = fs::remove_dir_all(&stage);
@@ -2069,16 +2354,16 @@ pub(crate) fn write_files(
 
 #[derive(Clone, Copy, PartialEq)]
 struct FileState {
+    #[cfg(windows)]
+    id: (u32, u32, u32),
     len: u64,
     modified: Option<std::time::SystemTime>,
+    readonly: bool,
+    #[cfg(not(windows))]
     created: Option<std::time::SystemTime>,
 }
 
 impl FileState {
-    fn of(m: &std::fs::Metadata) -> Self {
-        Self { len: m.len(), modified: m.modified().ok(), created: m.created().ok() }
-    }
-
     // 웹뷰의 숫자로 왕복하면 나노초 단위의 차이가 사라지므로 문자열로 보낸다.
     fn version(self) -> String {
         let nanos = |time: Option<std::time::SystemTime>| {
@@ -2087,16 +2372,20 @@ impl FileState {
                 Err(e) => -(e.duration().as_nanos() as i128),
             })
         };
-        format!("{}:{:?}:{:?}", self.len, nanos(self.created), nanos(self.modified))
+        #[cfg(windows)]
+        let id = self.id;
+        #[cfg(not(windows))]
+        let id = nanos(self.created);
+        format!("{}:{id:?}:{:?}", self.len, nanos(self.modified))
     }
 }
 
 pub fn file_version(path: &Path) -> Result<Option<String>> {
-    Ok(file_state(path)?.as_ref().map(|m| FileState::of(m).version()))
+    Ok(file_state(path)?.map(FileState::version))
 }
 
 fn original(path: &Path, confirmed: Option<&Overwrites>) -> Result<Option<FileState>> {
-    let current = file_state(path)?.as_ref().map(FileState::of);
+    let current = file_state(path)?;
     if let Some(known) = confirmed
         && current.map(FileState::version).as_ref() != known.get(path)
     {
@@ -2105,17 +2394,38 @@ fn original(path: &Path, confirmed: Option<&Overwrites>) -> Result<Option<FileSt
     Ok(current)
 }
 
-fn file_state(path: &Path) -> Result<Option<std::fs::Metadata>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) => Ok(Some(m)),
+fn file_state(path: &Path) -> Result<Option<FileState>> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        std::fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::symlink_metadata(path);
+    match file {
+        #[cfg(windows)]
+        Ok(file) => opened_state(&file).map(Some),
+        #[cfg(not(windows))]
+        Ok(m) if m.is_file() => Ok(Some(FileState {
+            len: m.len(),
+            modified: m.modified().ok(),
+            created: m.created().ok(),
+            readonly: m.permissions().readonly(),
+        })),
+        #[cfg(not(windows))]
+        Ok(_) => bail!("원본 파일을 확인할 수 없습니다"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("{}을 확인할 수 없습니다", path.display())),
     }
 }
 
-fn check_unchanged(path: &Path, before: Option<FileState>) -> Result<Option<std::fs::Metadata>> {
+fn check_unchanged(path: &Path, before: Option<FileState>) -> Result<Option<FileState>> {
     let current = file_state(path)?;
-    if current.as_ref().map(FileState::of) != before {
+    if current != before {
         bail!("저장 중에 원본이 바뀌었습니다. 파일을 확인하고 다시 저장해 주세요");
     }
     Ok(current)
@@ -2174,7 +2484,7 @@ fn replace_file(
         return Ok(None);
     }
     let backup = match check_unchanged(dst, before)? {
-        Some(meta) if !meta.is_file() || meta.permissions().readonly() => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
+        Some(state) if state.readonly => bail!("덮어쓸 수 없는 파일이나 폴더입니다"),
         Some(_) if needs_backup => {
             // 이름 변경을 막은 파일도 하드 링크는 생길 수 있다. 잠긴 동안은 그 링크도 지울 수 없다.
             #[cfg(windows)]
@@ -2354,7 +2664,7 @@ mod tests {
         let mut decoded = Vec::new();
         for format in [CaptureFormat::Rgba, CaptureFormat::Rgb24] {
             let path = dir.join(format!("{format:?}.mp4"));
-            let stream = Mp4Stream::start_with(&path, (321, 181), 10, 90, true, H264::Cpu, format)?;
+            let mut stream = Mp4Stream::start_with(&path, (321, 181), 10, 90, true, H264::Cpu, format)?;
             for i in 0..5 {
                 let mut px = Vec::new();
                 for y in 0..181 {
@@ -2363,7 +2673,7 @@ mod tests {
                         px.extend_from_slice(&color[..format.bytes()]);
                     }
                 }
-                stream.push(std::sync::Arc::new(px), 2);
+                stream.push(std::sync::Arc::new(px), 2)?;
             }
             stream.finish()?;
             let info = crate::import::probe_video(&path.to_string_lossy())?;
@@ -2460,6 +2770,212 @@ mod tests {
         Ok(())
     }
 
+    // 실제 GPU 없이 내장 코덱을 작업 프로세스로 쓴다. 화면이나 소리는 수집하지 않는다.
+    fn test_shared_encoder(path: &Path, cmd: &mut std::process::Command) -> Result<Mp4Stream> {
+        let target = RecordingTemp::create(path)?;
+        let child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        Ok(Mp4Stream {
+            target,
+            child,
+            format: CaptureFormat::Rgb24,
+            frame_bytes: 0,
+            tx: None,
+            writer: None,
+            failed: Default::default(),
+        })
+    }
+
+    fn busy_encoder(seconds: &str) -> Result<std::process::Command> {
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=16x16:r=10"])
+            .args(["-t", seconds, "-f", "null", "-"]);
+        Ok(cmd)
+    }
+
+    fn busy_shared_encoder(path: &Path, seconds: &str) -> Result<Mp4Stream> {
+        test_shared_encoder(path, &mut busy_encoder(seconds)?)
+    }
+
+    fn stalled_pipe(path: &Path, bytes: usize) -> Result<Mp4Stream> {
+        let target = RecordingTemp::create(path)?;
+        let child = busy_encoder("8")?.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        Mp4Stream::with_writer(target, child, CaptureFormat::Rgb24, bytes)
+    }
+
+    #[test]
+    fn stalled_pipe_releases_a_full_queue_and_allows_another_recording() -> Result<()> {
+        let dir = image_test_dir("full_queue");
+        let path = dir.join("다음.mp4");
+        let px = std::sync::Arc::new(vec![0; 1024 * 1024 * 3]);
+        let mut stream = stalled_pipe(&path, px.len())?;
+        let idle = Duration::from_millis(500);
+        // 한 장은 쓰다가 막히고 나머지는 대기열을 채운다. 다음 전송이 무한히 기다리면 안 된다.
+        for _ in 0..=queue_frames(px.len()) {
+            stream.push_with_timeout(px.clone(), 1, idle)?;
+        }
+        let start = std::time::Instant::now();
+        let err = stream.push_with_timeout(px, 1, idle).unwrap_err();
+        assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
+        assert!(stream.failed() && stream.finish().is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(!path.exists());
+        let mut next = Mp4Stream::start(&path, 16, 16, 10, 80, true)?;
+        next.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 1)?;
+        assert!(!next.finish()?.partial);
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 100);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn full_queue_waits_while_the_encoder_is_reading_frames() -> Result<()> {
+        let dir = image_test_dir("slow_pipe");
+        let path = dir.join("늦은 전송.mp4");
+        let target = RecordingTemp::create(&path)?;
+        let child = ffmpeg()?
+            .args(["-y", "-v", "error", "-re", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "128x128"])
+            .args(["-r", "20", "-i", "pipe:0", "-c:v", "libx264", "-tune", "zerolatency", "-flush_packets", "1"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let px = std::sync::Arc::new(vec![40; 128 * 128 * 3]);
+        let mut stream = Mp4Stream::with_writer(target, child, CaptureFormat::Rgb24, px.len())?;
+        // 첫 요청의 반복을 끝내기까지 대기열이 비지 않는다. 기다리는 동안 같은 요청을 두 번 넣어도 안 된다.
+        let queued = queue_frames(px.len());
+        stream.push(px.clone(), 50)?;
+        for _ in 0..queued {
+            stream.push(px.clone(), 1)?;
+        }
+        let start = std::time::Instant::now();
+        let idle = Duration::from_millis(700);
+        stream.push_with_timeout(px, 1, idle)?;
+        assert!(start.elapsed() > idle);
+        assert!(!stream.finish()?.partial);
+        let info = crate::import::probe_video(&path.to_string_lossy())?;
+        assert_eq!(info.duration_ms, (51 + queued as u64) * 50);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_pipe_times_out_during_write_and_after_input_closed() -> Result<()> {
+        let dir = image_test_dir("stalled_pipe");
+        let path = dir.join("남은 영상.mp4");
+        for bytes in [3 * 1024 * 1024, 3] {
+            let mut stream = stalled_pipe(&path, bytes)?;
+            std::fs::write(&path, b"partial")?;
+            stream.push(std::sync::Arc::new(vec![0; bytes]), 1)?;
+            let start = std::time::Instant::now();
+            let err = stream.finish_with_timeout(Duration::from_millis(500)).unwrap_err();
+            assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert_eq!(std::fs::read(&path)?, b"partial");
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_shared_encoder_does_not_block_the_next_recording() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let dir = image_test_dir("stalled_encoder");
+        let path = dir.join("중단.mp4");
+        let mut stream = busy_shared_encoder(&path, "6")?;
+        std::fs::write(&path, b"partial")?;
+        stream.shared_frame(1)?;
+        stream.transfer_failed();
+        let start = Instant::now();
+        let err = stream.finish_with_timeout(Duration::from_millis(500)).unwrap_err();
+        assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(std::fs::read(&path)?, b"partial");
+        std::fs::remove_file(&path)?;
+
+        let mut next = Mp4Stream::start(&path, 16, 16, 10, 80, true)?;
+        next.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 1)?;
+        assert_eq!(next.finish()?.path, path);
+        assert!(path.metadata()?.len() > 0);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_shared_encoder_gets_time_to_finish() -> Result<()> {
+        let dir = image_test_dir("finishing_encoder");
+        let path = dir.join("정상.mp4");
+        let stream = busy_shared_encoder(&path, "1.5")?;
+        assert_eq!(stream.finish()?.path, path);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    fn growing_shared_encoder(path: &Path, rate: &str, seconds: u32) -> Result<Mp4Stream> {
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-y", "-v", "error", "-re", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size=320x180:rate={rate}:duration={seconds}"))
+            .args(["-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
+            .args(["-crf", "16", "-pix_fmt", "yuv420p"])
+            .args(["-flush_packets", "1", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(path);
+        test_shared_encoder(path, &mut cmd)
+    }
+
+    #[test]
+    fn failed_transfer_keeps_the_video_already_being_written() -> Result<()> {
+        let dir = image_test_dir("finishing_after_transfer_failure");
+        let path = dir.join("전송 지연.mp4");
+        // 첫 2초에 파일 크기가 그대로여도 그 뒤에 쓰는 화면까지 남아야 한다.
+        let stream = growing_shared_encoder(&path, "1/4", 12)?;
+        let start = std::time::Instant::now();
+        while path.metadata()?.len() == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stream.transfer_failed();
+        let saved = stream.finish()?;
+        assert!(saved.partial);
+        assert_eq!(saved.path, path);
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 12_000);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "30초가 지나도 저장 중인 합성 영상은 끝까지 기다린다"]
+    fn growing_shared_mp4_survives_the_idle_check() -> Result<()> {
+        let dir = image_test_dir("growing_encoder");
+        let path = dir.join("저장 중.mp4");
+        let stream = growing_shared_encoder(&path, "10", 35)?;
+        assert_eq!(stream.finish()?.path, path);
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 35_000);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "마지막 장에서 멈춘 인코더의 실제 대기 시간(30~60초)을 확인한다"]
+    fn stalled_last_shared_frame_times_out_without_another_push() -> Result<()> {
+        let dir = image_test_dir("stalled_last_frame");
+        let path = dir.join("마지막.mp4");
+        let mut stream = busy_shared_encoder(&path, "70")?;
+        stream.shared_frame(1)?;
+        let err = stream.finish().unwrap_err();
+        assert!(err.to_string().contains("응답하지 않습니다"), "{err}");
+        assert!(!path.exists());
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn failed_encoder_does_not_leave_an_empty_recording() {
         let dir = image_test_dir("empty_recording");
@@ -2513,15 +3029,15 @@ mod tests {
     fn abandoned_direct_mp4_leaves_no_file() {
         let dir = std::env::temp_dir().join(format!("opencam_mp4_drop_{}", std::process::id()));
         let path = dir.join("v.mp4");
-        let stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
-        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3);
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
+        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3).unwrap();
         drop(stream);
         assert!(!path.exists(), "finish 없이 버린 MP4는 지운다");
         // finish한 것은 그대로 남는다
-        let stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
-        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3);
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, true).unwrap();
+        stream.push(std::sync::Arc::new(vec![0; 16 * 16 * 4]), 3).unwrap();
         let saved = stream.finish().unwrap();
-        assert!(saved.exists());
+        assert!(saved.path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2530,9 +3046,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("opencam_mux_{}", std::process::id()));
         // 1초짜리 영상 (10fps, 10장). 소리를 넣을 것이라 faststart는 끈다.
         let video = dir.join("v.mp4");
-        let stream = Mp4Stream::start(&video, 16, 16, 10, 80, false).unwrap();
+        let mut stream = Mp4Stream::start(&video, 16, 16, 10, 80, false).unwrap();
         for i in 0..10u8 {
-            stream.push(std::sync::Arc::new(vec![i * 20; 16 * 16 * 4]), 1);
+            stream.push(std::sync::Arc::new(vec![i * 20; 16 * 16 * 4]), 1).unwrap();
         }
         stream.finish().unwrap();
         assert!(!probe_audio(&video).0);
@@ -3466,6 +3982,44 @@ mod tests {
     }
 
     #[test]
+    fn cpu_mp4_holds_keep_the_last_frame_and_fractional_rate() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("opencam-holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let s = Settings::default();
+        let short = dir.join("short.mp4");
+        let full = dir.join("full.mp4");
+        for step in [16, 33] {
+            let frames: Vec<_> = [step, 751, step, 901]
+                .into_iter()
+                .enumerate()
+                .map(|(i, ms)| Frame::from_rgba(65, 33, &[i as u8 * 60, 42, 115, 255].repeat(65 * 33), ms))
+                .collect();
+            let rate = video_rate(frames.iter().map(|f| f.delay_ms));
+            assert_eq!(video_holds(&frames, rate).len(), 2);
+            let mut expanded = Vec::new();
+            let mut ms = 0;
+            for f in &frames {
+                ms += u64::from(f.delay_ms);
+                let n = output_frames_until(ms, rate.0, rate.1, expanded.len() as u64);
+                // 60fps의 한 칸은 16⅔ms이므로 16ms와 17ms를 섞어 원래 시각을 지킨다.
+                let at = |k: u64| (k * 1000 * rate.1 + rate.0 / 2) / rate.0;
+                for k in expanded.len() as u64..n {
+                    expanded.push(f.with_delay((at(k + 1) - at(k)) as u32));
+                }
+            }
+            assert!(video_holds(&expanded, rate).is_empty());
+            for (list, path) in [(&frames, &short), (&expanded, &full)] {
+                encode_video(list, path, Format::Mp4, 90, &s, &|_, _| {}, H264::Cpu, rate)?;
+            }
+            assert!(std::fs::read(&short)? == std::fs::read(&full)?);
+        }
+        std::fs::remove_file(short)?;
+        std::fs::remove_file(full)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn encode_video_with_embedded_codecs() {
         let s = Settings::default();
         let dir = std::env::temp_dir().join(format!("opencam_vtest_{}", std::process::id()));
@@ -3491,6 +4045,35 @@ mod tests {
         // 짧으면 그대로
         let short = spawn_stderr_tail(std::io::Cursor::new(b" oops \n".to_vec()), 100).unwrap().join().unwrap();
         assert_eq!(short, "oops");
+    }
+
+    #[test]
+    fn indexed_apng_keeps_duplicate_images_and_their_delays() -> Result<()> {
+        let first = Frame::from_rgba(2, 1, &[254, 0, 0, 255, 0, 0, 0, 0], 32);
+        let last = Frame::from_rgba(2, 1, &[0, 0, 255, 255, 0, 0, 0, 0], 50);
+        // 작은 그림의 묶음 경계(128장)를 넘어설 때도 앞뒤 복제본을 같은 순서로 쓴다.
+        let mut frames = vec![first.clone(), first.duplicate().with_delay(75)];
+        for _ in 0..65 {
+            frames.extend([last.duplicate(), first.duplicate()]);
+        }
+        frames.extend([last.clone(), last.duplicate().with_delay(100)]);
+        let p = std::env::temp_dir().join(format!("opencam-indexed-{}.png", std::process::id()));
+        let s = Settings { apng_256_colors: true, ..Default::default() };
+        apng(&frames, &p, &s, &|_, _| {})?;
+        let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&p)?));
+        dec.set_transformations(png::Transformations::EXPAND);
+        let mut reader = dec.read_info()?;
+        for frame in frames {
+            let mut buf = [0; 8];
+            reader.next_frame(&mut buf)?;
+            assert_eq!(&buf[..4], &frame.rgba()[..4]);
+            assert_eq!(buf[7], 0);
+            let ctrl = reader.info().frame_control.unwrap();
+            assert_eq!((ctrl.delay_num, ctrl.delay_den), apng_delay(frame.delay_ms));
+        }
+        drop(reader);
+        std::fs::remove_file(p)?;
+        Ok(())
     }
 
     #[test]
@@ -3610,12 +4193,12 @@ mod tests {
         let back = crate::import::load_video(&path, 0, info.duration_ms, 10.0, 16, 8, usize::MAX, &|_, _| {}).unwrap();
         assert_eq!(back.frames.len(), 4);
         // 바로 저장: 3장을 넣으면(앞 장은 2번) 4프레임짜리 MP4
-        let m = Mp4Stream::start(&dir.join("d.mp4"), 16, 8, 10, 90, true).unwrap();
-        m.push(std::sync::Arc::new(fr[0].rgba()), 2);
-        m.push(std::sync::Arc::new(fr[1].rgba()), 1);
-        m.push(std::sync::Arc::new(fr[2].rgba()), 1);
+        let mut m = Mp4Stream::start(&dir.join("d.mp4"), 16, 8, 10, 90, true).unwrap();
+        m.push(std::sync::Arc::new(fr[0].rgba()), 2).unwrap();
+        m.push(std::sync::Arc::new(fr[1].rgba()), 1).unwrap();
+        m.push(std::sync::Arc::new(fr[2].rgba()), 1).unwrap();
         let out = m.finish().unwrap();
-        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        assert!(std::fs::metadata(&out.path).unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3773,7 +4356,12 @@ mod tests {
         assert_eq!(std::fs::read(&paths[0])?, b"first");
         assert_eq!(std::fs::read(&paths[1])?, b"changed");
         let allowed = existing_files(&paths, || Ok(()))?;
-        assert_eq!(save(&allowed)?, paths);
+        let saved = save(&allowed)?;
+        assert_eq!(saved.paths, paths);
+        #[cfg(windows)]
+        for path in &paths {
+            assert_eq!(saved.versions[path], media_version_at(path)?);
+        }
         assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
         std::fs::remove_dir_all(dir)?;
         Ok(())
@@ -3781,6 +4369,7 @@ mod tests {
 
     #[test]
     fn a_change_while_waiting_for_overwrite_confirmation_is_preserved() -> Result<()> {
+        let _guard = ESTIMATE_TEST_LOCK.lock().unwrap();
         let dir = image_test_dir("waiting_for_confirmation");
         let path = dir.join("작업.gif");
         let input = frames(2, 100);
@@ -3794,13 +4383,46 @@ mod tests {
         assert!(export_fit(&input, &path, &gif, &fit(1_000_000), &s, Some(&confirmed), &|_, _| {}).is_err());
         assert_eq!(std::fs::read(&path)?, b"updated before clicking OK");
         let confirmed = conflicts(&input, &path, &gif, &s)?;
-        assert!(export_checked(&input, &path, &gif, &s, Some(&confirmed), &|_, _| {}).is_ok());
+        let saved = export_checked(&input, &path, &gif, &s, Some(&confirmed), &|_, _| {})?;
+        assert_eq!(saved.versions[&path], media_version_at(&path)?);
+        let (fitted, _) = export_fit(&input, &path, &gif, &fit(1_000_000), &s, Some(&saved.versions), &|_, _| {})?;
+        assert_eq!(fitted.versions[&path], media_version_at(&path)?);
+        #[cfg(windows)]
+        assert_ne!(saved.versions[&path], fitted.versions[&path]);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
+    #[cfg(windows)]
+    fn matching_size_and_timestamps_do_not_authorize_a_replacement() -> Result<()> {
+        use std::fs::{self, File, FileTimes};
+        use std::os::windows::fs::FileTimesExt;
+        let dir = image_test_dir("same_metadata");
+        let path = dir.join("그림.png");
+        fs::write(&path, b"old")?;
+        let before = fs::metadata(&path)?;
+        let confirmed = existing_files(std::slice::from_ref(&path), || Ok(()))?;
+        fs::rename(&path, dir.join("원본.png"))?;
+        fs::write(&path, b"new")?;
+        let times = FileTimes::new().set_created(before.created()?).set_modified(before.modified()?);
+        File::options().write(true).open(&path)?.set_times(times)?;
+        let result = write_files(
+            std::slice::from_ref(&path),
+            Some(&confirmed),
+            || Ok(()),
+            |_, temp| Ok(fs::write(temp, b"exported")?),
+        );
+        assert_eq!(fs::read(&path)?, b"new");
+        assert!(result.is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn changed_file_during_encoding_is_preserved() -> Result<()> {
+        // 이 검사도 export_fit에서 예상 크기를 잰다. 다른 검사가 임시 폴더를 세는 동안 겹치지 않게 한다.
+        let _guard = ESTIMATE_TEST_LOCK.lock().unwrap();
         let dir = image_test_dir("changed_file");
         let path = dir.join("사진.webp");
         std::fs::write(&path, b"old")?;
@@ -3962,7 +4584,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         drop(lock);
-        assert_eq!(png_sequence(&images, &target, None, &|_, _| {}, check_cancel).unwrap(), paths);
+        assert_eq!(png_sequence(&images, &target, None, &|_, _| {}, check_cancel).unwrap().paths, paths);
         for (f, p) in images.iter().zip(paths) {
             assert_eq!(image::open(p).unwrap().into_rgba8().as_raw(), &f.rgba());
         }

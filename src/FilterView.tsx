@@ -144,7 +144,7 @@ const DEFS: Def[] = [
     kind: "afterimage",
     label: "잔상 효과",
     params: [{ key: "strength", label: "", min: 0, max: 95, def: 60 }],
-    hint: "앞 프레임이 겹쳐 남습니다 (미리보기는 앞 12장으로 계산).",
+    hint: "적용 범위 안에서 앞 장면을 겹칩니다. 미리보기는 앞 12장까지 사용합니다.",
   },
   {
     kind: "chromaKey",
@@ -297,7 +297,10 @@ export default function FilterView({ frame, scale, onApply, applyRef, onCancel, 
   const box = useRef<HTMLDivElement>(null);
 
   const filters = buildFilters(st, region);
-  const key = JSON.stringify(filters);
+  const target = scopeSel(scope, frames);
+  const inScope = !target.length || target.includes(frames.current);
+  const history = filters.some((f) => f.kind === "afterimage") ? target : [];
+  const key = JSON.stringify([filters, history, inScope]);
   useReportDirty(filters.length > 0);
   const activeRegionDefs = DEFS.filter((d) => d.region && st.on[d.kind] && modeOf(st, d) !== "all");
   const usesRegion = activeRegionDefs.length > 0;
@@ -308,10 +311,10 @@ export default function FilterView({ frame, scale, onApply, applyRef, onCancel, 
   const maxW = previewMaxW(W, scale);
   // 필터가 바뀌면 잠깐 기다렸다가 미리보기를 새로 만든다. 필터가 하나도 없으면 원본을 보여 준다.
   useEffect(() => {
-    if (filters.length === 0) setPreview(null);
+    if (!inScope || filters.length === 0) setPreview(null);
   }, [key]);
   usePngPreview(
-    filters.length ? () => api.filterPreview(frame.id, filters, maxW) : null,
+    inScope && filters.length ? () => api.filterPreview(frame.id, filters, history, maxW) : null,
     setPreview,
     onError,
     [key, frame.id, maxW],
@@ -385,7 +388,7 @@ export default function FilterView({ frame, scale, onApply, applyRef, onCancel, 
 
   useEffect(() => {
     if (!applyRef) return;
-    applyRef.current = filters.length === 0 ? null : () => onApply(filters, scopeSel(scope, frames));
+    applyRef.current = filters.length === 0 ? null : () => onApply(filters, target);
     return () => {
       applyRef.current = null;
     };
@@ -471,7 +474,7 @@ export default function FilterView({ frame, scale, onApply, applyRef, onCancel, 
           }}
         >
           <img
-            src={showOriginal || !preview ? frameUrl(frame.id, false, maxW) : preview}
+            src={showOriginal || !inScope || !preview ? frameUrl(frame.id, false, maxW) : preview}
             width={W * scale}
             height={H * scale}
             draggable={false}
@@ -499,7 +502,7 @@ export default function FilterView({ frame, scale, onApply, applyRef, onCancel, 
             summary={onNames.length > 0 && `켠 필터 ${onNames.length}개: ${onNames.join(", ")}`}
             disabledReason={why}
             onCancel={onCancel}
-            onApply={() => onApply(filters, scopeSel(scope, frames))}
+            onApply={() => onApply(filters, target)}
           />
         }
       >

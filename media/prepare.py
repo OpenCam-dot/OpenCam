@@ -74,7 +74,13 @@ def tool(name, *arguments, **options):
 def combine():
     # LLVM의 COFF 라이브러리로 두 Windows 대상에서 같은 코덱을 쓴다.
     runtime = LLVM.relative_to(WORK) / "x86_64-w64-mingw32/lib"
-    libs = [Path("out/worker.a")]
+    # FFmpeg 자체를 다시 컴파일하지 않고 GPU 녹화 연결 코드만 갱신할 수 있게 한다.
+    subprocess.run([LLVM / "bin/clang++.exe", "-std=c++17", "-O2", "-fno-exceptions",
+                    "-Ibuild", "-I" + Path(PACKAGES["ffmpeg"][0]).name.removesuffix(".tar.xz"),
+                    "-c", HERE / "gpu.cpp", "-o", "out/gpu.o"],
+                   cwd=WORK, check=True)
+    tool("ar", "rcs", "out/gpu.a", "out/gpu.o")
+    libs = [Path("out/worker.a"), Path("out/gpu.a")]
     for name in ("avdevice", "avfilter", "avformat", "avcodec", "swresample", "swscale", "avutil"):
         libs.append(Path(f"build/lib{name}/lib{name}.a"))
     libs += [Path(f"clang64/lib/lib{name}.a") for name in ("x264", "vpx", "aom", "z", "vpl")]
@@ -128,7 +134,7 @@ def sources():
     with zipfile.ZipFile(output, "w") as bundle:
         for file in archives.values():
             bundle.write(file, "src-tauri/target/media/archives/" + file.name)
-        for name in (*RECIPE, "prepare.py", "check.py", "sources.json", "build.rs", "lib.rs",
+        for name in (*RECIPE, "prepare.py", "check.py", "sources.json", "build.rs", "lib.rs", "gpu.cpp",
                      "Cargo.toml", "NOTICES.txt", "README.md"):
             bundle.write(HERE / name, "media/" + name)
         bundle.write(ROOT / "LICENSE", "LICENSE")

@@ -4,8 +4,8 @@
 //! - 프레임 시간은 실제로 흐른 시간으로 정한다(캡처가 밀려도 재생 속도가 실제와 같게)
 
 use crate::audio::{self, AudioCapture};
-use crate::capture::{Captured, Capturer, CursorOptions, Rect};
-use crate::export::Mp4Stream;
+use crate::capture::{Captured, Capturer, CursorOptions, GpuFrame, Rect};
+use crate::export::{Mp4Stream, SavedMp4};
 use crate::frame::{CaptureFormat, Frame};
 use crate::storage;
 use parking_lot::Mutex;
@@ -26,7 +26,6 @@ pub fn timer_ms(seconds: Option<u32>) -> anyhow::Result<Option<u64>> {
 }
 
 pub struct RecordOptions {
-    pub region: Rect,
     pub fps: u32,
     pub skip_same_frame: bool,
     pub timer_ms: Option<u64>,
@@ -119,9 +118,39 @@ impl RecordingClock {
     }
 }
 
+#[derive(Clone)]
+enum Picture {
+    Pixels(Arc<Vec<u8>>),
+    Gpu(Arc<GpuFrame>),
+}
+
+impl Picture {
+    fn pixels(&self) -> Option<&Arc<Vec<u8>>> {
+        match self {
+            Self::Pixels(px) => Some(px),
+            Self::Gpu(_) => None,
+        }
+    }
+
+    fn push(&self, stream: &mut Mp4Stream, copies: u32, written: &mut u64) -> anyhow::Result<()> {
+        if copies > 0 {
+            match self {
+                Self::Pixels(px) => stream.push(px.clone(), copies)?,
+                Self::Gpu(frame) if !stream.failed() => {
+                    frame.push(stream, copies).inspect_err(|_| stream.transfer_failed())?;
+                }
+                Self::Gpu(_) => anyhow::bail!("GPU 화면 전송이 중단됐습니다"),
+            }
+            // 이전 화면의 반복은 성공하고 다음 화면만 실패할 수 있다.
+            *written += u64::from(copies);
+        }
+        Ok(())
+    }
+}
+
 struct Shared {
     frames: Mutex<Vec<Frame>>,
-    latest: Mutex<Option<(u32, u32, Arc<Vec<u8>>)>>,
+    latest: Mutex<Option<(u32, u32, Picture)>>,
     status: Mutex<RecStatus>,
     clock: Mutex<RecordingClock>,
     region: Mutex<Option<Rect>>,
@@ -137,10 +166,11 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(opts: RecordOptions, on_status: impl Fn(RecStatus) + Send + 'static) -> anyhow::Result<Self> {
-        // 캡처 준비가 실패하면 바로 알려준다
-        let format = opts.direct.as_ref().map_or(CaptureFormat::Rgba, |d| d.format);
-        let capturer = Capturer::new(opts.region, format)?;
+    pub fn start(
+        capturer: Capturer,
+        opts: RecordOptions,
+        on_status: impl Fn(RecStatus) + Send + 'static,
+    ) -> anyhow::Result<Self> {
         Self::spawn(capturer, opts, on_status)
     }
 
@@ -202,7 +232,11 @@ impl Recorder {
     /// 편집 프레임 수집을 중단했더라도 마지막으로 캡처한 화면을 반환한다.
     pub fn latest_image(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let (w, h, px) = self.shared.latest.lock().clone()?;
-        Some((w, h, self.format.snapshot(px)))
+        let rgba = match px {
+            Picture::Pixels(px) => self.format.snapshot(px),
+            Picture::Gpu(frame) => frame.snapshot().ok()?,
+        };
+        Some((w, h, rgba))
     }
 
     /// 파일 마무리를 맡을 스레드가 바빠도 캡처는 바로 멈춘다.
@@ -228,6 +262,9 @@ impl Recorder {
 
 /// 녹화할 화면. 실제로는 `Capturer`이고, 테스트에서는 가짜 화면을 넣는다.
 trait Screen {
+    fn grab_gpu(&mut self, _cursor: &CursorOptions) -> anyhow::Result<Option<Arc<GpuFrame>>> {
+        Ok(None)
+    }
     fn region(&self) -> Rect;
     fn set_region(&mut self, region: Rect) -> anyhow::Result<()>;
     fn grab(
@@ -239,6 +276,9 @@ trait Screen {
 }
 
 impl Screen for Capturer {
+    fn grab_gpu(&mut self, cursor: &CursorOptions) -> anyhow::Result<Option<Arc<GpuFrame>>> {
+        Capturer::grab_gpu(self, cursor)
+    }
     fn region(&self) -> Rect {
         Capturer::region(self)
     }
@@ -294,12 +334,13 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     let timer_frames = opts.timer_ms.map(|ms| (ms * u64::from(fps)).div_ceil(1000));
     let mut next = Instant::now();
     let mut spare = Vec::new();
-    let mut last_px: Option<Arc<Vec<u8>>> = None;
-    let direct = opts.direct.take();
+    let mut last: Option<Picture> = None;
+    let mut direct = opts.direct.take();
     // MP4에 넣을 소리. 녹화 시간이 흐르기 시작한 때와 멈춘 때를 알려 줘 영상과 맞춘다.
     let audio = opts.audio.take();
     let space = direct.as_ref().and_then(|out| {
-        let files = audio.as_ref().map(|a| storage::MuxFiles { video: out.path().to_owned(), audio: a.path().to_owned() });
+        let files =
+            audio.as_ref().map(|a| storage::MuxFiles { video: out.path().to_owned(), audio: a.path().to_owned() });
         storage::Watch::start(out.path().parent()?.to_owned(), files)
     });
     // MP4에 넣은 프레임 수. 녹화 시간 × FPS만큼 되도록 맞춰 넣는다.
@@ -356,8 +397,12 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             next = now + interval; // 밀렸으면 따라잡지 말고 다음 칸부터
         }
 
-        let compare = if keep && opts.skip_same_frame { last_px.as_ref() } else { None };
-        let Captured { pixels: px, different } = match cap.grab(&opts.cursor, &mut spare, compare) {
+        let last_px = last.as_ref().and_then(Picture::pixels);
+        let compare = if keep && opts.skip_same_frame { last_px } else { None };
+        let (picture, different) = match cap.grab_gpu(&opts.cursor).and_then(|gpu| match gpu {
+            Some(frame) => Ok((Picture::Gpu(frame), true)),
+            None => cap.grab(&opts.cursor, &mut spare, compare).map(|f| (Picture::Pixels(f.pixels), f.different)),
+        }) {
             Ok(frame) => frame,
             Err(e) => {
                 stop_reason = Some(format!("화면 캡처 실패: {e}"));
@@ -376,14 +421,14 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             }
         }
         let r = cap.region();
-        *s.latest.lock() = Some((r.w as u32, r.h as u32, px.clone()));
-        if last_px.is_some() {
+        *s.latest.lock() = Some((r.w as u32, r.h as u32, picture.clone()));
+        if last.is_some() {
             if extend {
                 extend_last(&s, tick - recorded, &mut carry);
             }
             recorded = tick;
         }
-        if let Some(d) = &direct {
+        if let Some(d) = &mut direct {
             if d.failed() {
                 stop_reason = Some("MP4를 더 저장할 수 없어 녹화를 멈췄습니다 (디스크 공간을 확인해 주세요)".into());
                 break;
@@ -394,36 +439,40 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             let copies = target.saturating_sub(written) as u32;
             // 캡처가 밀려 여러 칸을 한꺼번에 채울 때, 지난 칸들은 그때 보이던 앞 화면으로 채우고 지금 화면은 한 칸만 넣는다.
             // 모두 지금 화면으로 채우면 화면이 실제보다 일찍 바뀐 것처럼 저장된다.
-            match &last_px {
+            let pushed = match &last {
                 Some(prev) if copies > 1 => {
-                    d.push(prev.clone(), copies - 1);
-                    d.push(px.clone(), 1);
+                    prev.push(d, copies - 1, &mut written).and_then(|()| picture.push(d, 1, &mut written))
                 }
-                _ => d.push(px.clone(), copies),
-            }
-            written = written.max(target);
-        }
-        let unchanged = last_px.as_ref().is_some_and(|last| Arc::ptr_eq(last, &px));
-        let merge = compare.is_some_and(|last| unchanged || (!different && crate::simd::equal(last, &px)));
-        if keep && !merge {
-            // 합치기가 꺼져 있으면 번호와 시간은 따로 두되 같은 화면을 또 압축하지 않는다.
-            let duplicate = if unchanged { s.frames.lock().last().map(Frame::duplicate) } else { None };
-            let f = match duplicate {
-                Some(mut f) => {
-                    f.delay_ms = 0;
-                    f
-                }
-                None => {
-                    let f = Frame::from_rgba(r.w as u32, r.h as u32, &px, 0);
-                    bytes += f.packed_bytes();
-                    f
-                }
+                _ => picture.push(d, copies, &mut written),
             };
-            bytes += std::mem::size_of::<Frame>();
-            s.frames.lock().push(f);
+            if let Err(e) = pushed {
+                stop_reason = Some(format!("MP4 전송 실패: {e}"));
+                break;
+            }
+        }
+        if keep && let Picture::Pixels(px) = &picture {
+            let unchanged = last_px.is_some_and(|last| Arc::ptr_eq(last, px));
+            let merge = compare.is_some_and(|last| unchanged || (!different && crate::simd::equal(last, px)));
+            if !merge {
+                // 합치기가 꺼져 있으면 번호와 시간은 따로 두되 같은 화면을 또 압축하지 않는다.
+                let duplicate = if unchanged { s.frames.lock().last().map(Frame::duplicate) } else { None };
+                let f = match duplicate {
+                    Some(mut f) => {
+                        f.delay_ms = 0;
+                        f
+                    }
+                    None => {
+                        let f = Frame::from_rgba(r.w as u32, r.h as u32, px, 0);
+                        bytes += f.packed_bytes();
+                        f
+                    }
+                };
+                bytes += std::mem::size_of::<Frame>();
+                s.frames.lock().push(f);
+            }
         }
         // 다른 스레드가 다 읽은 버퍼 딱 한 장만 다음 캡처에 돌려준다.
-        if let Some(prev) = last_px.replace(px)
+        if let Some(Picture::Pixels(prev)) = last.replace(picture)
             && let Ok(buf) = Arc::try_unwrap(prev)
         {
             spare = buf;
@@ -453,24 +502,25 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
         extend_last(&s, total.saturating_sub(recorded), &mut carry);
     }
     recorded = total;
-    if let Some(d) = direct {
+    if let Some(mut d) = direct {
         // 마지막 화면을 멈춘 시점까지 채우고 파일을 마무리한다
-        let saved = if let Some(px) = &last_px {
+        let saved = if let Some(px) = &last {
             let target = (recorded.as_secs_f64() * fps as f64).round() as u64;
-            d.push(px.clone(), target.saturating_sub(written) as u32);
-            written = written.max(target);
+            if !d.failed()
+                && let Err(e) = px.push(&mut d, target.saturating_sub(written) as u32, &mut written)
+            {
+                stop_reason = Some(format!("MP4 전송 실패: {e}"));
+            }
             d.finish().map_err(|e| format!("{e:#}"))
         } else {
             // 화면을 한 장도 못 받았다(첫 캡처부터 실패 등): 빈 MP4를 남기지 않는다 (버리면 파일을 지운다)
             drop(d);
             Err("녹화된 화면이 없어 MP4를 만들지 않았습니다".to_string())
         };
-        if let Some(a) = audio {
-            // 영상 길이 = 넣은 프레임 수 ÷ FPS
-            let total = Duration::from_secs_f64(written as f64 / fps as f64);
-            *s.audio_warning.lock() = finish_sound(a, &saved, total);
-        }
-        *s.direct_result.lock() = Some(saved);
+        let total = Duration::from_secs_f64(written as f64 / fps as f64);
+        let (result, warning) = finish_direct(saved, audio, total);
+        *s.audio_warning.lock() = warning;
+        *s.direct_result.lock() = Some(result);
     }
     if timer != Some(recorded)
         && let Some(last) = s.frames.lock().last_mut()
@@ -491,30 +541,62 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     on_status(done);
 }
 
+/// 일부만 저장됐어도 인코더가 파일을 완성했다면 소리까지 넣고 전송 실패를 알린다.
+fn finish_direct(
+    saved: Result<SavedMp4, String>,
+    audio: Option<AudioCapture>,
+    total: Duration,
+) -> (Result<PathBuf, String>, Option<String>) {
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(mut e) => {
+            // 영상 인코더가 실패했어도 따로 만든 녹음은 살아 있을 수 있다.
+            let warning = audio.and_then(|a| match a.finish(total) {
+                Ok(file) if file.frames > 0 => Some(format!("소리는 따로 저장했습니다 ({})", file.keep().display())),
+                Ok(_) => None,
+                Err(err) => Some(format!("소리 마무리 중 문제 발생 ({err:#})")),
+            });
+            if let Some(w) = &warning {
+                e.push_str(&format!(" · {w}"));
+            }
+            return (Err(e), warning);
+        }
+    };
+    let warning = audio.and_then(|a| finish_sound(a, &saved, total));
+    if saved.partial {
+        let mut message = format!("GPU 전송이 중단돼 받은 화면까지만 MP4로 저장했습니다 ({})", saved.path.display());
+        if let Some(w) = &warning {
+            message.push_str(&format!(" · {w}"));
+        }
+        (Err(message), warning)
+    } else {
+        (Ok(saved.path), warning)
+    }
+}
+
 /// 소리 길이를 영상 길이(total)에 맞춰 마무리하고 MP4에 넣는다. 문제가 있었으면 사용자에게 알릴 말을 돌려준다.
 /// 소리와 함께 녹화한 MP4는 마무리(faststart)를 미뤄 두었으므로, 소리를 못 넣어도 여기서 마무리한다.
-fn finish_sound(audio: AudioCapture, saved: &Result<PathBuf, String>, total: Duration) -> Option<String> {
-    let video = saved.as_ref().ok().map(|path| crate::export::VideoForMux::new(path));
-    let result = audio.finish(total);
-    let video = match video? {
-        Ok(video) => video,
-        Err(e) => return Some(format!("소리를 넣을 영상을 확인하지 못했습니다 ({e:#})")),
-    };
-    let mut file = match result {
+fn finish_sound(audio: AudioCapture, saved: &SavedMp4, total: Duration) -> Option<String> {
+    let video = crate::export::VideoForMux::new(&saved.path);
+    let mut file = match audio.finish(total) {
         Ok(file) => file,
         Err(e) => {
-            let _ = crate::export::finish_mp4(&video, None, total);
+            if let Ok(video) = video {
+                let _ = crate::export::finish_mp4(&video, None, total);
+            }
             return Some(format!("소리를 녹음하지 못했습니다 ({e:#})"));
         }
     };
     let sound = (file.frames > 0).then_some(file.path());
-    match crate::export::finish_mp4(&video, sound, total) {
+    let result = video.and_then(|video| crate::export::finish_mp4(&video, sound, total));
+    match result {
         Ok(()) => file.warning.take(),
-        Err(e) => {
-            // 소리 없이라도 파일 마무리는 해 둔다 (실패해도 MP4는 재생된다)
-            let _ = crate::export::finish_mp4(&video, None, total);
-            Some(format!("소리를 영상에 넣지 못했습니다 ({e:#})"))
+        Err(e) if file.frames > 0 => {
+            // 영상이 잠겼거나 남은 공간이 부족해도 이미 완성한 소리는 보존한다.
+            let path = file.keep();
+            Some(format!("소리를 영상에 넣지 못해 따로 저장했습니다 ({e:#}) · {}", path.display()))
         }
+        Err(e) => Some(format!("소리 없는 영상을 마무리하지 못했습니다 ({e:#})")),
     }
 }
 
@@ -579,7 +661,6 @@ mod tests {
 
     fn test_options(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> RecordOptions {
         RecordOptions {
-            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: skip,
             timer_ms,
@@ -658,7 +739,12 @@ mod tests {
             fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>, _: Option<&Arc<Vec<u8>>>) -> anyhow::Result<Captured> {
+            fn grab(
+                &mut self,
+                _: &CursorOptions,
+                _: &mut Vec<u8>,
+                _: Option<&Arc<Vec<u8>>>,
+            ) -> anyhow::Result<Captured> {
                 self.0 += 1;
                 if self.0 == 2 {
                     self.1.send(())?;
@@ -717,7 +803,12 @@ mod tests {
             fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>, _: Option<&Arc<Vec<u8>>>) -> anyhow::Result<Captured> {
+            fn grab(
+                &mut self,
+                _: &CursorOptions,
+                _: &mut Vec<u8>,
+                _: Option<&Arc<Vec<u8>>>,
+            ) -> anyhow::Result<Captured> {
                 self.0.send(())?;
                 self.1.recv_timeout(Duration::from_secs(5))?;
                 anyhow::bail!("모니터 연결 끊김")
@@ -843,7 +934,6 @@ mod tests {
     fn frames_kept_before_memory_limit_do_not_absorb_the_rest_of_direct_recording() {
         let dir = std::env::temp_dir().join(format!("opencam_direct_limit_{}", std::process::id()));
         let opts = RecordOptions {
-            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: false,
             timer_ms: Some(600),
@@ -876,6 +966,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn partial_recording_keeps_the_sound_and_reports_the_saved_path() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("opencam-partial-{}.mp4", std::process::id()));
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, false)?;
+        let mut written = 0;
+        let picture = Picture::Pixels(Arc::new(vec![20; 16 * 16 * 4]));
+        picture.push(&mut stream, 1, &mut written)?;
+        picture.push(&mut stream, 9, &mut written)?;
+        assert_eq!(written, 10);
+        // GPU 없이도 일부 저장된 1초 영상에 더 긴 소리를 합쳐 본다.
+        let mut saved = stream.finish()?;
+        saved.partial = true;
+        let (capture, tx, mut file) = audio::pending_capture();
+        let temp = file.path().to_owned();
+        file.encode_tone(72_000)?;
+        tx.send(Ok(file)).unwrap();
+        let (result, warning) = finish_direct(Ok(saved), Some(capture), Duration::from_millis(written * 100));
+        let notice = result.unwrap_err();
+        assert!(notice.contains("받은 화면까지만") && notice.contains(path.to_string_lossy().as_ref()));
+        assert_eq!(warning, None);
+        assert!(!temp.exists());
+        let (has_audio, secs) = crate::export::probe_audio(&path);
+        assert!(has_audio && (secs - 1.0).abs() < 0.05);
+        let out = opencam_media::command()?
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&path)
+            .args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()?;
+        assert!(out.status.success());
+        assert!((47_000..50_000).contains(&(out.stdout.len() / 2)));
+        assert!(out.stdout.as_chunks::<2>().0.iter().any(|s| i16::from_le_bytes(*s).unsigned_abs() > 2000));
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_video_preserves_completed_audio_and_reports_it() -> anyhow::Result<()> {
+        let (capture, tx, mut file) = audio::pending_capture();
+        let path = file.path().to_owned();
+        file.encode_tone(48_000)?;
+        tx.send(Ok(file)).unwrap();
+        let (video, warning) = finish_direct(Err("영상 실패".into()), Some(capture), Duration::from_secs(1));
+        let notice = video.unwrap_err();
+        assert!(notice.contains("영상 실패") && notice.contains(&warning.unwrap()));
+        assert!(notice.contains(path.to_string_lossy().as_ref()) && crate::export::probe_audio(&path).0);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn partial_recording_reports_audio_failure_too() {
+        let (capture, tx, file) = audio::pending_capture();
+        let saved = SavedMp4 { path: file.path().to_owned(), partial: true };
+        tx.send(Err(anyhow::anyhow!("소리 장치 중단"))).unwrap();
+        let (result, warning) = finish_direct(Ok(saved), Some(capture), Duration::from_secs(1));
+        let notice = result.unwrap_err();
+        assert!(notice.contains("받은 화면까지만") && notice.contains("소리 장치 중단"));
+        assert!(notice.contains(&warning.unwrap()));
+    }
+
+    #[test]
+    fn locked_video_keeps_the_original_and_a_separate_sound_file() -> anyhow::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let path = std::env::temp_dir().join(format!("opencam-locked-{}.mp4", std::process::id()));
+        let mut stream = Mp4Stream::start(&path, 16, 16, 10, 80, false)?;
+        stream.push(Arc::new(vec![0; 16 * 16 * 4]), 10)?;
+        let mut saved = stream.finish()?;
+        saved.partial = true;
+        let original = std::fs::read(&path)?;
+        let locked = std::fs::File::options()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)?;
+        let (capture, tx, mut file) = audio::pending_capture();
+        let sound = file.path().to_owned();
+        file.encode_tone(48_000)?;
+        tx.send(Ok(file)).unwrap();
+        let (result, warning) = finish_direct(Ok(saved), Some(capture), Duration::from_secs(1));
+        let notice = result.unwrap_err();
+        assert!(notice.contains(path.to_string_lossy().as_ref()) && notice.contains(&warning.unwrap()));
+        assert!(notice.contains(sound.to_string_lossy().as_ref()) && sound.extension().unwrap() == "m4a");
+        assert_eq!(std::fs::read(&path)?, original);
+        assert!(crate::export::probe_audio(&sound).0);
+        drop(locked);
+        std::fs::remove_file(path)?;
+        std::fs::remove_file(sound)?;
+        Ok(())
+    }
+
     /// 소리와 함께 바로 저장: 일시정지를 섞어도 MP4에 소리가 들어가고 길이가 영상과 같다.
     /// 소리 장치가 없으면 건너뛴다.
     #[test]
@@ -890,7 +1071,6 @@ mod tests {
         };
         let audio_path = sound.path().to_owned();
         let opts = RecordOptions {
-            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: false,
             timer_ms: None,

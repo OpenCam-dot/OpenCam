@@ -12,6 +12,10 @@ pub enum Encoder {
     Amd,
 }
 
+pub fn quantizer(quality: u8) -> u32 {
+    (51.0 - quality.min(100) as f32 * 0.4).round() as u32
+}
+
 impl Encoder {
     pub fn name(self) -> &'static str {
         match self {
@@ -23,7 +27,7 @@ impl Encoder {
     }
 
     pub fn configure(self, cmd: &mut Command, quality: u8, live: bool) {
-        let q = ((51.0 - quality.min(100) as f32 * 0.4).round() as u32).to_string();
+        let q = quantizer(quality).to_string();
         cmd.args(["-c:v", self.name()]);
         match self {
             Self::Cpu => {

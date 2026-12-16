@@ -183,6 +183,7 @@ export const FORMAT_EXT: Record<Format, string> = {
 
 export interface ExportResult {
   paths: string[];
+  versions: Record<string, string>;
   size: number;
   fit?: FitInfo | null;
 }
@@ -314,6 +315,8 @@ export interface CollageOptions {
 export interface FileEntry {
   name: string;
   path: string;
+  version: string | null;
+  inProject: boolean;
   size: number;
   modifiedMs: number;
 }
@@ -445,10 +448,10 @@ export const api = {
   /** 이 번호로 시작한 예상 크기 계산이나 저장만 멈춘다 */
   cancelExport: (jobId: number) => invoke<void>("cancel_export", { jobId }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
-  deleteFile: (path: string) => invoke<void>("delete_file", { path }),
+  deleteFile: (path: string, version: string | null) => invoke<void>("delete_file", { path, version: version ?? "" }),
   /** 필터를 적용한 미리보기 PNG */
-  filterPreview: (id: number, filters: Filter[], maxW?: number) =>
-    invoke<ArrayBuffer>("filter_preview", { id, filters, maxW: maxW ?? null }),
+  filterPreview: (id: number, filters: Filter[], sel: number[], maxW?: number) =>
+    invoke<ArrayBuffer>("filter_preview", { id, filters, sel, maxW: maxW ?? null }),
   /** 줌이 가장 크게 된 순간의 미리보기 PNG */
   zoomPreview: (id: number, zoom: ZoomFx, maxW?: number) =>
     invoke<ArrayBuffer>("zoom_preview", { id, zoom, maxW: maxW ?? null }),
@@ -480,7 +483,8 @@ export const api = {
   makeCollage: (paths: string[], useCurrent: boolean, backgroundImage: string | null, options: CollageOptions) =>
     invoke<ProjectView>("make_collage", { paths, useCurrent, backgroundImage, options }),
   listFiles: (dir: string) => invoke<FileEntry[]>("list_files", { dir }),
-  renameFile: (path: string, newName: string) => invoke<string>("rename_file", { path, newName }),
+  renameFile: (path: string, newName: string, version: string | null) =>
+    invoke<string>("rename_file", { path, newName, version: version ?? "" }),
   fileBytes: (path: string) => invoke<ArrayBuffer>("file_bytes", { path }),
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),

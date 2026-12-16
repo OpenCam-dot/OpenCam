@@ -121,15 +121,8 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
     }
     let name = export::file_name_from_rule(&s.file_name_rule);
     let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
-    let stream = export::Mp4Stream::start_with(
-        &path,
-        (r.w as u32, r.h as u32),
-        opt.fps,
-        quality,
-        !opt.sound,
-        encoder,
-        frame::CaptureFormat::Rgb24,
-    )?;
+    let mut capturer = capture::Capturer::new(r, frame::CaptureFormat::Rgb24)?;
+    let stream = capturer.start_video(&path, opt.fps, quality, !opt.sound, encoder)?;
     if control.stop.load(SeqCst) {
         return Ok("녹화 준비를 취소했습니다.".into());
     }
@@ -139,7 +132,6 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
         return Ok("녹화 준비를 취소했습니다.".into());
     }
     let opts = RecordOptions {
-        region: r,
         fps: opt.fps,
         skip_same_frame: true,
         timer_ms: opt.timer_ms,
@@ -157,7 +149,7 @@ fn record(s: Settings, opt: Options, control: &Control) -> Result<String> {
             right_color: s.right_click_color,
         },
     };
-    let rec = Recorder::start(opts, |_| {})?;
+    let rec = Recorder::start(capturer, opts, |_| {})?;
     while !control.stop.load(SeqCst) {
         let status = rec.status();
         if !status.recording {

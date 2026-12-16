@@ -74,13 +74,13 @@ interface Props {
   frames: FrameInfo[];
   onClose: () => void;
   onSaved: () => void;
-  /** 방금 저장한 파일을 지웠다 (다시 저장하지 않은 상태로) */
-  onDeleted: () => void;
+  /** 삭제에 동의한 뒤에는 첫 파일부터 없어졌거나 교체됐을 수도 있다. */
+  onDeleteConfirmed: () => void;
   onNewRecording: () => void;
   onSavingChange?: (saving: boolean) => void;
 }
 
-export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleted, onNewRecording, onSavingChange }: Props) {
+export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleteConfirmed, onNewRecording, onSavingChange }: Props) {
   const [format, setFormat] = useState<Format>("webp");
   const [quality, setQuality] = useState(settings.webpQuality);
   const [fitBySize, setFitBySize] = useState(settings.fitBySize);
@@ -120,9 +120,9 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const confirmedPath = useRef<{ path: string; version: string } | null>(null);
 
   useEffect(() => {
-    onSavingChange?.(saving);
+    onSavingChange?.(saving || deleting);
     return () => onSavingChange?.(false);
-  }, [saving, onSavingChange]);
+  }, [saving, deleting, onSavingChange]);
 
   // 형식이 바뀌면 확장자와 화질 기본값도 바꾼다
   useEffect(() => {
@@ -325,7 +325,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
 
   if (done) {
     return (
-      <Modal title="저장했습니다" onClose={onClose}>
+      <Modal title="저장했습니다" onClose={onClose} cancelOnly={deleting}>
         <p className="saved-path">{done.paths[0]}</p>
         {done.paths.length > 1 && <p className="hint">PNG {done.paths.length}장을 저장했습니다</p>}
         {done.size > 0 && <p className="hint">파일 크기 {formatBytes(done.size)}</p>}
@@ -362,7 +362,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             {copied ? <IconCheck size={18} /> : <IconCopy size={18} />}
             {copied ? "클립보드에 복사했습니다" : done.paths.length > 1 ? `파일 ${done.paths.length}개 클립보드에 복사` : "클립보드에 복사"}
           </button>
-          <button onClick={onClose}>
+          <button disabled={deleting} onClick={onClose}>
             <IconArrowBack size={18} />
             편집으로 돌아가기
           </button>
@@ -370,19 +370,18 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             disabled={deleting}
             onClick={async () => {
               if (!(await confirmAsk("방금 저장한 파일을 지울까요?", "지우기"))) return;
+              onDeleteConfirmed();
               setDeleting(true);
               let deleted = 0;
               try {
                 for (const path of done.paths) {
-                  await api.deleteFile(path);
+                  await api.deleteFile(path, done.versions[path]);
                   deleted++;
                 }
-                onDeleted();
                 onClose();
               } catch (e) {
                 if (deleted) {
-                  setDone({ ...done, paths: done.paths.slice(deleted) });
-                  onDeleted();
+                  setDone({ ...done, paths: done.paths.slice(deleted), size: 0 });
                 }
                 setError(errText(e));
               } finally {
@@ -393,7 +392,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             <IconTrash size={18} />
             {deleting ? "삭제하는 중…" : "파일 삭제하고 돌아가기"}
           </button>
-          <button onClick={onNewRecording}>
+          <button disabled={deleting} onClick={onNewRecording}>
             <IconCircleDot size={18} />
             새로 녹화하기
           </button>

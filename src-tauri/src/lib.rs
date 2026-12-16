@@ -8,10 +8,13 @@ mod effects;
 #[cfg(test)]
 mod e2e_tests;
 mod export;
+mod file_actions;
 mod filters;
 mod frame;
+mod gpu_blur;
 mod h264;
 mod import;
+mod legacy_notices;
 mod magnifier;
 mod project;
 mod recorder;
@@ -402,9 +405,49 @@ impl Drop for StartPermit<'_> {
     }
 }
 
+/// 장치와 파일만 미리 준비한다. 창과 설정을 다시 확인한 뒤에만 녹화 시계를 시작한다.
+struct PreparedVideo {
+    settings: Settings,
+    encoder: h264::Encoder,
+    capturer: capture::Capturer,
+    direct: Option<export::Mp4Stream>,
+    audio: Option<audio::AudioCapture>,
+    audio_warning: Option<String>,
+}
+
+fn prepare_video(
+    mut capturer: capture::Capturer,
+    s: Settings,
+    encoder: h264::Encoder,
+) -> CmdResult<PreparedVideo> {
+    // 영상 준비까지 실패하면 시작 오류가 소리 안내에 가려지지 않도록 안내를 미룬다.
+    let mut audio_warning = None;
+    // MP4 바로 저장: 저장 폴더에 파일 이름 규칙대로
+    let (direct, audio) = if s.rec_direct_save {
+        let name = export::file_name_from_rule(&s.file_name_rule);
+        let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
+        // PC 소리도 넣기로 했으면 소리부터 받기 시작한다. 소리 장치를 못 열면 알리고 소리 없이 녹화한다.
+        let audio = if s.rec_direct_save_audio {
+            audio::AudioCapture::start(&path)
+                .inspect_err(|e| audio_warning = Some(format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})")))
+                .ok()
+        } else {
+            None
+        };
+        // 소리를 넣을 때는 녹화 끝에 파일을 다시 쓰므로, 영상만 만들 때의 마무리(faststart)는 그때 한 번만 한다
+        let stream = capturer
+            .start_video(&path, s.fps, s.rec_direct_save_quality, audio.is_none(), encoder)
+            .map_err(|e| format!("{e:#}"))?;
+        (Some(stream), audio)
+    } else {
+        (None, None)
+    };
+    Ok(PreparedVideo { settings: s, encoder, capturer, direct, audio, audio_warning })
+}
+
 fn start_recording(
     app: &AppHandle,
-    prepared: Option<(Rect, u32, u8, h264::Encoder)>,
+    prepared: Option<PreparedVideo>,
     timer_ms: Option<u64>,
 ) -> CmdResult<()> {
     let state = app.state::<AppState>();
@@ -432,45 +475,28 @@ fn start_recording(
         }
     }
     let s = state.settings.lock().clone();
-    let encoder = if let Some((rect, fps, quality, encoder)) = prepared {
-        if rect != region || fps != s.fps || quality != s.rec_direct_save_quality || !s.rec_direct_save || !s.mp4_gpu {
+    let ready = if let Some(ready) = prepared {
+        let before = &ready.settings;
+        if ready.capturer.region() != region
+            || before.fps != s.fps
+            || before.rec_direct_save_quality != s.rec_direct_save_quality
+            || before.rec_direct_only != s.rec_direct_only
+            || before.rec_direct_save_audio != s.rec_direct_save_audio
+            || before.output_dir != s.output_dir
+            || before.file_name_rule != s.file_name_rule
+            || !s.rec_direct_save
+            || !s.mp4_gpu
+        {
             return Err("준비 중에 녹화 영역이나 설정이 바뀌었습니다. 다시 시작해 주세요".into());
         }
-        encoder
+        ready
     } else {
-        h264::Encoder::Cpu
+        let format = frame::CaptureFormat::for_mp4(s.rec_direct_save && s.rec_direct_only);
+        let capturer = capture::Capturer::new(region, format).map_err(err)?;
+        prepare_video(capturer, s.clone(), h264::Encoder::Cpu)?
     };
-    // 영상 준비까지 실패하면 시작 오류가 소리 안내에 가려지지 않도록 안내를 미룬다.
-    let mut audio_warning = None;
-    // MP4 바로 저장: 저장 폴더에 파일 이름 규칙대로
-    let (direct, audio) = if s.rec_direct_save {
-        let name = export::file_name_from_rule(&s.file_name_rule);
-        let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
-        // PC 소리도 넣기로 했으면 소리부터 받기 시작한다. 소리 장치를 못 열면 알리고 소리 없이 녹화한다.
-        let audio = if s.rec_direct_save_audio {
-            audio::AudioCapture::start(&path)
-                .inspect_err(|e| audio_warning = Some(format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})")))
-                .ok()
-        } else {
-            None
-        };
-        // 소리를 넣을 때는 녹화 끝에 파일을 다시 쓰므로, 영상만 만들 때의 마무리(faststart)는 그때 한 번만 한다
-        let stream = export::Mp4Stream::start_with(
-            &path,
-            (region.w as u32, region.h as u32),
-            s.fps.clamp(1, 100),
-            s.rec_direct_save_quality,
-            audio.is_none(),
-            encoder,
-            frame::CaptureFormat::for_mp4(s.rec_direct_only),
-        )
-        .map_err(|e| format!("{e:#}"))?;
-        (Some(stream), audio)
-    } else {
-        (None, None)
-    };
+    let PreparedVideo { encoder, capturer, direct, audio, audio_warning, .. } = ready;
     let opts = RecordOptions {
-        region,
         fps: s.fps.clamp(1, 100),
         skip_same_frame: s.skip_same_frame,
         timer_ms,
@@ -489,7 +515,7 @@ fn start_recording(
         },
     };
     let handle = app.clone();
-    let rec = Recorder::start(opts, move |status: RecStatus| {
+    let rec = Recorder::start(capturer, opts, move |status: RecStatus| {
         if status.recording {
             let _ = handle.emit("rec-status", &status);
         } else {
@@ -591,12 +617,17 @@ fn finish_recording(app: &AppHandle, rec: Recorder) {
         },
     );
     if !frames.is_empty() {
+        let version = saved.as_deref().and_then(|path| export::media_version_at(path).ok());
         {
             let mut p = state.project.lock();
             p.set_undo_enabled(state.settings.lock().enable_undo);
             p.load(frames);
-            // 녹화는 아직 어디에도 저장되지 않았다 (버릴 때 묻기 위해). 바로 저장했으면 이미 저장됨.
-            p.dirty = saved.is_none();
+            if let Some(version) = version {
+                let revision = p.revision;
+                p.mark_saved(revision, [version]);
+            } else {
+                p.dirty = true;
+            }
         }
         show_editor(app);
         if saved.is_none() {
@@ -657,18 +688,32 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
     let prepared = if s.rec_direct_save && s.mp4_gpu {
         // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
         let r = capture_rect(&app)?;
-        let fps = s.fps;
+        let format = frame::CaptureFormat::for_mp4(s.rec_direct_only);
+        let fps = s.fps.clamp(1, 100);
         let quality = s.rec_direct_save_quality;
         let handle = app.clone();
+        // 한 장을 시험하는 동안 모니터 연결도 준비한다. 아직 화면을 읽지는 않는다.
+        let capture = tauri::async_runtime::spawn_blocking(move || capture::Capturer::new(r, format));
         let enc = tauri::async_runtime::spawn_blocking(move || {
             let state = handle.state::<AppState>();
-            h264::choose(true, r.w as u32, r.h as u32, (fps.clamp(1, 100) as u64, 1), quality, true, || {
+            h264::choose(true, r.w as u32, r.h as u32, (fps as u64, 1), quality, true, || {
                 *state.preparing.lock() != Preparation::Checking
             })
         })
         .await
         .map_err(err)?;
-        Some((r, fps, quality, enc))
+        let capturer = capture.await.map_err(err)?;
+        if *state.preparing.lock() != Preparation::Checking {
+            return Ok(());
+        }
+        let capturer = capturer.map_err(err)?;
+        let ready = tauri::async_runtime::spawn_blocking(move || prepare_video(capturer, s, enc))
+            .await
+            .map_err(err)?;
+        if *state.preparing.lock() != Preparation::Checking {
+            return Ok(());
+        }
+        Some(ready?)
     } else {
         None
     };
@@ -754,7 +799,9 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
         state.recovery_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut stopped = state.recovery_io.lock();
         *stopped = true;
-        recovery::clear(&recovery::current(&recovery::root()));
+        if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
+            eprintln!("잠긴 복구 자료를 그대로 두었습니다: {e:#}");
+        }
     }
     app.exit(0);
 }
@@ -767,7 +814,9 @@ fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     state.project.lock().load(vec![]);
     {
         let _io = state.recovery_io.lock();
-        recovery::clear(&recovery::current(&recovery::root()));
+        if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
+            let _ = app.emit("notice", format!("잠긴 복구 자료를 그대로 두었습니다. {e:#}"));
+        }
         state.recovery_stop.store(false, Ordering::SeqCst);
     }
     if let Some(m) = app.get_webview_window("main") {
@@ -1053,7 +1102,7 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             }
             EditOp::RestoreInitial => p.restore_initial(),
             EditOp::SetInitial => p.set_initial(),
-            EditOp::Filters { sel, filters } => p.apply_filters(&sel, &filters),
+            EditOp::Filters { sel, filters } => gpu_blur::apply(&mut p, &sel, &filters),
             EditOp::Transition { sel, kind, ms } => p.transition(&sel, kind, ms),
             EditOp::Zoom { start, zoom } => p.zoom_fx(start, &zoom),
             EditOp::Summarize { options } => p.summarize(options),
@@ -1113,6 +1162,7 @@ struct ExportProgress {
 #[derive(Serialize)]
 struct ExportResult {
     paths: Vec<PathBuf>,
+    versions: export::Overwrites,
     size: u64,
     fit: Option<export::FitInfo>,
 }
@@ -1145,12 +1195,8 @@ fn with_overrides(s: Settings, fmt: SettingOverrides) -> Settings {
 }
 
 /// 저장이 끝난 뒤 "저장 안 한 변경 없음"으로 표시한다. 저장하는 동안 편집했으면 그대로 둔다.
-fn mark_saved(app: &AppHandle, revision: u64) {
-    let state = app.state::<AppState>();
-    let mut p = state.project.lock();
-    if p.revision == revision {
-        p.dirty = false;
-    }
+fn mark_saved(app: &AppHandle, revision: u64, versions: &export::Overwrites) {
+    app.state::<AppState>().project.lock().mark_saved(revision, versions.values().cloned());
 }
 
 /// 진행 중인 저장을 멈춘다 (저장 창의 "취소")
@@ -1198,13 +1244,13 @@ async fn export_project(
         })
     })
     .await;
-    let paths = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
+    let export::SavedFiles { paths, versions } = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
-    mark_saved(&app, revision);
-    Ok(ExportResult { paths, size, fit: None })
+    mark_saved(&app, revision, &versions);
+    Ok(ExportResult { paths, versions, size, fit: None })
 }
 
 #[tauri::command]
@@ -1227,13 +1273,13 @@ async fn export_project_fit(
         })
     })
     .await;
-    let (paths, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
+    let (export::SavedFiles { paths, versions }, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
     let size = paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
-    mark_saved(&app, revision);
-    Ok(ExportResult { paths, size, fit: Some(fit) })
+    mark_saved(&app, revision, &versions);
+    Ok(ExportResult { paths, versions, size, fit: Some(fit) })
 }
 
 #[tauri::command]
@@ -1273,13 +1319,11 @@ fn managed_file(path: &str) -> CmdResult<PathBuf> {
 
 /// 저장한 파일 지우기 (설정에 따라 휴지통으로)
 #[tauri::command]
-fn delete_file(state: State<AppState>, path: String) -> CmdResult<()> {
+fn delete_file(state: State<AppState>, path: String, version: String) -> CmdResult<()> {
+    state.project.lock().deleting_file(&version);
     let file = managed_file(&path)?;
-    if state.settings.lock().delete_to_recycle_bin {
-        recycle(&file.to_string_lossy())
-    } else {
-        std::fs::remove_file(&file).map_err(err)
-    }
+    let to_bin = state.settings.lock().delete_to_recycle_bin;
+    file_actions::delete(&file, &version, to_bin, recycle)
 }
 
 #[cfg(windows)]
@@ -1297,7 +1341,13 @@ fn recycle(path: &str) -> CmdResult<()> {
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };
-    if r == 0 { Ok(()) } else { Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})")) }
+    if op.fAnyOperationsAborted.as_bool() {
+        Err("휴지통으로 옮기지 못했습니다".into())
+    } else if r != 0 {
+        Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})"))
+    } else {
+        Ok(())
+    }
 }
 
 fn build_dropfiles_payload(paths: &[&Path]) -> Vec<u8> {
@@ -1542,57 +1592,70 @@ fn encode_png(w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 필터 미리보기: 프레임 한 장에 필터를 적용한 PNG
+/// 앞 장면은 잔상을 섞는 단계까지만 계산한다. 뒤의 크로마키 등은 다음 잔상에 섞지 않는다.
+fn filter_pixels(f: &frame::Frame, before: &[frame::Frame], filters: &[Filter], w: u32, h: u32) -> Vec<u8> {
+    let pixels = |fr: &frame::Frame| {
+        let px = fr.rgba();
+        if (fr.width, fr.height) == (w, h) { px } else { project::resize_rgba(fr.width, fr.height, &px, w, h, true) }
+    };
+    let mut history = vec![None::<Vec<u8>>; filters.len()];
+    let last = filters.iter().rposition(|x| matches!(x, Filter::Afterimage { .. }));
+    if let Some(last) = last {
+        for b in before.iter().filter(|b| (b.width, b.height) == (f.width, f.height)) {
+            let mut px = pixels(b);
+            for (i, step) in filters[..=last].iter().enumerate() {
+                if let Filter::Afterimage { strength } = step {
+                    if let Some(p) = &history[i] {
+                        filters::afterimage(&mut px, p, *strength);
+                    }
+                    history[i] = Some(if i == last { std::mem::take(&mut px) } else { px.clone() });
+                } else {
+                    effects::apply_filter(&mut px, w, h, step);
+                }
+            }
+        }
+    }
+    let mut px = pixels(f);
+    for (i, step) in filters.iter().enumerate() {
+        if let Filter::Afterimage { strength } = step {
+            if let Some(p) = &history[i] {
+                filters::afterimage(&mut px, p, *strength);
+            }
+        } else {
+            effects::apply_filter(&mut px, w, h, step);
+        }
+    }
+    px
+}
+
 #[tauri::command]
 async fn filter_preview(
     app: AppHandle,
     id: u64,
     filters: Vec<Filter>,
+    sel: Vec<usize>,
     max_w: Option<u32>,
 ) -> CmdResult<tauri::ipc::Response> {
-    // 잔상 효과는 앞 프레임 몇 장이 있어야 보인다
     let (f, before) = {
         let state = app.state::<AppState>();
         let p = state.project.lock();
         let i = p.frames.iter().position(|x| x.id == id).ok_or("프레임이 없습니다")?;
-        (p.frames[i].clone(), p.frames[i.saturating_sub(12)..i].to_vec())
+        let before = if filters.iter().any(|f| matches!(f, Filter::Afterimage { .. })) {
+            p.preview_history(i, &sel)
+        } else {
+            Vec::new()
+        };
+        (p.frames[i].clone(), before)
     };
     tauri::async_runtime::spawn_blocking(move || {
         let (pw, ph) = preview_dims(f.width, f.height, max_w);
-        let scaled = pw != f.width || ph != f.height;
-        let filters: Vec<Filter> = if scaled {
+        let filters = if (pw, ph) != (f.width, f.height) {
             let (sx, sy) = (pw as f32 / f.width.max(1) as f32, ph as f32 / f.height.max(1) as f32);
             filters.iter().map(|flt| scale_filter(flt, sx, sy)).collect()
         } else {
             filters
         };
-        let run = |fr: &frame::Frame| {
-            let mut px = fr.rgba();
-            if (pw, ph) != (fr.width, fr.height) {
-                px = project::resize_rgba(fr.width, fr.height, &px, pw, ph, true);
-            }
-            for flt in &filters {
-                effects::apply_filter(&mut px, pw, ph, flt);
-            }
-            px
-        };
-        let mut px = run(&f);
-        if let Some(strength) = filters.iter().find_map(|x| match x {
-            Filter::Afterimage { strength } => Some(*strength),
-            _ => None,
-        }) {
-            let mut prev: Option<Vec<u8>> = None;
-            for b in before.iter().filter(|b| (b.width, b.height) == (f.width, f.height)) {
-                let mut q = run(b);
-                if let Some(p) = &prev {
-                    filters::afterimage(&mut q, p, strength);
-                }
-                prev = Some(q);
-            }
-            if let Some(p) = &prev {
-                filters::afterimage(&mut px, p, strength);
-            }
-        }
+        let px = filter_pixels(&f, &before, &filters, pw, ph);
         encode_png(pw, ph, &px).map(tauri::ipc::Response::new).ok_or_else(|| "PNG 변환 실패".to_string())
     })
     .await
@@ -1641,7 +1704,7 @@ fn new_blank(
 ) -> CmdResult<ProjectView> {
     let [r, g, b] = color;
     let frames = collage::blank(width, height, fps, sec, [r, g, b, if transparent { 0 } else { 255 }]).map_err(err)?;
-    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, true))
+    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, None))
 }
 
 /// 콜라주 재료 하나 불러오기. 동영상은 앞 10초를 15FPS, 가로 640 이하로.
@@ -1708,7 +1771,7 @@ async fn make_collage(
         p.replace(frames);
         return Ok(view(&p, Some(vec![]), None));
     }
-    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, true))
+    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, None))
 }
 
 // ---------- 파일 관리 ----------
@@ -1718,13 +1781,24 @@ async fn make_collage(
 struct FileEntry {
     name: String,
     path: String,
+    version: Option<String>,
+    in_project: bool,
     size: u64,
     modified_ms: u64,
 }
 
 /// 저장 폴더의 움짤·동영상·이미지 목록
 #[tauri::command(async)]
-fn list_files(dir: String) -> CmdResult<Vec<FileEntry>> {
+fn list_files(dir: String, state: State<AppState>) -> CmdResult<Vec<FileEntry>> {
+    let mut files = read_media_files(dir)?;
+    let p = state.project.lock();
+    for f in &mut files {
+        f.in_project = f.version.as_deref().is_some_and(|v| p.is_saved_file(v));
+    }
+    Ok(files)
+}
+
+fn read_media_files(dir: String) -> CmdResult<Vec<FileEntry>> {
     let rd = match std::fs::read_dir(&dir) {
         Ok(rd) => rd,
         // 아직 한 번도 저장하지 않아 폴더가 없을 수 있다
@@ -1750,6 +1824,8 @@ fn list_files(dir: String) -> CmdResult<Vec<FileEntry>> {
         out.push(FileEntry {
             name: e.file_name().to_string_lossy().into_owned(),
             path: p.to_string_lossy().into_owned(),
+            version: export::media_version_at(&p).ok(),
+            in_project: false,
             size: m.len(),
             modified_ms,
         });
@@ -1760,10 +1836,10 @@ fn list_files(dir: String) -> CmdResult<Vec<FileEntry>> {
 /// 같은 폴더 안에서 이름만 바꾼다. 움짤·동영상·이미지 확장자로 끝나지 않으면 원래 확장자를 붙인다
 /// ("2026.10.29"의 ".29"는 확장자가 아니다).
 #[tauri::command]
-fn rename_file(path: String, new_name: String) -> CmdResult<String> {
+fn rename_file(path: String, new_name: String, version: String) -> CmdResult<String> {
     let new_name = new_name.trim();
     const BAD: &str = "\\/:*?\"<>|";
-    if new_name.is_empty() || new_name.chars().any(|c| BAD.contains(c)) {
+    if new_name.is_empty() || new_name.chars().any(|c| BAD.contains(c) || c.is_control()) {
         return Err("파일 이름에 쓸 수 없는 글자가 있습니다 (\\ / : * ? \" < > |)".into());
     }
     let old = managed_file(&path)?;
@@ -1775,14 +1851,7 @@ fn rename_file(path: String, new_name: String) -> CmdResult<String> {
         name = format!("{name}.{}", ext.to_string_lossy());
     }
     let new = old.with_file_name(name);
-    // Windows는 대소문자를 가리지 않아 a.gif → A.gif는 "이미 있는 파일"로 보인다. 같은 파일이면 그대로 바꾼다.
-    // (폴더는 같으므로 파일 이름만 견준다. 경로 전체를 글자로 견주면 / 와 \ 가 섞였을 때 다르게 보인다.)
-    let lower = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let same_file = lower(&new) == lower(&old);
-    if !same_file && new.exists() {
-        return Err("같은 이름의 파일이 이미 있습니다".into());
-    }
-    std::fs::rename(&old, &new).map_err(err)?;
+    file_actions::rename(&old, &new, &version)?;
     Ok(new.to_string_lossy().into_owned())
 }
 
@@ -2022,14 +2091,19 @@ async fn video_frame(path: String, at_ms: u64) -> CmdResult<tauri::ipc::Response
 }
 
 /// 불러온 프레임으로 편집을 새로 시작하고 편집 창을 띄운다.
-/// unsaved: 파일에서 연 게 아니라 새로 만든 것(빈 영상·콜라주)이라 버릴 때 물어야 하면 true
-fn start_editing(app: &AppHandle, loaded: import::Loaded, unsaved: bool) -> ProjectView {
+/// 빈 영상과 콜라주는 원본 파일이 없으므로 버릴 때 묻는다.
+fn start_editing(app: &AppHandle, loaded: import::Loaded, sources: Option<Vec<String>>) -> ProjectView {
     let state = app.state::<AppState>();
     let v = {
         let mut p = state.project.lock();
         p.set_undo_enabled(state.settings.lock().enable_undo);
         p.load(loaded.frames);
-        p.dirty = unsaved;
+        if let Some(versions) = sources {
+            let revision = p.revision;
+            p.mark_saved(revision, versions);
+        } else {
+            p.dirty = true;
+        }
         view(&p, Some(vec![]), loaded.warning)
     };
     show_editor(app);
@@ -2048,74 +2122,116 @@ fn autosave_due(saved: Option<(u64, bool)>, key: (u64, bool), still: std::time::
     saved != Some(key) && still >= std::time::Duration::from_secs(3)
 }
 
+/// 실패한 판은 저장 완료로 치지 않는다. 쓰기 실패가 반복돼도 매초 큰 파일을 다시 쓰지 않는다.
+#[derive(Default)]
+struct Autosave {
+    saved: Option<(u64, bool)>,
+    failed: Option<((u64, bool), std::time::Instant)>,
+}
+
+impl Autosave {
+    fn due(&self, key: (u64, bool), still: std::time::Duration, now: std::time::Instant) -> bool {
+        autosave_due(self.saved, key, still)
+            && !self
+                .failed
+                .is_some_and(|(last, at)| last == key && now.duration_since(at) < std::time::Duration::from_secs(5))
+    }
+
+    fn finish(&mut self, key: (u64, bool), success: bool, now: std::time::Instant) {
+        self.saved = success.then_some(key);
+        self.failed = (!success).then_some((key, now));
+    }
+}
+
+fn save_work(
+    dir: &Path,
+    frames: &[frame::Frame],
+    enabled: bool,
+    min_free: u64,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    if recovery::holds_leftover(dir) {
+        anyhow::bail!("지난 작업이 아직 잠겨 있습니다. 잠금이 풀리면 다시 자동 저장합니다");
+    }
+    if frames.is_empty() || !enabled {
+        return recovery::clear_current(dir);
+    }
+    recovery::save_with_limit(dir, frames, min_free, stop)
+}
+
+fn damaged_notice(path: &Path) -> String {
+    format!("복구 목록이 손상되거나 없어 이전 자료를 따로 보관했습니다. 보관 위치 {}", path.display())
+}
+
 /// 프레임 목록이 바뀌고 3초 동안 더 바뀌지 않으면 자동 저장한다
 fn autosave_loop(app: AppHandle) {
+    use std::time::{Duration, Instant};
+
     let state = app.state::<AppState>();
-    let dir = recovery::current(&recovery::root());
-    let mut saved = None; // 마지막으로 저장(또는 비움)한 (판, 설정)
-    let mut seen = (0u64, std::time::Instant::now()); // 마지막으로 본 판과 처음 본 시각
-    let mut warned = false;
+    let root = recovery::root();
+    let dir = recovery::current(&root);
+    let mut schedule = Autosave::default();
+    let mut seen = (0u64, Instant::now());
+    let mut warned = None;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
+        if state.recovery_stop.load(Ordering::SeqCst) && *state.recovery_io.lock() {
+            return;
+        }
         let rev = state.project.lock().revision;
         if rev != seen.0 {
-            seen = (rev, std::time::Instant::now());
+            seen = (rev, Instant::now());
             continue;
         }
-        if !autosave_due(saved, (rev, state.settings.lock().auto_recovery), seen.1.elapsed()) {
+        let key = (rev, state.settings.lock().auto_recovery);
+        if !schedule.due(key, seen.1.elapsed(), Instant::now()) {
             continue;
         }
         let stopped = state.recovery_io.lock();
         if *stopped {
             return;
         }
-        let (rev, frames) = {
-            let p = state.project.lock();
-            (p.revision, p.frames.clone())
-        };
-        let enabled = state.settings.lock().auto_recovery;
-        // 켤 때 복구 목록으로 옮기지 못한 지난 작업이 아직 여기 있으면(디스크 가득 참 등) 다시 옮겨 보고,
-        // 그래도 안 되면 건드리지 않는다. 그냥 두면 여기서 지우거나 덮어써서 복구할 작업이 사라졌다.
-        if recovery::holds_leftover(&dir) {
-            recovery::adopt_leftover(&recovery::root());
-        }
-        if recovery::holds_leftover(&dir) {
-            if !warned {
-                warned = true;
-                let msg = "지난번에 남은 작업을 복구 목록으로 옮기지 못해 작업 자동 저장을 멈췄습니다 (디스크 공간을 확인해 주세요)";
-                let _ = app.emit("notice", msg.to_string());
+        let result = (|| -> anyhow::Result<bool> {
+            if recovery::holds_leftover(&dir) {
+                match recovery::retry_leftover(&root, &state.recovery_stop)? {
+                    recovery::Adoption::Added => {
+                        let _ = app.emit("recovery-changed", ());
+                    }
+                    recovery::Adoption::Damaged(path) => {
+                        let _ = app.emit("notice", damaged_notice(&path));
+                    }
+                    recovery::Adoption::Unchanged => {}
+                }
             }
+            // 복구를 기다리는 사이 다른 작업을 열었거나 자동 저장 설정을 바꿨을 수 있다.
+            let frames = {
+                let p = state.project.lock();
+                if p.revision != rev || state.settings.lock().auto_recovery != key.1 {
+                    return Ok(false);
+                }
+                p.frames_for_autosave().to_vec()
+            };
+            save_work(&dir, &frames, key.1, AUTOSAVE_MIN_FREE, &state.recovery_stop)?;
+            Ok(true)
+        })();
+        if state.recovery_stop.load(Ordering::SeqCst) || matches!(result, Ok(false)) {
             continue;
         }
-        if frames.is_empty() || !enabled {
-            recovery::clear(&dir);
-        } else if !recovery::room_for(&dir, &frames, AUTOSAVE_MIN_FREE) {
-            if !warned {
-                warned = true;
-                let msg = "디스크 공간이 모자라 작업 자동 저장을 멈췄습니다 (저장 뒤에도 1GB는 남아야 합니다)";
-                let _ = app.emit("notice", msg.to_string());
+        schedule.finish(key, result.is_ok(), Instant::now());
+        if let Err(e) = result {
+            let msg = format!("작업 자동 저장을 잠시 멈췄습니다. {e:#}");
+            if warned.as_ref() != Some(&msg) {
+                let _ = app.emit("notice", msg.clone());
+                warned = Some(msg);
             }
-            continue;
-        } else if let Err(e) = recovery::save(&dir, &frames, &state.recovery_stop) {
-            if state.recovery_stop.load(std::sync::atomic::Ordering::SeqCst) {
-                continue; // 끝내기·녹화 틀로 돌아가기가 멈추게 했다
-            }
-            eprintln!("자동 저장 실패: {e:#}");
-            if !warned {
-                warned = true;
-                let _ = app.emit("notice", format!("작업을 자동 저장하지 못했습니다: {e}"));
-            }
-            // 같은 판을 1초마다 다시 쓰고 지우지 않게, 다음 편집 때 다시 해 본다
-            saved = Some((rev, enabled));
-            continue;
+        } else if warned.take().is_some() && key.1 && !state.project.lock().frames.is_empty() {
+            let _ = app.emit("notice", "작업 자동 저장을 다시 시작했습니다");
         }
-        warned = false;
-        saved = Some((rev, enabled));
     }
 }
 
 /// 비정상 종료로 남은 작업들 (최근 것부터)
-#[tauri::command]
+#[tauri::command(async)]
 fn recovery_list() -> Vec<recovery::Entry> {
     recovery::list(&recovery::root())
 }
@@ -2135,53 +2251,43 @@ async fn recovery_thumb(id: String) -> CmdResult<tauri::ipc::Response> {
     .map_err(|e| format!("{e:#}"))
 }
 
-/// 남은 작업을 편집 창으로 불러온다. 바로 자동 저장해 두고 복구 목록에서는 지운다.
+/// 읽는 동안 편집 창에 다른 작업이 들어왔으면 덮어쓰지 않는다.
+fn accept_recovery(p: &mut Project, expected: u64, frames: Vec<frame::Frame>, undo: bool) -> CmdResult<ProjectView> {
+    if p.revision != expected || !p.frames.is_empty() {
+        return Err("편집 중인 작업이 바뀌어 복구를 중단했습니다. 복구 목록에 원본이 남아 있습니다".into());
+    }
+    p.set_undo_enabled(undo);
+    p.load_recovered(frames);
+    Ok(view(p, Some(vec![]), Some("작업을 복구했습니다 (되돌리기 기록은 없습니다)".into())))
+}
+
+/// 목록의 원본은 사용자가 직접 버리기 전까지 그대로 둔다.
 #[tauri::command]
 async fn recovery_open(app: AppHandle, id: String) -> CmdResult<ProjectView> {
+    let expected = app.state::<AppState>().project.lock().revision;
     tauri::async_runtime::spawn_blocking(move || {
-        let root = recovery::root();
-        let dir = recovery::entry_dir(&root, &id).map_err(|e| format!("{e:#}"))?;
-        let frames = recovery::load(&dir).map_err(|e| format!("복구하지 못했습니다: {e:#}"))?;
         let state = app.state::<AppState>();
-        let v = start_editing(
-            &app,
-            import::Loaded {
-                frames,
-                warning: Some("작업을 복구했습니다 (되돌리기 기록은 없습니다)".into()),
-                memory_limited: false,
-            },
-            true,
-        );
-        // 새로 저장하지 못하면 복구 목록에 그대로 남겨 둔다
         let stopped = state.recovery_io.lock();
-        if *stopped {
-            return Ok(v); // 프로그램을 끝내는 중
+        if *stopped || state.recovery_stop.load(Ordering::SeqCst) {
+            return Err("편집을 끝내는 중입니다".into());
         }
-        let frames = state.project.lock().frames.clone();
-        if frames.is_empty() {
-            // 그사이 녹화 틀로 돌아가 편집 내용이 비었다: 복구할 작업을 지우지 않고 목록에 남겨 둔다
-            return Ok(v);
-        }
-        let cur = recovery::current(&root);
-        if recovery::holds_leftover(&cur) {
-            return Ok(v);
-        }
-        if !state.settings.lock().auto_recovery
-            || (recovery::room_for(&cur, &frames, AUTOSAVE_MIN_FREE)
-                && recovery::save(&cur, &frames, &state.recovery_stop).is_ok())
-        {
-            recovery::clear(&dir);
-        }
-        Ok(v)
+        let root = recovery::root();
+        let dir = recovery::entry_dir(&root, &id).map_err(err)?;
+        let frames = recovery::load(&dir).map_err(|e| format!("복구하지 못했습니다: {e:#}"))?;
+        let undo = state.settings.lock().enable_undo;
+        accept_recovery(&mut state.project.lock(), expected, frames, undo)
     })
     .await
     .map_err(err)?
 }
 
 #[tauri::command]
-fn recovery_discard(id: String) -> CmdResult<()> {
-    let dir = recovery::entry_dir(&recovery::root(), &id).map_err(|e| format!("{e:#}"))?;
-    std::fs::remove_dir_all(dir).map_err(|e| format!("지우지 못했습니다: {e}"))
+fn recovery_discard(state: State<AppState>, id: String) -> CmdResult<()> {
+    let stopped = state.recovery_io.try_lock().ok_or("복구 자료를 처리 중입니다. 잠시 후 다시 시도해 주세요")?;
+    if *stopped {
+        return Err("편집을 끝내는 중입니다".into());
+    }
+    recovery::discard(&recovery::root(), &id).map_err(|e| format!("지우지 못했습니다: {e:#}"))
 }
 
 fn import_progress(app: &AppHandle) -> impl Fn(f32, &str) + Sync + use<> {
@@ -2197,15 +2303,17 @@ async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: im
     let only_path = (paths.len() == 1).then(|| paths[0].clone());
     let max = memory_limit(&app);
     let progress = import_progress(&app);
-    let loaded =
-        tauri::async_runtime::spawn_blocking(move || import::load_files(&paths, still_ms, fit, max, &progress))
-            .await
-            .map_err(err)?
-            .map_err(|e| format!("{e:#}"))?;
+    let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
+        let versions = paths.iter().filter_map(|path| export::media_version_at(Path::new(path)).ok()).collect();
+        import::load_files(&paths, still_ms, fit, max, &progress).map(|loaded| (loaded, versions))
+    })
+    .await
+    .map_err(err)?
+    .map_err(|e| format!("{e:#}"))?;
     if let Some(p) = only_path {
         record_recent(&app, Path::new(&p));
     }
-    Ok(start_editing(&app, loaded, false))
+    Ok(start_editing(&app, loaded, Some(versions)))
 }
 
 /// 동영상의 구간을 프레임으로 불러온다
@@ -2223,14 +2331,15 @@ async fn import_video(
     let recent_path = path.clone();
     let max = memory_limit(&app);
     let progress = import_progress(&app);
-    let loaded = tauri::async_runtime::spawn_blocking(move || {
-        import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress)
+    let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
+        let versions = export::media_version_at(Path::new(&path)).into_iter().collect();
+        import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress).map(|loaded| (loaded, versions))
     })
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
     record_recent(&app, Path::new(&recent_path));
-    Ok(start_editing(&app, loaded, false))
+    Ok(start_editing(&app, loaded, Some(versions)))
 }
 
 /// 붙이지 못하고 건너뛴 파일
@@ -2386,9 +2495,17 @@ async fn zoom_preview(
 /// 영상 요약 미리보기: 남는 프레임 수와 총 시간
 #[tauri::command]
 async fn summary_preview(app: AppHandle, options: SummaryOptions) -> CmdResult<SummaryPreview> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().project.lock().summary_preview(options))
-        .await
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut work = state.project.lock().frame_work();
+        let preview = work.project.summary_preview(options);
+        if !state.project.lock().finish_work(work) {
+            return Err("요약을 계산하는 동안 편집 내용이 바뀌었습니다. 다시 시도해 주세요".into());
+        }
+        Ok(preview)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// 덧씌우기 정보. 그림 픽셀(RGBA)은 요청 본문으로 따로 온다.
@@ -2479,17 +2596,32 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
     let (sel, ovs, tag) = decode_overlays(body)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let mut work = state.project.lock().frame_work();
+        work.project.overlays(&sel, &ovs, tag);
         let mut p = state.project.lock();
-        p.overlays(&sel, &ovs, tag);
-        view(&p, None, None)
+        if !p.finish_work(work) {
+            return Err("그림을 덧씌우는 동안 편집 내용이 바뀌어 적용하지 않았습니다. 다시 시도해 주세요".into());
+        }
+        Ok(view(&p, None, None))
     })
     .await
-    .map_err(err)
+    .map_err(err)?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     opencam_media::run_if_worker();
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--opencam-check-notice")) {
+        // 설치 프로그램이 일반 종료와 원본 확인을 구분하도록 전용 번호를 쓴다.
+        let original = args.next().is_some_and(|path| legacy_notices::check_previous(std::path::Path::new(&path)));
+        std::process::exit(if original { 42 } else { 1 });
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--opencam-upgrade-notices")) {
+        legacy_notices::after_install();
+        return;
+    }
     let settings = settings::load();
     let mut project = Project::default();
     project.undo_enabled = settings.enable_undo;
@@ -2560,7 +2692,20 @@ pub fn run() {
             if let Ok(r) = recorder_window(&h) {
                 let _ = r.set_always_on_top(on_top);
             }
-            recovery::adopt_leftover(&recovery::root());
+            let root = recovery::root();
+            let notice = match recovery::adopt_leftover(&root) {
+                Ok(recovery::Adoption::Damaged(path)) => Some(damaged_notice(&path)),
+                Err(e) => Some(format!("지난 작업을 보존했습니다. 복구를 다시 시도합니다. {e:#}")),
+                _ => None,
+            };
+            if let Some(msg) = notice {
+                let state = h.state::<AppState>();
+                let mut startup = state.startup_notice.lock();
+                *startup = Some(match startup.take() {
+                    Some(prev) => format!("{prev}\n{msg}"),
+                    None => msg,
+                });
+            }
             let a = h.clone();
             std::thread::Builder::new().name("opencam-autosave".into()).spawn(move || autosave_loop(a))?;
             Ok(())
@@ -2678,6 +2823,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn afterimage_preview_matches_the_selected_frames_and_filter_order() {
+        let trail = Filter::Afterimage { strength: 50.0 };
+        let key = Filter::ChromaKey { color: [0, 255, 0], range: 10.0, adjacent: false, replace: None };
+        let check = |i: usize, sel: &[usize], filters: &[Filter], expected: [u8; 4]| {
+            let mut p = Project::default();
+            p.load(
+                [[0, 255, 0, 255], [255, 255, 255, 255], [255, 0, 0, 255], [0, 0, 0, 255]]
+                    .iter()
+                    .map(|color| frame::Frame::from_rgba(4, 4, &color.repeat(16), 100))
+                    .collect(),
+            );
+            let preview = filter_pixels(&p.frames[i], &p.preview_history(i, sel), filters, 4, 4);
+            p.apply_filters(sel, filters);
+            assert_eq!(preview, p.frames[i].rgba());
+            assert_eq!(preview, expected.repeat(16));
+        };
+        let one = std::slice::from_ref(&trail);
+        check(0, &[], one, [0, 255, 0, 255]);
+        check(3, &[3], one, [0, 0, 0, 255]);
+        check(3, &[3, 1, 1], one, [128, 128, 128, 255]);
+        check(2, &[0, 2], &[trail.clone(), key.clone()], [128, 128, 0, 255]);
+        check(2, &[0, 2], &[key, trail], [128, 128, 0, 128]);
+    }
 
     #[test]
     fn embedded_readme_matches_distribution_and_saved_copy() {
@@ -2989,6 +3159,117 @@ mod tests {
     }
 
     #[test]
+    fn autosave_retries_without_an_edit_after_the_lock_or_space_problem_is_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("opencam_retry_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cur = recovery::current(&root);
+        let stop = AtomicBool::new(false);
+        let new = |color| frame::Frame::from_rgba(1, 1, &[color, 1, 2, 255], 100);
+        let (a, b) = ([new(1)], [new(2)]);
+        let mut schedule = Autosave::default();
+        let now = Instant::now();
+        let still = Duration::from_secs(6);
+        save_work(&cur, &a, true, 0, &stop).unwrap();
+        schedule.finish((1, true), true, now);
+        assert!(!schedule.due((1, true), still, now));
+        assert!(schedule.due((2, true), still, now));
+        assert!(save_work(&cur, &b, true, u64::MAX, &stop).is_err());
+        assert_eq!(recovery::load(&cur).unwrap()[0].rgba()[0], 1);
+
+        // 1차 저장은 읽을 수 있지만 목록 교체는 거부된다.
+        let lock = std::fs::File::options().read(true).share_mode(1).open(cur.join("manifest.json")).unwrap();
+        assert!(save_work(&cur, &b, true, 0, &stop).is_err());
+        schedule.finish((2, true), false, now);
+        assert!(!schedule.due((2, true), still, now + Duration::from_secs(1)));
+        assert!(schedule.due((2, false), still, now));
+        assert!(schedule.due((3, true), still, now));
+        assert_eq!(recovery::load(&cur).unwrap()[0].rgba()[0], 1);
+        assert_eq!(std::fs::read_dir(cur.join("frames")).unwrap().count(), 1);
+        assert!(!cur.join("manifest.tmp").exists());
+        assert!(save_work(&cur, &[], false, 0, &stop).is_err());
+        drop(lock);
+        assert!(schedule.due((2, true), still, now + still));
+        save_work(&cur, &b, true, 0, &stop).unwrap();
+        schedule.finish((2, true), true, now + still);
+        assert_eq!(recovery::load(&cur).unwrap()[0].rgba()[0], 2);
+        assert!(!schedule.due((2, true), still, now + still));
+        save_work(&cur, &b, false, 0, &stop).unwrap();
+        assert!(!cur.exists());
+        save_work(&cur, &b, true, 0, &stop).unwrap();
+        save_work(&cur, &[], true, 0, &stop).unwrap();
+        assert!(!cur.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_cannot_replace_an_intervening_edit_or_another_recovery() {
+        let mut p = Project::default();
+        let make = |v| vec![frame::Frame::from_rgba(1, 1, &[v, 0, 0, 255], 100)];
+        let before = p.revision;
+        p.load(make(1));
+        assert!(accept_recovery(&mut p, before, make(2), true).is_err());
+        let now = p.revision;
+        assert!(accept_recovery(&mut p, now, make(3), true).is_err());
+        assert_eq!(p.frames[0].rgba()[0], 1);
+        p.load(vec![]);
+        assert!(accept_recovery(&mut p, before, make(4), true).is_err());
+        let empty = p.revision;
+        let loaded = accept_recovery(&mut p, empty, make(5), true).unwrap();
+        assert!(loaded.dirty && !loaded.can_undo && !loaded.can_redo);
+        assert!(accept_recovery(&mut p, empty, make(6), true).is_err());
+        assert_eq!(p.frames[0].rgba()[0], 5);
+    }
+
+    #[test]
+    fn recovery_keeps_the_original_until_discard_and_saves_edits_separately() {
+        let root = std::env::temp_dir().join(format!("opencam_restore_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cur = recovery::current(&root);
+        let stop = AtomicBool::new(false);
+        let img = frame::Frame::from_rgba(1, 1, &[5, 10, 15, 255], 100);
+        save_work(&cur, &[img.duplicate(), img.with_delay(60)], true, 0, &stop).unwrap();
+        recovery::adopt_leftover(&root).unwrap();
+        let id = &recovery::list(&root)[0].id;
+        let dir = root.join(id);
+        let mut p = Project::default();
+        for _ in 0..3 {
+            let rev = p.revision;
+            accept_recovery(&mut p, rev, recovery::load(&dir).unwrap(), true).unwrap();
+            for enabled in [true, false, true] {
+                save_work(&cur, p.frames_for_autosave(), enabled, 0, &stop).unwrap();
+                assert!(!cur.exists());
+            }
+            p.load(vec![]);
+            recovery::adopt_leftover(&root).unwrap();
+            assert_eq!(recovery::list(&root).len(), 1);
+        }
+        let rev = p.revision;
+        accept_recovery(&mut p, rev, recovery::load(&dir).unwrap(), true).unwrap();
+        p.set_delay(&[1], 250);
+        assert!(save_work(&cur, p.frames_for_autosave(), true, u64::MAX, &stop).is_err());
+        assert!(!cur.exists());
+        save_work(&cur, p.frames_for_autosave(), true, 0, &stop).unwrap();
+        assert_eq!(recovery::load(&cur).unwrap()[1].delay_ms, 250);
+        recovery::clear_current(&cur).unwrap();
+        let back = recovery::load(&dir).unwrap();
+        assert_eq!(back[0].rgba(), [5, 10, 15, 255]);
+        assert_eq!(back[1].delay_ms, 60);
+        assert_eq!(back[0].packed_key(), back[1].packed_key());
+        save_work(&cur, p.frames_for_autosave(), true, 0, &stop).unwrap();
+        recovery::adopt_leftover(&root).unwrap();
+        assert_eq!(recovery::list(&root).len(), 2);
+        recovery::discard(&root, id).unwrap();
+        let left = recovery::list(&root);
+        assert_eq!(left.len(), 1);
+        assert_eq!(recovery::load(&root.join(&left[0].id)).unwrap()[1].delay_ms, 250);
+        recovery::discard(&root, &left[0].id).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn autosave_follows_the_setting_without_waiting_for_an_edit() {
         use std::time::Duration;
         let long = Duration::from_secs(10);
@@ -3022,6 +3303,10 @@ mod tests {
 
     #[test]
     fn rename_keeps_extension_and_refuses_bad_names() {
+        let rename_file = |path: String, name: String| {
+            let version = export::media_version_at(Path::new(&path)).unwrap();
+            super::rename_file(path, name, version)
+        };
         let dir = std::env::temp_dir().join(format!("opencam_rename_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.gif");
@@ -3052,11 +3337,11 @@ mod tests {
         assert!(rename_file(dir.join("memo.txt").to_string_lossy().into_owned(), "x".into()).is_err());
         // 목록에는 지원하는 파일만
         let names: Vec<String> =
-            list_files(dir.to_string_lossy().into_owned()).unwrap().into_iter().map(|f| f.name).collect();
+            read_media_files(dir.to_string_lossy().into_owned()).unwrap().into_iter().map(|f| f.name).collect();
         assert_eq!(names.len(), 2);
         assert!(names.iter().all(|n| n.ends_with(".gif")));
         // 없는 폴더는 빈 목록
-        assert!(list_files(dir.join("없음").to_string_lossy().into_owned()).unwrap().is_empty());
+        assert!(read_media_files(dir.join("없음").to_string_lossy().into_owned()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
