@@ -4,9 +4,10 @@
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
 (마지막 정리 2026-12-16, Codex)
 
-## OpenCam 1.2.9 릴리스 준비 (2026-12-16, Codex)
+## OpenCam 1.2.9 릴리스 (2026-12-16, Codex)
 
-- 앱과 npm·Cargo 잠금 파일의 버전을 1.2.9로 맞췄다. 저장소와 배포용 README에 타이머, MP4 녹화와 소리, 내장 FFmpeg와 포터블 사용법을 안내했다. 앱은 설치판과 포터블판 두 가지다. 태그의 파일 206개를 점검했다. 저장소 첫 화면은 [최신 공개판](https://github.com/OpenCam-dot/OpenCam/releases/latest)으로 연결하며 이전 정식판의 사용법을 구분했다.
+- 앱과 npm·Cargo 잠금 파일의 버전을 1.2.9로 맞췄다. 저장소와 배포용 README에 타이머, MP4 녹화와 소리, 내장 FFmpeg와 포터블 사용법을 안내했다. 앱은 설치판과 포터블판 두 가지다. 태그의 파일 206개를 점검했다. 저장소 첫 화면에서 설치판과 포터블판을 바로 받을 수 있다.
+- [v1.2.9](https://github.com/OpenCam-dot/OpenCam/releases/tag/v1.2.9)를 최신 정식판으로 공개했다. 태그는 `ae7595e`를 가리킨다. 파일 4개의 크기와 SHA-256을 GitHub에 기록된 값과 대조했고 공개 링크에서 각각 다시 받은 파일의 SHA-256도 원본과 일치했다.
 - Linux에서 Node.js 24, Rust 1.100.1, LLVM-MinGW 20261202 UCRT로 Windows x64용 배포 빌드를 만들었다. `x86_64-pc-windows-gnullvm` 대상이라 Tauri CLI 2.12.4로 NSIS 3.11 설치판을 묶을 때와 포터블판을 만들 때 `webview2-com-sys`의 x64용 `WebView2Loader.dll`을 본체 옆에 넣었다. 서명은 하지 않았다.
 - 화면 빌드와 테스트 85개가 통과했다. Windows용 Rust 테스트를 Wine에서 실행해 304개가 통과했다. 기본 제외 6개와 실제 PC 소리를 받는 3개는 실행하지 않았다.
 - 두 배포판에서 풀어낸 본체·로더·README를 각각 빌드 원본과 대조했다. 본체와 설치 파일의 제품 버전과 파일 버전이 모두 1.2.9다. [코덱 소스](../media/README.md#소스와-배포) ZIP의 파일 23개와 외부 원본 9개의 SHA-256을 대조했다.

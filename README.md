@@ -4,19 +4,17 @@ OpenCam은 한국어로 사용할 수 있는 Windows용 화면 녹화·편집 �
 
 ## 다운로드
 
-**[최신 정식판 다운로드](https://github.com/OpenCam-dot/OpenCam/releases/latest)** · [모든 버전](https://github.com/OpenCam-dot/OpenCam/releases)
+**OpenCam 1.2.9**는 Windows 10·11 x64용입니다. 설치판과 포터블판 중 **하나만** 받으세요. 둘 다 녹화와 편집을 지원합니다.
 
-이 문서는 **OpenCam 1.2.9** 기준입니다. 다운로드 페이지 상단에서 버전을 확인하세요. [v0.2.8을 사용 중이라면 해당 버전의 안내](https://github.com/OpenCam-dot/OpenCam/blob/v0.2.8/README.md)를 참고하세요. v0.2.8은 MP4·WebM·AVIF 저장에 별도 FFmpeg가 필요하며 기본 녹화 시간은 60초입니다.
-
-Windows 10·11 x64에서는 릴리스의 **Assets**에서 아래 두 파일 중 **하나만** 받으세요. 둘 다 녹화와 편집을 지원합니다.
-
-| 파일 이름 끝부분 | 실행 방법 |
+| 다운로드 | 실행 방법 |
 | --- | --- |
-| **설치판** `_x64-setup.exe` | 설치 파일을 실행한 뒤 시작 메뉴에서 OpenCam을 엽니다. |
-| **포터블판** `_x64_portable.zip` | ZIP 전체를 한 폴더에 풀고 `OpenCam.exe`를 실행합니다. `WebView2Loader.dll`이 함께 들어 있다면 같은 폴더에 두세요. |
+| **[설치판 (.exe)](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.9/OpenCam_1.2.9_x64-setup.exe)** | 설치 파일을 실행한 뒤 시작 메뉴에서 OpenCam을 엽니다. |
+| **[포터블판 (.zip)](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.9/OpenCam_1.2.9_x64_portable.zip)** | ZIP 전체를 한 폴더에 풀고 `OpenCam.exe`를 실행합니다. `WebView2Loader.dll`도 같은 폴더에 두세요. |
+
+[릴리스 노트](https://github.com/OpenCam-dot/OpenCam/releases/tag/v1.2.9) · [SHA-256 확인값](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.9/SHA256SUMS.txt) · [모든 버전](https://github.com/OpenCam-dot/OpenCam/releases)
 
 - PC에 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)이 없으면 설치판이 인터넷에서 받아 설치합니다. 포터블판을 쓸 때는 먼저 설치해 주세요.
-- 코드 서명이 없어 Windows에서 보호 안내가 표시될 수 있습니다. 실행 전에 파일 출처를 확인하고 SHA-256 값을 같은 릴리스의 `SHA256SUMS.txt`와 대조하세요.
+- 코드 서명이 없어 Windows에서 보호 안내가 표시될 수 있습니다. 실행 전에 파일 출처를 확인하고 SHA-256 값을 위 목록과 대조하세요.
 
 ## 1.2.9에서 달라진 점
 
@@ -126,7 +124,7 @@ Copyright (C) 2026 JJ · [GPL-3.0-or-later](LICENSE)
 
 설치판과 포터블판은 사용 안내와 라이선스 전문을 `README.txt`에 모아 제공합니다. **설정 → 정보 → 오픈소스 라이선스**에서 인터넷 연결 없이 검색하고 저장할 수 있습니다.
 
-[OpenCam 1.2.9 소스](https://github.com/OpenCam-dot/OpenCam/tree/v1.2.9) · [내장 코덱 소스와 빌드 안내](media/README.md#소스와-배포)
+[OpenCam 1.2.9 소스](https://github.com/OpenCam-dot/OpenCam/tree/v1.2.9) · [내장 코덱 소스 ZIP](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.9/OpenCam_1.2.9_media-source.zip)
 
 [사용한 부품과 저작권 표시](THIRD_PARTY_NOTICES.md) · [라이선스 전문](THIRD_PARTY_LICENSES.txt) · [내장 코덱 고지](media/NOTICES.txt) · [초해상도 모델 라이선스](src-tauri/models/LICENSE-ESPCN.txt)
 
