@@ -4,6 +4,15 @@
 다음 기능 후보는 [next-features.md](next-features.md), 개발할 때 알아 둘 것은 [AGENTS.md](../AGENTS.md).
 (마지막 정리 2026-12-16, Codex)
 
+## OpenCam 1.2.9 릴리스 (2026-12-16, Codex)
+
+- 앱과 npm·Cargo 잠금 파일의 버전을 1.2.9로 맞췄다. 저장소와 배포용 README에 타이머, MP4 녹화와 소리, 내장 FFmpeg와 포터블 사용법을 안내했다. [릴리스](https://github.com/OpenCam-dot/OpenCam/releases/tag/v1.2.9)의 앱은 설치판과 포터블판 두 가지다.
+- Linux에서 Node.js 24, Rust 1.100.1, LLVM-MinGW 20261202 UCRT로 Windows x64용 배포 빌드를 만들었다. `x86_64-pc-windows-gnullvm` 대상이라 Tauri CLI 2.12.4로 NSIS 3.11 설치판을 묶을 때와 포터블판을 만들 때 `webview2-com-sys`의 x64용 `WebView2Loader.dll`을 본체 옆에 넣었다. 서명은 하지 않았다.
+- 화면 빌드와 테스트 85개가 통과했다. Windows용 Rust 테스트를 Wine에서 실행해 304개가 통과했다. 기본 제외 6개와 실제 PC 소리를 받는 3개는 실행하지 않았다.
+- 두 배포판에서 풀어낸 본체·로더·README를 각각 빌드 원본과 대조했다. 본체와 설치 파일의 제품 버전과 파일 버전이 모두 1.2.9다. [코덱 소스](../media/README.md#소스와-배포) ZIP의 파일 23개와 외부 원본 9개의 SHA-256을 대조했다.
+- 격리된 Wine 환경에서 포터블 실행 파일, 새로 설치한 앱과 GitHub의 v0.2.8 설치판에서 업그레이드한 앱으로 합성 MP4 영상과 소리 합치기, WebM과 움직이는 AVIF 저장·읽기를 확인했다. 외부 도구 검색 경로는 비웠다. 설치된 버전과 파일을 대조했고, 제거 후 본체와 설치 등록 정보가 사라졌다. 업그레이드 후 제거한 폴더에는 v0.2.8의 라이선스 문서 4개가 남았다.
+- 무인 설치 옵션 `/S /NS /UPDATE`를 사용해 WebView2 다운로드와 바로가기 생성을 건너뛰었다. Wine의 Windows 셸 관련 COM 오류가 있었다. 실제 Windows의 첫 설치 화면·편집 창·바로가기, GPU 녹화와 PC 화면·소리 캡처는 이번에 확인하지 않았다.
+
 ## GitHub 다운로드와 사용 안내 (2026-12-16, Codex)
 
 - [README](../README.md#다운로드) 맨 위에서 설치판과 포터블판 중 하나를 받을 수 있게 했다. 첫 녹화, PC 소리 녹음, 1분 넘게 녹화하는 법과 작업 복구를 안내했다.
