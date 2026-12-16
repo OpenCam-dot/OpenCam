@@ -1802,6 +1802,59 @@ impl Mp4Stream {
         self.target.path()
     }
 
+    /// GPU 영상은 큰 픽셀 배열과 전송 스레드 없이 이미 준비한 공유 화면을 쓴다.
+    pub(crate) fn start_shared(
+        path: &Path,
+        connect: impl FnOnce(&mut std::process::Child) -> Result<()>,
+    ) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let target = RecordingTemp::create(path)?;
+        let mut child = opencam_media::gpu_command(path)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let ready = (|| -> Result<()> {
+            connect(&mut child)?;
+            let mut stdout = child.stdout.take().context("GPU 응답 통로를 열 수 없습니다")?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new().name("opencam-gpu-ready".into()).spawn(move || {
+                let mut ack = [0];
+                let _ = tx.send(stdout.read_exact(&mut ack).is_ok() && ack == *b"1");
+            })?;
+            if !rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or(false) {
+                bail!("GPU 인코더를 시작할 수 없습니다");
+            }
+            Ok(())
+        })();
+        if let Err(err) = ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(Self {
+            target,
+            format: CaptureFormat::Rgb24,
+            child,
+            frame_bytes: 0,
+            tx: None,
+            writer: None,
+            failed: Default::default(),
+        })
+    }
+
+    /// 공유 화면을 읽을 횟수. 0은 정상 종료다.
+    pub(crate) fn shared_frame(&mut self, copies: u32) -> Result<()> {
+        self.child.stdin.as_mut().context("GPU 전송이 끝났습니다")?.write_all(&copies.to_le_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn transfer_failed(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// 더 저장할 수 없게 됐나 (디스크가 가득 참 등). 녹화하는 쪽이 보고 녹화를 멈춘다.
     pub fn failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::SeqCst)
@@ -1819,6 +1872,12 @@ impl Mp4Stream {
 
     /// 다 넣고 파일을 마무리한다
     pub fn finish(mut self) -> Result<PathBuf> {
+        if self.child.stdin.is_some() {
+            if self.shared_frame(0).is_err() {
+                self.transfer_failed();
+            }
+            drop(self.child.stdin.take());
+        }
         drop(self.tx.take());
         if let Some(w) = self.writer.take()
             && w.join().is_err()
@@ -1844,7 +1903,7 @@ impl Drop for Mp4Stream {
     /// finish 없이 버려졌으면(녹화 시작 실패, 화면이 한 장도 없음) ffmpeg를 끄고 만들던 파일을 지운다.
     /// 그냥 두면 빈 MP4가 저장 폴더에 남았다.
     fn drop(&mut self) {
-        if self.tx.is_none() {
+        if self.tx.is_none() && self.child.stdin.is_none() {
             return; // finish가 이미 마무리했다
         }
         drop(self.tx.take());
@@ -3933,6 +3992,8 @@ mod tests {
 
     #[test]
     fn changed_file_during_encoding_is_preserved() -> Result<()> {
+        // 이 검사도 export_fit에서 예상 크기를 잰다. 다른 검사가 임시 폴더를 세는 동안 겹치지 않게 한다.
+        let _guard = ESTIMATE_TEST_LOCK.lock().unwrap();
         let dir = image_test_dir("changed_file");
         let path = dir.join("사진.webp");
         std::fs::write(&path, b"old")?;

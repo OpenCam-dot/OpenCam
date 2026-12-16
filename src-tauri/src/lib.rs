@@ -404,9 +404,49 @@ impl Drop for StartPermit<'_> {
     }
 }
 
+/// 장치와 파일만 미리 준비한다. 창과 설정을 다시 확인한 뒤에만 녹화 시계를 시작한다.
+struct PreparedVideo {
+    settings: Settings,
+    encoder: h264::Encoder,
+    capturer: capture::Capturer,
+    direct: Option<export::Mp4Stream>,
+    audio: Option<audio::AudioCapture>,
+    audio_warning: Option<String>,
+}
+
+fn prepare_video(
+    mut capturer: capture::Capturer,
+    s: Settings,
+    encoder: h264::Encoder,
+) -> CmdResult<PreparedVideo> {
+    // 영상 준비까지 실패하면 시작 오류가 소리 안내에 가려지지 않도록 안내를 미룬다.
+    let mut audio_warning = None;
+    // MP4 바로 저장: 저장 폴더에 파일 이름 규칙대로
+    let (direct, audio) = if s.rec_direct_save {
+        let name = export::file_name_from_rule(&s.file_name_rule);
+        let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
+        // PC 소리도 넣기로 했으면 소리부터 받기 시작한다. 소리 장치를 못 열면 알리고 소리 없이 녹화한다.
+        let audio = if s.rec_direct_save_audio {
+            audio::AudioCapture::start(&path)
+                .inspect_err(|e| audio_warning = Some(format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})")))
+                .ok()
+        } else {
+            None
+        };
+        // 소리를 넣을 때는 녹화 끝에 파일을 다시 쓰므로, 영상만 만들 때의 마무리(faststart)는 그때 한 번만 한다
+        let stream = capturer
+            .start_video(&path, s.fps, s.rec_direct_save_quality, audio.is_none(), encoder)
+            .map_err(|e| format!("{e:#}"))?;
+        (Some(stream), audio)
+    } else {
+        (None, None)
+    };
+    Ok(PreparedVideo { settings: s, encoder, capturer, direct, audio, audio_warning })
+}
+
 fn start_recording(
     app: &AppHandle,
-    prepared: Option<(Rect, u32, u8, h264::Encoder)>,
+    prepared: Option<PreparedVideo>,
     timer_ms: Option<u64>,
 ) -> CmdResult<()> {
     let state = app.state::<AppState>();
@@ -434,45 +474,28 @@ fn start_recording(
         }
     }
     let s = state.settings.lock().clone();
-    let encoder = if let Some((rect, fps, quality, encoder)) = prepared {
-        if rect != region || fps != s.fps || quality != s.rec_direct_save_quality || !s.rec_direct_save || !s.mp4_gpu {
+    let ready = if let Some(ready) = prepared {
+        let before = &ready.settings;
+        if ready.capturer.region() != region
+            || before.fps != s.fps
+            || before.rec_direct_save_quality != s.rec_direct_save_quality
+            || before.rec_direct_only != s.rec_direct_only
+            || before.rec_direct_save_audio != s.rec_direct_save_audio
+            || before.output_dir != s.output_dir
+            || before.file_name_rule != s.file_name_rule
+            || !s.rec_direct_save
+            || !s.mp4_gpu
+        {
             return Err("준비 중에 녹화 영역이나 설정이 바뀌었습니다. 다시 시작해 주세요".into());
         }
-        encoder
+        ready
     } else {
-        h264::Encoder::Cpu
+        let format = frame::CaptureFormat::for_mp4(s.rec_direct_save && s.rec_direct_only);
+        let capturer = capture::Capturer::new(region, format).map_err(err)?;
+        prepare_video(capturer, s.clone(), h264::Encoder::Cpu)?
     };
-    // 영상 준비까지 실패하면 시작 오류가 소리 안내에 가려지지 않도록 안내를 미룬다.
-    let mut audio_warning = None;
-    // MP4 바로 저장: 저장 폴더에 파일 이름 규칙대로
-    let (direct, audio) = if s.rec_direct_save {
-        let name = export::file_name_from_rule(&s.file_name_rule);
-        let path = export::unique_path(Path::new(&s.output_dir), &name, "mp4");
-        // PC 소리도 넣기로 했으면 소리부터 받기 시작한다. 소리 장치를 못 열면 알리고 소리 없이 녹화한다.
-        let audio = if s.rec_direct_save_audio {
-            audio::AudioCapture::start(&path)
-                .inspect_err(|e| audio_warning = Some(format!("소리를 녹음할 수 없어 소리 없이 녹화합니다 ({e:#})")))
-                .ok()
-        } else {
-            None
-        };
-        // 소리를 넣을 때는 녹화 끝에 파일을 다시 쓰므로, 영상만 만들 때의 마무리(faststart)는 그때 한 번만 한다
-        let stream = export::Mp4Stream::start_with(
-            &path,
-            (region.w as u32, region.h as u32),
-            s.fps.clamp(1, 100),
-            s.rec_direct_save_quality,
-            audio.is_none(),
-            encoder,
-            frame::CaptureFormat::for_mp4(s.rec_direct_only),
-        )
-        .map_err(|e| format!("{e:#}"))?;
-        (Some(stream), audio)
-    } else {
-        (None, None)
-    };
+    let PreparedVideo { encoder, capturer, direct, audio, audio_warning, .. } = ready;
     let opts = RecordOptions {
-        region,
         fps: s.fps.clamp(1, 100),
         skip_same_frame: s.skip_same_frame,
         timer_ms,
@@ -491,7 +514,7 @@ fn start_recording(
         },
     };
     let handle = app.clone();
-    let rec = Recorder::start(opts, move |status: RecStatus| {
+    let rec = Recorder::start(capturer, opts, move |status: RecStatus| {
         if status.recording {
             let _ = handle.emit("rec-status", &status);
         } else {
@@ -659,18 +682,32 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
     let prepared = if s.rec_direct_save && s.mp4_gpu {
         // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
         let r = capture_rect(&app)?;
-        let fps = s.fps;
+        let format = frame::CaptureFormat::for_mp4(s.rec_direct_only);
+        let fps = s.fps.clamp(1, 100);
         let quality = s.rec_direct_save_quality;
         let handle = app.clone();
+        // 한 장을 시험하는 동안 모니터 연결도 준비한다. 아직 화면을 읽지는 않는다.
+        let capture = tauri::async_runtime::spawn_blocking(move || capture::Capturer::new(r, format));
         let enc = tauri::async_runtime::spawn_blocking(move || {
             let state = handle.state::<AppState>();
-            h264::choose(true, r.w as u32, r.h as u32, (fps.clamp(1, 100) as u64, 1), quality, true, || {
+            h264::choose(true, r.w as u32, r.h as u32, (fps as u64, 1), quality, true, || {
                 *state.preparing.lock() != Preparation::Checking
             })
         })
         .await
         .map_err(err)?;
-        Some((r, fps, quality, enc))
+        let capturer = capture.await.map_err(err)?;
+        if *state.preparing.lock() != Preparation::Checking {
+            return Ok(());
+        }
+        let capturer = capturer.map_err(err)?;
+        let ready = tauri::async_runtime::spawn_blocking(move || prepare_video(capturer, s, enc))
+            .await
+            .map_err(err)?;
+        if *state.preparing.lock() != Preparation::Checking {
+            return Ok(());
+        }
+        Some(ready?)
     } else {
         None
     };

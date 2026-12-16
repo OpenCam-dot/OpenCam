@@ -2,7 +2,7 @@
 
 2026-12-16 · Codex · Windows x64 · GeForce RTX 4090 · NVIDIA 617.42 · 내장 FFmpeg 9.1
 
-**GPU에서 기존 앱과 같은 순서로 색을 변환하면 픽셀 차이를 없앨 수 있었다.** 1080p와 4K 각각 120장의 합성 영상을 시험했다. [앱의 MP4 바로 저장](../src-tauri/src/export.rs) 동작은 그대로다.
+**GPU에서 기존 앱과 같은 순서로 색을 변환하면 픽셀 차이를 없앨 수 있었다.** 1080p와 4K 각각 120장의 합성 영상을 시험했다. 이 실험 이후에 [실제 녹화를 비교하고 MP4 바로 저장에 적용했다](mp4-gpu-recording-2026-12-16.md). 현재 변환식은 [nv12.hlsl](../src-tauri/src/capture/nv12.hlsl)에 있다.
 
 ## 차이의 크기
 

@@ -4,7 +4,7 @@
 //! - 프레임 시간은 실제로 흐른 시간으로 정한다(캡처가 밀려도 재생 속도가 실제와 같게)
 
 use crate::audio::{self, AudioCapture};
-use crate::capture::{Captured, Capturer, CursorOptions, Rect};
+use crate::capture::{Captured, Capturer, CursorOptions, GpuFrame, Rect};
 use crate::export::Mp4Stream;
 use crate::frame::{CaptureFormat, Frame};
 use crate::storage;
@@ -26,7 +26,6 @@ pub fn timer_ms(seconds: Option<u32>) -> anyhow::Result<Option<u64>> {
 }
 
 pub struct RecordOptions {
-    pub region: Rect,
     pub fps: u32,
     pub skip_same_frame: bool,
     pub timer_ms: Option<u64>,
@@ -119,9 +118,37 @@ impl RecordingClock {
     }
 }
 
+#[derive(Clone)]
+enum Picture {
+    Pixels(Arc<Vec<u8>>),
+    Gpu(Arc<GpuFrame>),
+}
+
+impl Picture {
+    fn pixels(&self) -> Option<&Arc<Vec<u8>>> {
+        match self {
+            Self::Pixels(px) => Some(px),
+            Self::Gpu(_) => None,
+        }
+    }
+
+    fn push(&self, stream: &mut Mp4Stream, copies: u32) -> anyhow::Result<()> {
+        if copies > 0 {
+            match self {
+                Self::Pixels(px) => stream.push(px.clone(), copies),
+                Self::Gpu(frame) if !stream.failed() => {
+                    frame.push(stream, copies).inspect_err(|_| stream.transfer_failed())?;
+                }
+                Self::Gpu(_) => anyhow::bail!("GPU 화면 전송이 중단됐습니다"),
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Shared {
     frames: Mutex<Vec<Frame>>,
-    latest: Mutex<Option<(u32, u32, Arc<Vec<u8>>)>>,
+    latest: Mutex<Option<(u32, u32, Picture)>>,
     status: Mutex<RecStatus>,
     clock: Mutex<RecordingClock>,
     region: Mutex<Option<Rect>>,
@@ -137,10 +164,11 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(opts: RecordOptions, on_status: impl Fn(RecStatus) + Send + 'static) -> anyhow::Result<Self> {
-        // 캡처 준비가 실패하면 바로 알려준다
-        let format = opts.direct.as_ref().map_or(CaptureFormat::Rgba, |d| d.format);
-        let capturer = Capturer::new(opts.region, format)?;
+    pub fn start(
+        capturer: Capturer,
+        opts: RecordOptions,
+        on_status: impl Fn(RecStatus) + Send + 'static,
+    ) -> anyhow::Result<Self> {
         Self::spawn(capturer, opts, on_status)
     }
 
@@ -202,7 +230,11 @@ impl Recorder {
     /// 편집 프레임 수집을 중단했더라도 마지막으로 캡처한 화면을 반환한다.
     pub fn latest_image(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let (w, h, px) = self.shared.latest.lock().clone()?;
-        Some((w, h, self.format.snapshot(px)))
+        let rgba = match px {
+            Picture::Pixels(px) => self.format.snapshot(px),
+            Picture::Gpu(frame) => frame.snapshot().ok()?,
+        };
+        Some((w, h, rgba))
     }
 
     /// 파일 마무리를 맡을 스레드가 바빠도 캡처는 바로 멈춘다.
@@ -228,6 +260,9 @@ impl Recorder {
 
 /// 녹화할 화면. 실제로는 `Capturer`이고, 테스트에서는 가짜 화면을 넣는다.
 trait Screen {
+    fn grab_gpu(&mut self, _cursor: &CursorOptions) -> anyhow::Result<Option<Arc<GpuFrame>>> {
+        Ok(None)
+    }
     fn region(&self) -> Rect;
     fn set_region(&mut self, region: Rect) -> anyhow::Result<()>;
     fn grab(
@@ -239,6 +274,9 @@ trait Screen {
 }
 
 impl Screen for Capturer {
+    fn grab_gpu(&mut self, cursor: &CursorOptions) -> anyhow::Result<Option<Arc<GpuFrame>>> {
+        Capturer::grab_gpu(self, cursor)
+    }
     fn region(&self) -> Rect {
         Capturer::region(self)
     }
@@ -294,12 +332,13 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
     let timer_frames = opts.timer_ms.map(|ms| (ms * u64::from(fps)).div_ceil(1000));
     let mut next = Instant::now();
     let mut spare = Vec::new();
-    let mut last_px: Option<Arc<Vec<u8>>> = None;
-    let direct = opts.direct.take();
+    let mut last: Option<Picture> = None;
+    let mut direct = opts.direct.take();
     // MP4에 넣을 소리. 녹화 시간이 흐르기 시작한 때와 멈춘 때를 알려 줘 영상과 맞춘다.
     let audio = opts.audio.take();
     let space = direct.as_ref().and_then(|out| {
-        let files = audio.as_ref().map(|a| storage::MuxFiles { video: out.path().to_owned(), audio: a.path().to_owned() });
+        let files =
+            audio.as_ref().map(|a| storage::MuxFiles { video: out.path().to_owned(), audio: a.path().to_owned() });
         storage::Watch::start(out.path().parent()?.to_owned(), files)
     });
     // MP4에 넣은 프레임 수. 녹화 시간 × FPS만큼 되도록 맞춰 넣는다.
@@ -356,8 +395,12 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             next = now + interval; // 밀렸으면 따라잡지 말고 다음 칸부터
         }
 
-        let compare = if keep && opts.skip_same_frame { last_px.as_ref() } else { None };
-        let Captured { pixels: px, different } = match cap.grab(&opts.cursor, &mut spare, compare) {
+        let last_px = last.as_ref().and_then(Picture::pixels);
+        let compare = if keep && opts.skip_same_frame { last_px } else { None };
+        let (picture, different) = match cap.grab_gpu(&opts.cursor).and_then(|gpu| match gpu {
+            Some(frame) => Ok((Picture::Gpu(frame), true)),
+            None => cap.grab(&opts.cursor, &mut spare, compare).map(|f| (Picture::Pixels(f.pixels), f.different)),
+        }) {
             Ok(frame) => frame,
             Err(e) => {
                 stop_reason = Some(format!("화면 캡처 실패: {e}"));
@@ -376,14 +419,14 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             }
         }
         let r = cap.region();
-        *s.latest.lock() = Some((r.w as u32, r.h as u32, px.clone()));
-        if last_px.is_some() {
+        *s.latest.lock() = Some((r.w as u32, r.h as u32, picture.clone()));
+        if last.is_some() {
             if extend {
                 extend_last(&s, tick - recorded, &mut carry);
             }
             recorded = tick;
         }
-        if let Some(d) = &direct {
+        if let Some(d) = &mut direct {
             if d.failed() {
                 stop_reason = Some("MP4를 더 저장할 수 없어 녹화를 멈췄습니다 (디스크 공간을 확인해 주세요)".into());
                 break;
@@ -394,36 +437,39 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
             let copies = target.saturating_sub(written) as u32;
             // 캡처가 밀려 여러 칸을 한꺼번에 채울 때, 지난 칸들은 그때 보이던 앞 화면으로 채우고 지금 화면은 한 칸만 넣는다.
             // 모두 지금 화면으로 채우면 화면이 실제보다 일찍 바뀐 것처럼 저장된다.
-            match &last_px {
-                Some(prev) if copies > 1 => {
-                    d.push(prev.clone(), copies - 1);
-                    d.push(px.clone(), 1);
-                }
-                _ => d.push(px.clone(), copies),
+            let pushed = match &last {
+                Some(prev) if copies > 1 => prev.push(d, copies - 1).and_then(|()| picture.push(d, 1)),
+                _ => picture.push(d, copies),
+            };
+            if let Err(e) = pushed {
+                stop_reason = Some(format!("MP4 전송 실패: {e}"));
+                break;
             }
             written = written.max(target);
         }
-        let unchanged = last_px.as_ref().is_some_and(|last| Arc::ptr_eq(last, &px));
-        let merge = compare.is_some_and(|last| unchanged || (!different && crate::simd::equal(last, &px)));
-        if keep && !merge {
-            // 합치기가 꺼져 있으면 번호와 시간은 따로 두되 같은 화면을 또 압축하지 않는다.
-            let duplicate = if unchanged { s.frames.lock().last().map(Frame::duplicate) } else { None };
-            let f = match duplicate {
-                Some(mut f) => {
-                    f.delay_ms = 0;
-                    f
-                }
-                None => {
-                    let f = Frame::from_rgba(r.w as u32, r.h as u32, &px, 0);
-                    bytes += f.packed_bytes();
-                    f
-                }
-            };
-            bytes += std::mem::size_of::<Frame>();
-            s.frames.lock().push(f);
+        if keep && let Picture::Pixels(px) = &picture {
+            let unchanged = last_px.is_some_and(|last| Arc::ptr_eq(last, px));
+            let merge = compare.is_some_and(|last| unchanged || (!different && crate::simd::equal(last, px)));
+            if !merge {
+                // 합치기가 꺼져 있으면 번호와 시간은 따로 두되 같은 화면을 또 압축하지 않는다.
+                let duplicate = if unchanged { s.frames.lock().last().map(Frame::duplicate) } else { None };
+                let f = match duplicate {
+                    Some(mut f) => {
+                        f.delay_ms = 0;
+                        f
+                    }
+                    None => {
+                        let f = Frame::from_rgba(r.w as u32, r.h as u32, px, 0);
+                        bytes += f.packed_bytes();
+                        f
+                    }
+                };
+                bytes += std::mem::size_of::<Frame>();
+                s.frames.lock().push(f);
+            }
         }
         // 다른 스레드가 다 읽은 버퍼 딱 한 장만 다음 캡처에 돌려준다.
-        if let Some(prev) = last_px.replace(px)
+        if let Some(Picture::Pixels(prev)) = last.replace(picture)
             && let Ok(buf) = Arc::try_unwrap(prev)
         {
             spare = buf;
@@ -453,13 +499,14 @@ fn run(mut cap: impl Screen, mut opts: RecordOptions, s: Arc<Shared>, on_status:
         extend_last(&s, total.saturating_sub(recorded), &mut carry);
     }
     recorded = total;
-    if let Some(d) = direct {
+    if let Some(mut d) = direct {
         // 마지막 화면을 멈춘 시점까지 채우고 파일을 마무리한다
-        let saved = if let Some(px) = &last_px {
+        let saved = if let Some(px) = &last {
             let target = (recorded.as_secs_f64() * fps as f64).round() as u64;
-            d.push(px.clone(), target.saturating_sub(written) as u32);
+            let pushed = px.push(&mut d, target.saturating_sub(written) as u32);
             written = written.max(target);
-            d.finish().map_err(|e| format!("{e:#}"))
+            let result = d.finish();
+            pushed.and(result).map_err(|e| format!("{e:#}"))
         } else {
             // 화면을 한 장도 못 받았다(첫 캡처부터 실패 등): 빈 MP4를 남기지 않는다 (버리면 파일을 지운다)
             drop(d);
@@ -579,7 +626,6 @@ mod tests {
 
     fn test_options(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> RecordOptions {
         RecordOptions {
-            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: skip,
             timer_ms,
@@ -658,7 +704,12 @@ mod tests {
             fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>, _: Option<&Arc<Vec<u8>>>) -> anyhow::Result<Captured> {
+            fn grab(
+                &mut self,
+                _: &CursorOptions,
+                _: &mut Vec<u8>,
+                _: Option<&Arc<Vec<u8>>>,
+            ) -> anyhow::Result<Captured> {
                 self.0 += 1;
                 if self.0 == 2 {
                     self.1.send(())?;
@@ -717,7 +768,12 @@ mod tests {
             fn set_region(&mut self, _: Rect) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn grab(&mut self, _: &CursorOptions, _: &mut Vec<u8>, _: Option<&Arc<Vec<u8>>>) -> anyhow::Result<Captured> {
+            fn grab(
+                &mut self,
+                _: &CursorOptions,
+                _: &mut Vec<u8>,
+                _: Option<&Arc<Vec<u8>>>,
+            ) -> anyhow::Result<Captured> {
                 self.0.send(())?;
                 self.1.recv_timeout(Duration::from_secs(5))?;
                 anyhow::bail!("모니터 연결 끊김")
@@ -843,7 +899,6 @@ mod tests {
     fn frames_kept_before_memory_limit_do_not_absorb_the_rest_of_direct_recording() {
         let dir = std::env::temp_dir().join(format!("opencam_direct_limit_{}", std::process::id()));
         let opts = RecordOptions {
-            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: false,
             timer_ms: Some(600),
@@ -890,7 +945,6 @@ mod tests {
         };
         let audio_path = sound.path().to_owned();
         let opts = RecordOptions {
-            region: Rect { x: 0, y: 0, w: 4, h: 4 },
             fps: 50,
             skip_same_frame: false,
             timer_ms: None,

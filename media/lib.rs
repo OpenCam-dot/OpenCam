@@ -5,9 +5,18 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 const MODE: &str = "--opencam-media";
+const GPU: &str = "--opencam-gpu";
 
 unsafe extern "C" {
     fn opencam_media_main(argc: i32, argv: *mut *mut c_char) -> i32;
+    fn opencam_gpu_main(path: *const c_char) -> i32;
+}
+
+/// GPU 영상은 공유 텍스처로 받고 표준 입력으로는 프레임 수만 받는다.
+pub fn gpu_command(path: &std::path::Path) -> std::io::Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.creation_flags(0x0800_0000).arg(GPU).arg(path);
+    Ok(cmd)
 }
 
 /// 실행 파일 옆이나 PATH를 검색하지 않는다. 장치 입력과 네트워크는 빌드에서 제외한다.
@@ -22,7 +31,15 @@ pub fn command() -> std::io::Result<Command> {
 /// 설정을 읽거나 창과 단축키를 만들기 전에 실행한다.
 pub fn run_if_worker() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(MODE.as_ref()) {
+    let mode = args.next();
+    if mode.as_deref() == Some(GPU.as_ref()) {
+        let Some(path) = args.next().and_then(|arg| arg.into_string().ok()) else {
+            std::process::exit(1);
+        };
+        let path = CString::new(path).unwrap();
+        std::process::exit(unsafe { opencam_gpu_main(path.as_ptr()) });
+    }
+    if mode.as_deref() != Some(MODE.as_ref()) {
         return;
     }
     let mut storage = vec![b"opencam-media\0".to_vec()];

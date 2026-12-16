@@ -2,12 +2,14 @@
 //!
 //! 캡처 방식:
 //! - 모니터마다 Duplication을 따로 연다
-//! - AcquireNextFrame(timeout 0): 기다리지 않고 새 화면만 받는다
+//! - GPU로 바로 넘길 때는 새 화면이 도착할 때까지 최대 4ms, 그 외에는 첫 장 뒤로 기다리지 않는다
 //! - 작은 영역은 GPU에서 먼저 잘라 CPU 읽기용 텍스처로 복사한다
 //! - 녹화 영역과 겹치는 부분만 잘라 붙인다
 //! - HDR(R16G16B16A16_FLOAT)이면 일반 색으로 바꾼다
 
 mod bgra;
+mod gpu;
+pub(crate) use gpu::GpuFrame;
 
 use crate::frame::CaptureFormat;
 use anyhow::{Context, Result, anyhow};
@@ -57,11 +59,18 @@ struct Output {
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
     readback: Option<Readback>,
+    gpu_copy: Option<GpuCopy>,
     got_first: bool,
     /// 녹화 영역이 옮겨져서, 받아 둔 화면에서 새 자리를 다시 떠 와야 한다
     stale: bool,
     /// 모니터가 돌아간 정도 (90° 단위, 0~3). 돌린 모니터의 화면 이미지는 회전 전 방향으로 온다.
     quarter: u8,
+}
+
+struct GpuCopy {
+    texture: ID3D11Texture2D,
+    // 첫 화면을 기다리다 시간이 지나도 아직 쓰지 않은 텍스처를 읽지 않는다.
+    ready: bool,
 }
 
 /// 작은 영역은 GPU에서 잘라서 CPU로 보낸다. 녹화 틀을 옮길 때 화면이 멈춰 있어도
@@ -137,6 +146,7 @@ pub struct Captured {
 pub struct Capturer {
     region: Rect,
     outputs: Vec<Output>,
+    gpu: Option<gpu::Transfer>,
     /// 녹화 영역 크기의 캔버스. 바뀐 모니터 부분만 덮어쓴다.
     canvas: Canvas,
     /// 화면 연결을 잃고(해상도 변경, 관리자 권한 창 등) 아직 다시 잡지 못한 때부터의 시각
@@ -175,7 +185,7 @@ impl Capturer {
     pub fn new(region: Rect, format: CaptureFormat) -> Result<Self> {
         let pixels = region.checked_pixels()?;
         let outputs = Self::open_outputs(region, vec![])?;
-        Ok(Capturer { region, outputs, canvas: Canvas::black(pixels, format)?, lost_since: None })
+        Ok(Capturer { region, outputs, gpu: None, canvas: Canvas::black(pixels, format)?, lost_since: None })
     }
 
     fn open_outputs(region: Rect, mut previous: Vec<Output>) -> Result<Vec<Output>> {
@@ -228,6 +238,7 @@ impl Capturer {
                         output: output.cast()?,
                         dup: None,
                         readback: None,
+                        gpu_copy: None,
                         got_first: false,
                         stale: false,
                         quarter: 0,
@@ -251,6 +262,9 @@ impl Capturer {
     pub fn set_region(&mut self, region: Rect) -> Result<()> {
         let pixels = region.checked_pixels()?;
         if region.w != self.region.w || region.h != self.region.h {
+            if self.gpu.is_some() {
+                return Err(anyhow!("MP4 녹화 중에는 화면 크기를 바꿀 수 없습니다"));
+            }
             self.canvas = Canvas::black(pixels, self.canvas.format)?;
         } else {
             // 모니터가 없는 부분에 예전 그림이 남지 않게 한다.
@@ -277,6 +291,18 @@ impl Capturer {
         spare: &mut Vec<u8>,
         previous: Option<&Arc<Vec<u8>>>,
     ) -> Result<Captured> {
+        self.update(cursor, spare, previous)?;
+        let frame = self.canvas.publish(self.region, pointer(cursor));
+        *spare = std::mem::take(&mut self.canvas.spare);
+        Ok(Captured { pixels: frame, different: self.canvas.comparison == Comparison::Different })
+    }
+
+    fn update(
+        &mut self,
+        cursor: &CursorOptions,
+        spare: &mut Vec<u8>,
+        previous: Option<&Arc<Vec<u8>>>,
+    ) -> Result<()> {
         // 화면 연결을 잃은 채 1초가 지나면 모니터 목록부터 새로 만든다 (해상도·회전이 바뀌면 옛 연결로는 다시 열리지 않는다)
         if let Some(t) = self.lost_since
             && t.elapsed() >= std::time::Duration::from_secs(1)
@@ -323,7 +349,8 @@ impl Capturer {
             loop {
                 let first = !o.got_first;
                 let force = first && std::time::Instant::now() >= deadline;
-                let timeout = if first { 100 } else { 0 };
+                // 인코더로 바로 보낼 때는 모니터 갱신 직전에 도착해 앞 장을 반복하는 일을 줄인다.
+                let timeout = if first { 100 } else if o.gpu_copy.is_some() { 4 } else { 0 };
                 match o.acquire(timeout, force, &region, &part, &mut self.canvas) {
                     Ok(copied) => o.got_first |= copied || force,
                     Err(e) => {
@@ -344,9 +371,7 @@ impl Capturer {
             }
         }
         self.lost_since = if lost { self.lost_since.or(Some(std::time::Instant::now())) } else { None };
-        let frame = self.canvas.publish(region, pointer(cursor));
-        *spare = std::mem::take(&mut self.canvas.spare);
-        Ok(Captured { pixels: frame, different: self.canvas.comparison == Comparison::Different })
+        Ok(())
     }
 }
 
@@ -557,6 +582,10 @@ impl Output {
                 _ => 0,
             };
             self.readback = None;
+            // 같은 모니터와 장치로 다시 연결하는 동안에는 직전 원본을 계속 쓸 수 있다.
+            if self.quarter != 0 {
+                self.gpu_copy = None;
+            }
             self.dup = Some(dup);
         }
         self.got_first = false;
@@ -564,6 +593,19 @@ impl Output {
     }
 
     fn recopy(&mut self, region: &Rect, part: &Rect, canvas: &mut Canvas) -> bool {
+        // 같은 모니터 안에서 옮기면 GPU에 보관한 전체 화면에서 새 위치를 자른다.
+        // 여러 모니터에 걸치면 원본을 기존 캔버스에 돌려 놓고 합성한다.
+        if let Some(copy) = &self.gpu_copy
+            && region == part
+        {
+            return copy.ready;
+        }
+        if let Some(copy) = self.gpu_copy.take()
+            && copy.ready
+        {
+            let key = (self.bounds.w as u32, self.bounds.h as u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+            return self.read(&copy.texture, key, region, part, canvas, false).is_ok();
+        }
         if !self.got_first {
             return false;
         }
@@ -728,6 +770,14 @@ impl Output {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
                 let key = (desc.Width, desc.Height, desc.Format);
+                if let Some(copy) = &mut self.gpu_copy {
+                    if key == (self.bounds.w as u32, self.bounds.h as u32, DXGI_FORMAT_B8G8R8A8_UNORM) {
+                        self.context.CopyResource(&copy.texture, &tex);
+                        copy.ready = true;
+                        return Ok(true);
+                    }
+                    self.gpu_copy = None;
+                }
                 if self.got_first
                     && self.quarter == 0
                     && key == (self.bounds.w as u32, self.bounds.h as u32, DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -1207,6 +1257,7 @@ mod tests {
                 output: adapter.EnumOutputs(0)?.cast()?,
                 dup: None,
                 readback: None,
+                gpu_copy: None,
                 got_first: true,
                 stale: false,
                 quarter: 0,
