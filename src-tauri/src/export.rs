@@ -1881,8 +1881,12 @@ impl Mp4Stream {
         let handle = HANDLE(self.child.as_raw_handle());
         let progress = || {
             let mut io = IO_COUNTERS::default();
-            unsafe { GetProcessIoCounters(handle, &mut io) }.ok()?;
-            Some((io.ReadTransferCount, io.WriteTransferCount))
+            let transferred = unsafe { GetProcessIoCounters(handle, &mut io) }
+                .ok()
+                .map(|_| (io.ReadTransferCount, io.WriteTransferCount));
+            // Wine에서는 쓰는 중에도 위 통계가 0일 수 있다. 처음 확보한 파일 자체도 확인한다.
+            let output = self.target.file.as_ref().and_then(|file| file.metadata().ok());
+            (transferred, output.map(|m| (m.len(), m.modified().ok())))
         };
         // 전송 실패 후에는 이미 보낸 장을 마무리할 시간만 준다.
         // 마지막 장에서 멈추면 다음 전송이 없어 공유 화면의 시간 초과를 감지할 수 없다.
@@ -2620,16 +2624,10 @@ mod tests {
         Ok(())
     }
 
-    // 실제 GPU 없이 입력을 읽지 않는 작업 프로세스를 만든다. 화면이나 소리는 수집하지 않는다.
-    fn busy_shared_encoder(path: &Path, seconds: &str) -> Result<Mp4Stream> {
+    // 실제 GPU 없이 내장 코덱을 작업 프로세스로 쓴다. 화면이나 소리는 수집하지 않는다.
+    fn test_shared_encoder(path: &Path, cmd: &mut std::process::Command) -> Result<Mp4Stream> {
         let target = RecordingTemp::create(path)?;
-        let child = ffmpeg()?
-            .args(["-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=16x16:r=10"])
-            .args(["-t", seconds, "-f", "null", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         Ok(Mp4Stream {
             target,
             child,
@@ -2639,6 +2637,13 @@ mod tests {
             writer: None,
             failed: Default::default(),
         })
+    }
+
+    fn busy_shared_encoder(path: &Path, seconds: &str) -> Result<Mp4Stream> {
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=16x16:r=10"])
+            .args(["-t", seconds, "-f", "null", "-"]);
+        test_shared_encoder(path, &mut cmd)
     }
 
     #[test]
@@ -2673,6 +2678,24 @@ mod tests {
         let path = dir.join("정상.mp4");
         let stream = busy_shared_encoder(&path, "1.5")?;
         assert_eq!(stream.finish()?, path);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "30초가 지나도 저장 중인 합성 영상은 끝까지 기다린다"]
+    fn growing_shared_mp4_survives_the_idle_check() -> Result<()> {
+        let dir = image_test_dir("growing_encoder");
+        let path = dir.join("저장 중.mp4");
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-y", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10:duration=35"])
+            .args(["-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p"])
+            .args(["-flush_packets", "1", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&path);
+        let stream = test_shared_encoder(&path, &mut cmd)?;
+        assert_eq!(stream.finish()?, path);
+        assert_eq!(crate::import::probe_video(&path.to_string_lossy())?.duration_ms, 35_000);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
         Ok(())
