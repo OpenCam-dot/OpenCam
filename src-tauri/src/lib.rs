@@ -1317,36 +1317,52 @@ fn managed_file(path: &str) -> CmdResult<PathBuf> {
     Ok(p)
 }
 
-/// 저장한 파일 지우기 (설정에 따라 휴지통으로)
-#[tauri::command]
-fn delete_file(state: State<AppState>, path: String, version: String) -> CmdResult<()> {
+/// 저장한 파일 지우기 (설정에 따라 휴지통으로).
+/// 영구 삭제 경고 창이 떠 있는 동안 편집 창이 멈추지 않게 창 스레드 밖에서 실행한다.
+#[tauri::command(async)]
+fn delete_file(app: AppHandle, state: State<AppState>, path: String, version: String) -> CmdResult<()> {
     state.project.lock().deleting_file(&version);
     let file = managed_file(&path)?;
     let to_bin = state.settings.lock().delete_to_recycle_bin;
-    file_actions::delete(&file, &version, to_bin, recycle)
+    // 경고가 편집 창 뒤에 숨지 않게 한다
+    let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+    file_actions::delete(&file, &version, to_bin, |path| recycle(path, owner))
 }
 
+/// 평소에는 묻지 않고 휴지통으로 보낸다. 휴지통을 쓸 수 없는 드라이브나 너무 큰 파일이라 영구 삭제될 때만
+/// Windows가 경고한다. 이 값이 없으면 경고 없이 지워진다.
 #[cfg(windows)]
-fn recycle(path: &str) -> CmdResult<()> {
-    use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
-    };
+const RECYCLE_FLAGS: u16 = {
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING};
+    (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_WANTNUKEWARNING.0) as u16
+};
+
+#[cfg(windows)]
+fn recycle(path: &str, owner: Option<isize>) -> CmdResult<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW};
     use windows::core::PCWSTR;
     // 경로 목록은 \0\0으로 끝나야 한다
     let wide: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
     let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND(owner.unwrap_or_default() as *mut _),
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        fFlags: RECYCLE_FLAGS,
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };
-    if op.fAnyOperationsAborted.as_bool() {
-        Err("휴지통으로 옮기지 못했습니다".into())
-    } else if r != 0 {
-        Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})"))
-    } else {
-        Ok(())
+    recycle_result(r, op.fAnyOperationsAborted.as_bool())
+}
+
+/// 경고에서 취소하면 빈 오류를 돌려준다. 화면은 지운 뒤의 처리를 멈추지만 오류 글은 띄우지 않는다.
+fn recycle_result(code: i32, aborted: bool) -> CmdResult<()> {
+    const ERROR_CANCELLED: i32 = 0x4C7;
+    const DE_OPCANCELLED: i32 = 0x75;
+    match (code, aborted) {
+        (0, false) => Ok(()),
+        (0 | ERROR_CANCELLED | DE_OPCANCELLED, true) => Err(String::new()),
+        _ => Err(format!("휴지통으로 옮기지 못했습니다 (코드 {code})")),
     }
 }
 
@@ -3343,5 +3359,20 @@ mod tests {
         // 없는 폴더는 빈 목록
         assert!(read_media_files(dir.join("없음").to_string_lossy().into_owned()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recycling_warns_before_permanent_deletion_and_cancel_is_not_a_failure() {
+        use windows::Win32::UI::Shell::FOF_WANTNUKEWARNING;
+        // 실제 경고 창은 자동 검사에서 띄우지 않는다. 확인한 답은 취소 0x4C7·중단, 잠긴 파일 0x20이다.
+        assert_ne!(RECYCLE_FLAGS & FOF_WANTNUKEWARNING.0 as u16, 0);
+        assert_eq!(recycle_result(0, false), Ok(()));
+        for code in [0, 0x4C7, 0x75] {
+            assert_eq!(recycle_result(code, true), Err(String::new()));
+        }
+        for (code, aborted) in [(0x20, false), (0x20, true), (0x4C7, false)] {
+            assert!(recycle_result(code, aborted).unwrap_err().contains("옮기지 못했습니다"));
+        }
     }
 }
