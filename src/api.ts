@@ -293,7 +293,7 @@ export interface VideoInfo {
 /** 여러 장을 한 크기로 맞추는 방법: 비율 유지(남는 곳 투명) / 꽉 채우기 */
 export type Fit = "contain" | "stretch";
 
-export { VIDEO_EXTS, extOf } from "./dropHandling";
+export { VIDEO_EXTS, extOf, withExt } from "./dropHandling";
 
 export type PlayMode = "hold" | "repeat" | "sync" | "sequence";
 
