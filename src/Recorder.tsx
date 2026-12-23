@@ -28,6 +28,7 @@ import {
 } from "@tabler/icons-react";
 import { api, errText, CaptureWindow, RecStatus, Rect, Settings, SpaceWarning } from "./api";
 import { TIMER_PRESETS, recordingTime, remainingTime, timerFields, timerLabel, timerSeconds } from "./recorderTime";
+import { createSettingsSync } from "./settingsSync";
 import "./recorder.css";
 
 const TOOLBAR = 40; // CSS px
@@ -103,6 +104,7 @@ export default function Recorder() {
   const hover = useRef(false);
   const [preparing, setPreparing] = useState(false);
   const startPending = useRef(false);
+  const startCancelled = useRef(false);
   const [timerSec, setTimerSec] = useState<number | null>(null);
   const [timerDraft, setTimerDraft] = useState<ReturnType<typeof timerFields> | null>(null);
   const selectedSec = timerDraft ? timerSeconds(timerDraft) : timerSec;
@@ -132,6 +134,19 @@ export default function Recorder() {
     // 긴 알림(오류 내용 등)은 읽을 시간을 더 준다
     window.setTimeout(() => setNotice((cur) => (cur === m ? null : cur)), Math.max(5000, m.length * 90));
   }, []);
+
+  const [settingsSync] = useState(() => createSettingsSync<Settings>({
+    load: api.getSettings,
+    store: api.setSettings,
+    show: setSettings,
+    fail: (e, applied) => {
+      if (applied) return showNotice(errText(e));
+      // 끄려던 소리가 그대로 녹음되지 않게 카운트다운도 멈춘다
+      cancelCountdown();
+      showNotice(`설정을 저장하지 못해 이전 값으로 되돌렸습니다. 확인한 뒤 녹화해 주세요 (${errText(e)})`);
+    },
+  }));
+  const saveSettings = settingsSync.save;
 
   // 녹화 전에는 선택한 폴더를, 녹화 중에는 실제 녹화 파일이 있는 드라이브를 확인한다.
   useEffect(() => {
@@ -224,7 +239,7 @@ export default function Recorder() {
   }, [bottom, fullMonitor, barVisible]);
 
   useEffect(() => {
-    api.getSettings().then(setSettings);
+    void settingsSync.refresh();
     api.getFullCapture().then(setFullMonitor);
     // 처음 요청한 상태가 늦게 도착해서 더 최근 녹화 알림을 덮지 않게 한다.
     let updated = false;
@@ -239,7 +254,7 @@ export default function Recorder() {
       listen<string>("notice", (e) => {
         void win.isVisible().then((v) => v && showNotice(e.payload));
       }),
-      listen("settings-changed", () => api.getSettings().then(setSettings)),
+      listen("settings-changed", () => void settingsSync.refresh()),
     ];
     return () => {
       updated = true;
@@ -346,18 +361,6 @@ export default function Recorder() {
     [layout, relayout, disableFull, setHolePos],
   );
 
-  const saveSettings = useCallback(
-    async (next: Settings) => {
-      setSettings(next);
-      try {
-        await api.setSettings(next);
-      } catch (e) {
-        showNotice(errText(e));
-      }
-    },
-    [showNotice],
-  );
-
   const remember = useCallback(async () => {
     if (!changed) setChanged({ bottom });
   }, [changed, bottom]);
@@ -395,8 +398,11 @@ export default function Recorder() {
   const beginRecord = useCallback(async () => {
     if (startPending.current) return;
     startPending.current = true;
+    startCancelled.current = false;
     try {
       setPreparing(true);
+      // 막 바꾼 설정이 적용된 뒤에 시작한다. 저장에 실패했으면 화면이 이전 값으로 돌아갔으므로 시작하지 않는다.
+      if (!(await settingsSync.settled()) || startCancelled.current) return;
       await api.recStart(selectedSec);
     } catch (e) {
       showNotice(errText(e));
@@ -409,6 +415,7 @@ export default function Recorder() {
   const toggleRecord = useCallback(async () => {
     if (recording || startPending.current) {
       cancelCountdown();
+      startCancelled.current = true;
       try {
         await api.recStop();
       } catch (e) {
@@ -503,8 +510,9 @@ export default function Recorder() {
       if (!m) throw new Error("모니터를 찾을 수 없습니다");
       await disableFull();
       frameOverride.current = null;
-      const toolbarBottom = changed?.bottom ?? bottom;
-      if (settings && settings.recToolbarBottom !== toolbarBottom) await saveSettings({ ...settings, recToolbarBottom: toolbarBottom });
+      let toolbarBottom = changed?.bottom ?? bottom;
+      if (settings && settings.recToolbarBottom !== toolbarBottom && !(await saveSettings({ recToolbarBottom: toolbarBottom })))
+        toolbarBottom = bottom;
       // 먼저 그 모니터로 옮겨 배율을 얻은 뒤 크기를 정한다
       await win.setPosition(new PhysicalPosition(m.x, m.y));
       const dpr = await win.scaleFactor();
@@ -557,7 +565,8 @@ export default function Recorder() {
       if (bottom ? !fitsBottom : !fitsTop) {
         if (bottom ? fitsTop : fitsBottom) {
           toolbarBottom = !bottom;
-          if (settings) await saveSettings({ ...settings, recToolbarBottom: toolbarBottom });
+          // 툴바를 옮기지 못했으면 틀을 맞출 자리가 어긋나므로 그만둔다 (이유는 이미 알렸다)
+          if (settings && !(await saveSettings({ recToolbarBottom: toolbarBottom }))) return;
         } else if (mon) {
           // 위아래 모두 자리가 없다(최대화한 창 등): 틀만 창에 맞추고 툴바는 있던 자리에 둔다.
           const w = clampTo(bar0?.w ?? minTb, minTb, Math.min(mon.w, Math.round(FLOAT_BAR * dpr)));
@@ -679,8 +688,7 @@ export default function Recorder() {
           if (fullMonitor) return showNotice("전체 화면에서는 위치를 저장할 수 없습니다");
           const pos = await win.outerPosition();
           positions[n] = [pos.x + layout.hole.x, pos.y + layout.hole.y, layout.hole.w, layout.hole.h];
-          await saveSettings({ ...settings, savedPositions: positions });
-          showNotice(`위치 ${n + 1}에 저장했습니다`);
+          if (await saveSettings({ savedPositions: positions })) showNotice(`위치 ${n + 1}에 저장했습니다`);
         } else if (positions[n]) {
           const [x, y, w, h] = positions[n]!;
           await setHoleSize(w, h);
@@ -764,10 +772,10 @@ export default function Recorder() {
   const elapsed = status?.elapsedMs ?? 0;
   const duration = timerLabel(recording ? (timerMs === null ? null : timerMs / 1000) : selectedSec);
   const timerTitle = invalidTimer ? "1초 이상 입력해 주세요. 분과 초는 각각 59까지입니다." : `녹화 타이머 · ${duration} (이번 녹화만)`;
-  const setDirect = (on: boolean) => saveSettings({ ...settings, recDirectSave: on, recDirectSaveAudio: on && soundOn });
+  const setDirect = (on: boolean) => saveSettings({ recDirectSave: on, recDirectSaveAudio: on && soundOn });
   const setSound = (on: boolean) =>
-    saveSettings(on ? { ...settings, recDirectSave: true, recDirectSaveAudio: true } : { ...settings, recDirectSaveAudio: false });
-  const setCursor = (on: boolean) => saveSettings({ ...settings, captureCursor: on });
+    saveSettings(on ? { recDirectSave: true, recDirectSaveAudio: true } : { recDirectSaveAudio: false });
+  const setCursor = (on: boolean) => saveSettings({ captureCursor: on });
   // 틀에서 떼어 둔 툴바는 끌어도 창 전체가 움직이므로 끌기를 막는다
   const drag = mode === "normal" ? "" : undefined;
 
@@ -788,9 +796,9 @@ export default function Recorder() {
         else if (v === "custom") setSizeDraft({ w: String(captureSize.w), h: String(captureSize.h) });
         else if (v === "add") {
           if (!settings.sizePresets.some(([w, h]) => w === captureSize.w && h === captureSize.h))
-            saveSettings({ ...settings, sizePresets: [...settings.sizePresets, [captureSize.w, captureSize.h]] });
+            saveSettings({ sizePresets: [...settings.sizePresets, [captureSize.w, captureSize.h]] });
         } else if (v === "remove" && presetValue >= 0) {
-          saveSettings({ ...settings, sizePresets: settings.sizePresets.filter((_, i) => i !== presetValue) });
+          saveSettings({ sizePresets: settings.sizePresets.filter((_, i) => i !== presetValue) });
         } else if (v.startsWith("size:")) {
           const [w, h] = settings.sizePresets[Number(v.slice(5))];
           setHoleSize(w, h);
@@ -821,10 +829,10 @@ export default function Recorder() {
   const fpsSelect = (
     <select
       className="fps-narrow"
-      value={FPS_LIST.includes(settings.fps) ? settings.fps : "custom"}
+      value={settings.fps}
       onChange={(e) => {
         if (e.target.value === "custom") return setFpsDraft(String(settings.fps));
-        saveSettings({ ...settings, fps: Math.round(Number(e.target.value)) });
+        saveSettings({ fps: Math.round(Number(e.target.value)) });
       }}
     >
       {FPS_LIST.map((f) => (
@@ -832,7 +840,8 @@ export default function Recorder() {
           {f} FPS
         </option>
       ))}
-      <option value="custom">{FPS_LIST.includes(settings.fps) ? "직접 입력" : `${settings.fps} FPS`}</option>
+      {!FPS_LIST.includes(settings.fps) && <option value={settings.fps}>{settings.fps} FPS</option>}
+      <option value="custom">직접 입력…</option>
     </select>
   );
   const pick = (icon: React.ReactNode, title: string, iconOnly: boolean, select: React.ReactNode, showIcon = true) =>
@@ -1066,7 +1075,7 @@ export default function Recorder() {
                         if (e.key !== "Enter") return;
                         const fps = Math.round(Number(fpsDraft));
                         setFpsDraft(null);
-                        if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
+                        if (fps >= 1 && fps <= 100) saveSettings({ fps });
                         else showNotice("FPS는 1~100 사이로 입력해 주세요");
                       }}
                     />
@@ -1076,7 +1085,7 @@ export default function Recorder() {
                       onClick={() => {
                         const fps = Math.round(Number(fpsDraft));
                         setFpsDraft(null);
-                        if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
+                        if (fps >= 1 && fps <= 100) saveSettings({ fps });
                         else showNotice("FPS는 1~100 사이로 입력해 주세요");
                       }}
                       title="적용"
