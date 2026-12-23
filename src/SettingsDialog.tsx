@@ -135,11 +135,21 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                         try {
                           const p = await api.pickFile([["OpenCam 설정", ["json"]]]);
                           if (!p) return;
-                          const next = await api.importSettings(p);
-                          setS(next);
-                          onSaved(next);
-                          setError(null);
-                          alertAsk("설정 정보를 가져왔습니다.");
+                          const before = await api.getSettings();
+                          try {
+                            const next = await api.importSettings(p);
+                            setS(next);
+                            onSaved(next);
+                            setError(null);
+                            alertAsk("설정 정보를 가져왔습니다.");
+                          } catch (e) {
+                            setError(errText(e));
+                            // 단축키 등록만 실패하면 가져온 설정은 이미 쓰이고 있다. 바뀐 것이 없으면(잘못된 파일 등) 고치던 값을 남긴다.
+                            const now = await api.getSettings();
+                            if (JSON.stringify(now) === JSON.stringify(before)) return;
+                            setS(now);
+                            onSaved(now);
+                          }
                         } catch (e) {
                           setError(errText(e));
                         }

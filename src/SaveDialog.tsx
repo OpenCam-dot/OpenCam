@@ -8,7 +8,6 @@ import {
   errText,
   ExportOptions,
   ExportResult,
-  extOf,
   Format,
   FORMAT_EXT,
   formatBytes,
@@ -17,6 +16,7 @@ import {
   hexToRgb,
   Overwrites,
   Settings,
+  withExt,
 } from "./api";
 import { IconArrowBack, IconCheck, IconCircleDot, IconCopy, IconFolderOpen, IconTrash, IconX } from "@tabler/icons-react";
 import { Check, Modal } from "./dialogs";
@@ -129,7 +129,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaveFinished, 
     setQuality(defaultQuality(settings, format));
     const ext = FORMAT_EXT[format];
     if (path) {
-      setPath((p) => p.replace(/\.[^.\\/]+$/, "") + "." + ext);
+      setPath((p) => withExt(p, ext));
       return;
     }
     let current = true;
@@ -220,8 +220,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaveFinished, 
   const save = async () => {
     if (!path || saveJob.current) return;
     // 파일 이름의 확장자가 형식과 다르면(GIF인데 .png로 적은 경우 등) 형식에 맞게 바꾼다
-    const ext = FORMAT_EXT[format];
-    const target = extOf(path) === ext ? path : path.replace(/\.[^.\\/]+$/, "") + "." + ext;
+    const target = withExt(path, FORMAT_EXT[format]);
     if (target !== path) setPath(target);
     const job = { id: nextJobId++, cancelled: false, running: false };
     saveJob.current = job;
