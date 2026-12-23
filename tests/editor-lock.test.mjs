@@ -31,6 +31,81 @@ function calls(node, name) {
   return findAll(node, (item) => ts.isCallExpression(item) && item.expression.getText(source) === name);
 }
 
+test("현재 저장본에 한 장만 남을 때만 알리고 취소하면 저장과 편집 상태를 그대로 둔다", async () => {
+  const [action] = findAll(source, (node) => ts.isArrowFunction(node) && ts.isBlock(node.body) &&
+    calls(node, "api.pickSaveFile").length > 0 && node.parameters.length === 0);
+  const run = new Function("api", "confirmAsk", "syncDirty", "showToast", "setBusy", "setSaveUncertain",
+    `const current = 2, settings = {}; return (${action.getText(source)})();`);
+  for (const inProject of [true, false]) {
+    for (const confirm of [false, true]) {
+      const steps = [];
+      const chosen = ["선택.webp", "파일 정보", inProject];
+      const api = {
+        async pickSaveFile() { return chosen; },
+        async saveFrameImage(i, p) {
+          assert.deepEqual([i, p], [2, chosen]);
+          steps.push("저장");
+        },
+      };
+      await run(api, async (message) => {
+        assert.match(message, /한 장만/);
+        steps.push("질문");
+        return confirm;
+      }, () => steps.push("상태 확인"), () => {}, () => {}, (v) => v && steps.push("보호"));
+      assert.deepEqual(steps, inProject ? (confirm ? ["질문", "보호", "저장", "상태 확인"] : ["질문"]) : ["저장", "상태 확인"]);
+    }
+  }
+});
+
+test("덮어쓴 뒤 새 녹화와 종료 시 버릴지 묻고 전체를 다시 저장하거나 확인을 끄면 묻지 않는다", async () => {
+  const value = (name) => findAll(source, (node) =>
+    ts.isVariableDeclaration(node) && node.name.getText(source) === name)[0].initializer.getText(source);
+  const [close] = calls(source, "listen").filter((node) => node.arguments[0].getText(source) === '"close-requested"');
+  const [saved] = findAll(source, (node) => ts.isJsxAttribute(node) && node.name.getText(source) === "onSaveFinished");
+  assert.equal(saved.initializer.expression.getText(source), "syncDirty");
+  const run = new Function("api", "settings", "confirmAsk", `return (async () => {
+    let view = { frames: Array(6), dirty: false }, saveUncertain = false;
+    const EMPTY = {}, setView = (v) => { view = typeof v === "function" ? v(view) : v; };
+    const setSaveUncertain = (v) => { saveUncertain = v; };
+    const blockWhileAppending = () => false, discardToolChanges = async () => true;
+    const closingRef = {}, fromRecorder = {}, saveWorkingRef = {}, appendGuard = {};
+    const busy = false, blocksProjectChange = () => false, setModeRaw = () => {}, setDialog = () => {};
+    const syncDirty = ${value("syncDirty")};
+    await syncDirty();
+    const askDiscard = ${value("askDiscard")};
+    await (${close.arguments[1].getText(source)})();
+    await (${callback("backToRecorder").getText(source)})();
+  })()`);
+  for (const [dirty, disabled] of [[true, false], [false, false], [true, true]]) {
+    const steps = [];
+    await run({
+      projectDirty: async () => dirty, quitApp: () => steps.push("종료"), showRecorder: () => steps.push("녹화"),
+    }, { doNotAskDiscardRecording: disabled }, async (_, button) => { steps.push(button); return false; });
+    assert.deepEqual(steps, dirty && !disabled ? ["버리고 끝내기", "버리고 돌아가기"] : ["종료", "녹화"]);
+  }
+});
+
+test("여러 장을 내보낼 때 저장본과 겹치면 한 번만 경고하고 저장 실패 후에도 상태를 확인한다", async () => {
+  const [attr] = findAll(source, (node) => ts.isJsxAttribute(node) && node.name.getText(source) === "onExport");
+  const run = new Function("api", "confirmAsk", "syncDirty", "alertAsk", "setSaveUncertain", `
+    const busy = false, target = [1, 2], setBusy = () => {}, setBusyText = () => {}, errText = String;
+    return (${attr.initializer.expression.getText(source)})("폴더", "선택", "png", false);`);
+  for (const confirm of [false, true]) {
+    const steps = [];
+    const api = { async exportFrames(_target, _dir, prefix, _format, conflicts) {
+      if (!conflicts) return { prefix, conflicts: { "선택_0002.png": "원본" }, inProject: true };
+      steps.push("저장");
+      throw "복원 실패";
+    } };
+    await run(api, async (message) => {
+      assert.match(message, /한 장/);
+      steps.push("질문");
+      return confirm;
+    }, () => steps.push("상태 확인"), (e) => steps.push(e), (v) => v && steps.push("보호"));
+    assert.deepEqual(steps, confirm ? ["질문", "보호", "저장", "상태 확인", "복원 실패"] : ["질문"]);
+  }
+});
+
 function savedFileDelete() {
   const dialog = ts.createSourceFile(
     "SaveDialog.tsx", readFileSync(new URL("../src/SaveDialog.tsx", import.meta.url), "utf8"),

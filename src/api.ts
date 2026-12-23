@@ -396,7 +396,7 @@ export type EditOp =
 
 /** 덮어쓰기를 확인한 파일의 경로와 상태. 상태 값은 Rust에 그대로 돌려준다. */
 export type Overwrites = Record<string, string>;
-type SaveChoice = [path: string, version: string | null];
+type SaveChoice = [path: string, version: string | null, inProject: boolean];
 
 export const api = {
   /** 녹화 틀 창에 구멍을 뚫는다. keep: 창에서 남길 부분(툴바·틀) */
@@ -432,6 +432,7 @@ export const api = {
   autoEditMemoryMb: () => invoke<number>("auto_edit_memory_mb"),
   setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
   projectView: () => invoke<ProjectView>("project_view"),
+  projectDirty: () => invoke<boolean>("project_dirty"),
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),
   trimBounds: () => invoke<[number, number, number, number] | null>("trim_bounds"),
   defaultSavePath: (ext: string) => invoke<string>("default_save_path", { ext }),
@@ -490,7 +491,7 @@ export const api = {
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
   saveFrameImage: (index: number, [path, version]: SaveChoice) => invoke<void>("save_frame_image", { index, path, version }),
   exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: Overwrites) =>
-    invoke<number | { prefix: string; conflicts: Overwrites }>("export_frames", { indices, dir, prefix, format, confirmed }),
+    invoke<number | { prefix: string; conflicts: Overwrites; inProject: boolean }>("export_frames", { indices, dir, prefix, format, confirmed }),
   pickSaveFile: (current: string, filters: FileFilter[]) => invoke<SaveChoice | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
   readmeText: () => invoke<string>("readme_text"),

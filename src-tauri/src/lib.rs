@@ -1050,6 +1050,11 @@ fn project_view(state: State<AppState>) -> ProjectView {
 }
 
 #[tauri::command]
+fn project_dirty(state: State<AppState>) -> bool {
+    state.project.lock().dirty
+}
+
+#[tauri::command]
 async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
     // 화면에서 확인한 크기를 실제로 메모리를 잡기 전에도 검사한다.
     if let EditOp::Resize { w, h, .. } | EditOp::ResizeRotate { w: Some(w), h: Some(h), .. } = &op
@@ -1138,7 +1143,7 @@ fn default_save_path(state: State<AppState>, ext: String) -> String {
 }
 
 #[tauri::command(async)]
-fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<(String, Option<String>)> {
+fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<SaveChoice> {
     pick_save_file(app, current, vec![(ext.to_uppercase(), vec![ext])])
 }
 
@@ -1194,9 +1199,24 @@ fn with_overrides(s: Settings, fmt: SettingOverrides) -> Settings {
     serde_json::from_value(serde_json::Value::Object(all)).unwrap_or(s)
 }
 
-/// 저장이 끝난 뒤 "저장 안 한 변경 없음"으로 표시한다. 저장하는 동안 편집했으면 그대로 둔다.
-fn mark_saved(app: &AppHandle, revision: u64, versions: &export::Overwrites) {
-    app.state::<AppState>().project.lock().mark_saved(revision, versions.values().cloned());
+/// 교체 뒤에는 파일 번호가 달라진다. 쓰기 전에 확인한 원본 중 지금도 이 작업의 저장본인 것만 보호한다.
+fn write_protected<T>(
+    project: &Mutex<Project>,
+    confirmed: &export::Overwrites,
+    write: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let originals: Vec<_> = {
+        let p = project.lock();
+        confirmed.iter().filter(|(_, version)| p.is_saved_file(version)).collect()
+    };
+    let result = write();
+    for (path, version) in originals {
+        // 실패해도 원본을 되돌리지 못했을 수 있다. 그대로 남아 있으면 상태를 바꾸지 않는다.
+        if result.is_ok() || export::media_version_at(path).as_ref().ok() != Some(version) {
+            project.lock().deleting_file(version);
+        }
+    }
+    result
 }
 
 /// 진행 중인 저장을 멈춘다 (저장 창의 "취소")
@@ -1239,9 +1259,14 @@ async fn export_project(
     let h = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
-        export::export_checked(&frames, Path::new(&path), &opts, &s, Some(&confirmed), &|progress, msg| {
-            let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
-        })
+        let state = h.state::<AppState>();
+        let saved = write_protected(&state.project, &confirmed, || {
+            export::export_checked(&frames, Path::new(&path), &opts, &s, Some(&confirmed), &|progress, msg| {
+                let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
+            })
+        })?;
+        state.project.lock().mark_saved(revision, saved.versions.values().cloned());
+        Ok::<_, anyhow::Error>(saved)
     })
     .await;
     let export::SavedFiles { paths, versions } = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
@@ -1249,7 +1274,6 @@ async fn export_project(
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
-    mark_saved(&app, revision, &versions);
     Ok(ExportResult { paths, versions, size, fit: None })
 }
 
@@ -1268,9 +1292,14 @@ async fn export_project_fit(
     let h = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
-        export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, Some(&confirmed), &|progress, msg| {
-            let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
-        })
+        let state = h.state::<AppState>();
+        let (saved, fit) = write_protected(&state.project, &confirmed, || {
+            export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, Some(&confirmed), &|progress, msg| {
+                let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
+            })
+        })?;
+        state.project.lock().mark_saved(revision, saved.versions.values().cloned());
+        Ok::<_, anyhow::Error>((saved, fit))
     })
     .await;
     let (export::SavedFiles { paths, versions }, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
@@ -1278,7 +1307,6 @@ async fn export_project_fit(
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
-    mark_saved(&app, revision, &versions);
     Ok(ExportResult { paths, versions, size, fit: Some(fit) })
 }
 
@@ -1836,7 +1864,11 @@ fn read_media_files(dir: String) -> CmdResult<Vec<FileEntry>> {
 /// 같은 폴더 안에서 이름만 바꾼다. 움짤·동영상·이미지 확장자로 끝나지 않으면 원래 확장자를 붙인다
 /// ("2026.10.29"의 ".29"는 확장자가 아니다).
 #[tauri::command]
-fn rename_file(path: String, new_name: String, version: String) -> CmdResult<String> {
+fn rename_file(state: State<AppState>, path: String, new_name: String, version: String) -> CmdResult<String> {
+    rename_project_file(&state.project, path, new_name, version)
+}
+
+fn rename_project_file(project: &Mutex<Project>, path: String, new_name: String, version: String) -> CmdResult<String> {
     let new_name = new_name.trim();
     const BAD: &str = "\\/:*?\"<>|";
     if new_name.is_empty() || new_name.chars().any(|c| BAD.contains(c) || c.is_control()) {
@@ -1851,7 +1883,8 @@ fn rename_file(path: String, new_name: String, version: String) -> CmdResult<Str
         name = format!("{name}.{}", ext.to_string_lossy());
     }
     let new = old.with_file_name(name);
-    file_actions::rename(&old, &new, &version)?;
+    let renamed = file_actions::rename(&old, &new, &version)?;
+    project.lock().renamed_file(&version, &renamed);
     Ok(new.to_string_lossy().into_owned())
 }
 
@@ -1925,7 +1958,7 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
 fn save_frame_image(state: State<AppState>, index: usize, path: String, version: Option<String>) -> CmdResult<()> {
     let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
     let q = state.settings.lock().jpg_export_quality;
-    write_chosen(path.into(), version, |p| write_image(p, f.width, f.height, &f.rgba(), q))
+    write_chosen(&state.project, path.into(), version, |p| write_image(p, f.width, f.height, &f.rgba(), q))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -1933,7 +1966,12 @@ fn save_frame_image(state: State<AppState>, index: usize, path: String, version:
 #[serde(untagged)]
 enum FrameExport {
     Saved(usize),
-    Confirm { prefix: String, conflicts: export::Overwrites },
+    #[serde(rename_all = "camelCase")]
+    Confirm {
+        prefix: String,
+        conflicts: export::Overwrites,
+        in_project: bool,
+    },
 }
 
 /// 고른 프레임들을 이미지로 저장한다. 같은 이름이 있으면 실제 이름과 겹치는 파일 수를 먼저 알린다.
@@ -1964,22 +2002,27 @@ async fn export_frames(
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<FrameExport> {
         let dir = PathBuf::from(dir);
         let paths: Vec<_> = (1..=frames.len()).map(|n| dir.join(format!("{prefix}_{n:04}.{ext}"))).collect();
+        let state = app.state::<AppState>();
         if confirmed.is_none() {
             let conflicts = export::existing_files(&paths, || Ok(()))?;
             if !conflicts.is_empty() {
-                return Ok(FrameExport::Confirm { prefix, conflicts });
+                let p = state.project.lock();
+                let in_project = conflicts.values().any(|v| p.is_saved_file(v));
+                return Ok(FrameExport::Confirm { prefix, conflicts, in_project });
             }
         }
         let confirmed = confirmed.unwrap_or_default();
-        export::write_files(
-            &paths,
-            Some(&confirmed),
-            || Ok(()),
-            |i, path| {
-                let f = &frames[i];
-                write_image(path, f.width, f.height, &f.rgba(), q)
-            },
-        )?;
+        write_protected(&state.project, &confirmed, || {
+            export::write_files(
+                &paths,
+                Some(&confirmed),
+                || Ok(()),
+                |i, path| {
+                    let f = &frames[i];
+                    write_image(path, f.width, f.height, &f.rgba(), q)
+                },
+            )
+        })?;
         Ok(FrameExport::Saved(frames.len()))
     })
     .await
@@ -1987,9 +2030,11 @@ async fn export_frames(
     .map_err(|e| format!("{e:#}"))
 }
 
-/// 저장 대화상자 (형식 목록을 받아서)
+type SaveChoice = (String, Option<String>, bool);
+
+/// 저장 대화상자에서 고른 경로, 파일 정보, 현재 작업의 저장본인지 여부.
 #[tauri::command(async)]
-fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<String>)>) -> Option<(String, Option<String>)> {
+fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<String>)>) -> Option<SaveChoice> {
     let cur = PathBuf::from(&current);
     let mut d = app.dialog().file();
     for (name, exts) in &filters {
@@ -2004,16 +2049,32 @@ fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<Str
     }
     let path = d.blocking_save_file()?.into_path().ok()?;
     // 파일 정보를 읽을 수 없으면 기존 파일의 덮어쓰기를 허용하지 않는다.
-    Some((path.to_string_lossy().into_owned(), export::file_version(&path).ok().flatten()))
+    let version = export::file_version(&path).ok().flatten();
+    let in_project = version.as_deref().is_some_and(|v| app.state::<AppState>().project.lock().is_saved_file(v));
+    Some((path.to_string_lossy().into_owned(), version, in_project))
 }
 
 /// 저장 창에서 고른 파일이 그 사이에 바뀌지 않았을 때만 교체한다.
-fn write_chosen(path: PathBuf, version: Option<String>, write: impl Fn(&Path) -> anyhow::Result<()> + Sync) -> anyhow::Result<()> {
+fn write_chosen(
+    project: &Mutex<Project>,
+    path: PathBuf,
+    version: Option<String>,
+    write: impl Fn(&Path) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<()> {
     let mut confirmed = export::Overwrites::new();
     if let Some(v) = version {
         confirmed.insert(path.clone(), v);
     }
-    export::write_files(&[path], Some(&confirmed), || Ok(()), |_, tmp| write(tmp))
+    write_protected(project, &confirmed, || {
+        export::write_files(&[path], Some(&confirmed), || Ok(()), |_, tmp| write(tmp))
+    })
+}
+
+fn write_document(project: &Mutex<Project>, path: PathBuf, version: Option<String>, text: &str) -> anyhow::Result<()> {
+    if version.as_deref().is_some_and(|v| project.lock().is_saved_file(v)) {
+        anyhow::bail!("현재 작업의 저장본입니다. 다른 이름으로 저장해 주세요");
+    }
+    write_chosen(project, path, version, |tmp| Ok(std::fs::write(tmp, text)?))
 }
 
 /// 파일 하나 고르기
@@ -2039,12 +2100,11 @@ fn readme_text() -> CmdResult<String> {
     Ok(text)
 }
 
-fn write_readme(path: Option<PathBuf>) -> CmdResult<bool> {
+fn write_readme(project: &Mutex<Project>, path: Option<PathBuf>) -> CmdResult<bool> {
     let Some(path) = path else { return Ok(false) };
     let version = export::file_version(&path).map_err(err)?;
     let text = readme_text()?;
-    write_chosen(path, version, |tmp| Ok(std::fs::write(tmp, &text)?))
-        .map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
+    write_document(project, path, version, &text).map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
     Ok(true)
 }
 
@@ -2056,19 +2116,27 @@ fn save_readme(app: AppHandle) -> CmdResult<bool> {
         .blocking_save_file()
         .map(|p| p.into_path().map_err(err))
         .transpose()?;
-    write_readme(path)
+    write_readme(&app.state::<AppState>().project, path)
 }
 
 // ---------- 설정 내보내기·가져오기 ----------
 
 /// 설정 창에서 고치고 있는 값(settings)을 파일로 쓴다. 지금 쓰는 설정은 바꾸지 않는다.
 #[tauri::command]
-fn export_settings(path: String, version: Option<String>, mut settings: Settings) -> CmdResult<()> {
+fn export_settings(state: State<AppState>, path: String, version: Option<String>, settings: Settings) -> CmdResult<()> {
+    write_settings(&state.project, path, version, settings)
+}
+
+fn write_settings(
+    project: &Mutex<Project>,
+    path: String,
+    version: Option<String>,
+    mut settings: Settings,
+) -> CmdResult<()> {
     // 최근 파일 경로는 내 PC에만 의미가 있고 남에게 줄 파일에 들어가면 안 된다
     settings.recent_files.clear();
     let text = serde_json::to_string_pretty(&settings).map_err(err)?;
-    write_chosen(path.into(), version, |tmp| Ok(std::fs::write(tmp, &text)?))
-        .map_err(|e| format!("설정 정보를 내보내지 못했습니다. {e:#}"))
+    write_document(project, path.into(), version, &text).map_err(|e| format!("설정 정보를 내보내지 못했습니다. {e:#}"))
 }
 
 /// 설정 파일을 읽어 지금 설정으로 쓴다. 없는 항목은 기본값.
@@ -2774,6 +2842,7 @@ pub fn run() {
             auto_edit_memory_mb,
             set_settings,
             project_view,
+            project_dirty,
             edit,
             trim_bounds,
             default_save_path,
@@ -2853,9 +2922,10 @@ mod tests {
     fn embedded_readme_matches_distribution_and_saved_copy() {
         let bundled = include_str!("../target/distribution/README.txt");
         assert_eq!(readme_text().unwrap().as_bytes(), bundled.as_bytes());
-        assert!(!write_readme(None).unwrap());
+        let project = Mutex::default();
+        assert!(!write_readme(&project, None).unwrap());
         let path = std::env::temp_dir().join(format!("OpenCam 안내 {}.txt", std::process::id()));
-        assert!(write_readme(Some(path.clone())).unwrap());
+        assert!(write_readme(&project, Some(path.clone())).unwrap());
         let saved = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(saved, bundled.as_bytes());
@@ -3291,9 +3361,10 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         let before = export::file_version(&path).unwrap();
         std::fs::write(&path, b"other change").unwrap();
-        assert!(export_settings(path.to_string_lossy().into_owned(), before, s.clone()).is_err());
+        let project = Mutex::default();
+        assert!(write_settings(&project, path.to_string_lossy().into_owned(), before, s.clone()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"other change");
-        export_settings(path.to_string_lossy().into_owned(), export::file_version(&path).unwrap(), s).unwrap();
+        write_settings(&project, path.to_string_lossy().into_owned(), export::file_version(&path).unwrap(), s).unwrap();
         let back: Settings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(back.fps, 23);
@@ -3305,7 +3376,7 @@ mod tests {
     fn rename_keeps_extension_and_refuses_bad_names() {
         let rename_file = |path: String, name: String| {
             let version = export::media_version_at(Path::new(&path)).unwrap();
-            super::rename_file(path, name, version)
+            rename_project_file(&Mutex::default(), path, name, version)
         };
         let dir = std::env::temp_dir().join(format!("opencam_rename_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

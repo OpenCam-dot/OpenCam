@@ -140,7 +140,7 @@ export default function Editor() {
   const [importReq, setImportReq] = useState<ImportRequest>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  // 저장본을 지웠거나 원본인지 확인할 수 없으면 다시 저장할 때까지 편집본을 보호한다.
+  // 저장본을 지우거나 덮어쓰는 동안에도 종료 요청에서 편집본을 보호한다.
   const [saveUncertain, setSaveUncertain] = useState(false);
   /** 녹화 틀의 열기·☰ 메뉴·설정에서 넘어왔나. 그랬다면 취소할 때 녹화 틀로 돌아간다. */
   const fromRecorder = useRef(false);
@@ -269,6 +269,13 @@ export default function Editor() {
 
   /** 저장하지 않은 녹화·편집 내용을 버리기 전에 물어야 하나 (설정에서 끌 수 있다) */
   const askDiscard = view.frames.length > 0 && (view.dirty || saveUncertain) && !settings?.doNotAskDiscardRecording;
+
+  // 저장 중 편집하거나, 실패 뒤 원본을 되돌리지 못할 수 있어 실제 결과를 확인한다.
+  const syncDirty = async () => {
+    const dirty = await api.projectDirty().catch(() => true);
+    setView((v) => ({ ...v, dirty }));
+    setSaveUncertain(false);
+  };
 
   /** 녹화 틀에서 넘어왔다가 아무것도 불러오지 않고 끝냈으면 녹화 틀로 돌아간다 */
   const returnToRecorderIfCancelled = () => {
@@ -590,8 +597,19 @@ export default function Editor() {
           ["BMP", ["bmp"]],
         ]);
         if (!chosen) return;
-        await api.saveFrameImage(current, chosen);
-        showToast("이미지로 저장했습니다");
+        const [, , inProject] = chosen;
+        if (inProject) {
+          const warning = "현재 작업의 저장본입니다. 덮어쓰면 이 파일에는 움짤 전체 대신 선택한 한 장만 남습니다. 덮어쓸까요?";
+          if (!(await confirmAsk(warning, "덮어쓰기"))) return;
+          setSaveUncertain(true);
+        }
+        setBusy(true);
+        try {
+          await api.saveFrameImage(current, chosen).finally(syncDirty);
+          showToast("이미지로 저장했습니다");
+        } finally {
+          setBusy(false);
+        }
       })().catch((e) => showToast(errText(e)));
   };
 
@@ -1166,10 +1184,7 @@ export default function Editor() {
           onSavingChange={(v) => {
             saveWorkingRef.current = v;
           }}
-          onSaved={() => {
-            setSaveUncertain(false);
-            setView((v) => ({ ...v, dirty: false }));
-          }}
+          onSaveFinished={syncDirty}
           onDeleteConfirmed={() => setSaveUncertain(true)}
           onNewRecording={backToRecorder}
         />
@@ -1294,8 +1309,10 @@ export default function Editor() {
               let n = await api.exportFrames(target, dir, prefix, format);
               if (typeof n !== "number") {
                 const count = Object.keys(n.conflicts).length;
-                if (!(await confirmAsk(`같은 이름의 파일이 ${count}개 있습니다. 덮어쓸까요?`, "덮어쓰기"))) return;
-                n = await api.exportFrames(target, dir, n.prefix, format, n.conflicts);
+                const warning = n.inProject ? " 현재 작업의 저장본도 포함돼 있습니다. 덮어쓴 파일에는 각각 한 장만 남습니다." : "";
+                if (!(await confirmAsk(`같은 이름의 파일이 ${count}개 있습니다.${warning} 덮어쓸까요?`, "덮어쓰기"))) return;
+                if (n.inProject) setSaveUncertain(true);
+                n = await api.exportFrames(target, dir, n.prefix, format, n.conflicts).finally(syncDirty);
               }
               if (typeof n !== "number") return;
               setDialog(null);

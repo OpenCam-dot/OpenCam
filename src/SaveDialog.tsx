@@ -73,14 +73,14 @@ interface Props {
   settings: Settings;
   frames: FrameInfo[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaveFinished: () => Promise<void>;
   /** 삭제에 동의한 뒤에는 첫 파일부터 없어졌거나 교체됐을 수도 있다. */
   onDeleteConfirmed: () => void;
   onNewRecording: () => void;
   onSavingChange?: (saving: boolean) => void;
 }
 
-export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleteConfirmed, onNewRecording, onSavingChange }: Props) {
+export default function SaveDialog({ settings, frames, onClose, onSaveFinished, onDeleteConfirmed, onNewRecording, onSavingChange }: Props) {
   const [format, setFormat] = useState<Format>("webp");
   const [quality, setQuality] = useState(settings.webpQuality);
   const [fitBySize, setFitBySize] = useState(settings.fitBySize);
@@ -268,12 +268,12 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       const pct = (v: number, def: number) => Math.max(1, Math.min(100, Math.round(v) || def));
       const mins = { minQuality: pct(minQuality, 25), minFps: pct(minFps, 10), minResize: pct(minResize, 25) };
       job.running = true;
-      const result = fitting
-        ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed, job.id)
-        : await api.exportProject(o, target, fmt, confirmed, job.id);
+      const result = await (fitting
+        ? api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed, job.id)
+        : api.exportProject(o, target, fmt, confirmed, job.id)
+      ).finally(onSaveFinished);
       job.running = false;
       setDone(result);
-      onSaved();
       // 이번에 고른 옵션을 다음 저장의 기본값으로
       const q: Partial<Settings> =
         format === "gif"
