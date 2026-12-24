@@ -144,6 +144,8 @@ export default function Editor() {
     setBusyState(value);
   }, []);
   const openId = useRef(0);
+  /** 파일을 고르거나 버릴지 묻는 중인 열기 번호. 새 작업이 오면 번호가 달라져 저절로 풀린다. */
+  const pendingOpen = useRef(0);
   const returningRef = useRef(false);
   const importRevision = useRef<number | null>(null);
   const appendGuard = useRef(createAppendGuard());
@@ -482,45 +484,51 @@ export default function Editor() {
     async (picked?: string[] | null) => {
       if (blockWhileAppending()) return;
       if (busyRef.current || returningRef.current || importOptionsOpen.current) return;
+      if (pendingOpen.current !== 0 && pendingOpen.current === openId.current) return;
       const id = ++openId.current;
-      let paths = picked;
-      if (!paths) {
-        try {
-          paths = await api.pickOpenFiles();
-        } catch (e) {
-          if (id === openId.current && e !== "") showToast(errText(e));
+      pendingOpen.current = id;
+      try {
+        let paths = picked;
+        if (!paths) {
+          try {
+            paths = await api.pickOpenFiles();
+          } catch (e) {
+            if (id === openId.current && e !== "") showToast(errText(e));
+            return;
+          }
+        }
+        if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
+        if (!paths || paths.length === 0) {
+          // 녹화 틀에서 열기를 눌렀다가 취소한 경우
+          return returnToRecorderIfCancelled();
+        }
+        if (!(await discardToolChanges()) || id !== openId.current) return;
+        const { askDiscard, expected } = latest.current;
+        if (
+          askDiscard &&
+          !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 새 파일을 열까요?", "버리고 열기"))
+        )
           return;
+        if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
+        const decision = classifyOpenPaths(paths);
+        if (decision.kind === "reject") return showToast(decision.message);
+        if (decision.kind === "video") {
+          setBusy(true);
+          try {
+            const info = await api.probeVideo(decision.path);
+            if (id === openId.current && !returningRef.current) setImportReq({ id, expected, kind: "video", path: decision.path, info });
+          } catch (e) {
+            if (id === openId.current && !returningRef.current && e !== "") showToast(errText(e));
+          } finally {
+            if (id === openId.current) setBusy(false);
+          }
+        } else if (decision.kind === "import") {
+          await exec(() => api.importFiles(expected, decision.paths, 100, "contain"), true);
+        } else {
+          setImportReq({ id, expected, kind: "images", paths: decision.paths });
         }
-      }
-      if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
-      if (!paths || paths.length === 0) {
-        // 녹화 틀에서 열기를 눌렀다가 취소한 경우
-        return returnToRecorderIfCancelled();
-      }
-      if (!(await discardToolChanges()) || id !== openId.current) return;
-      const { askDiscard, expected } = latest.current;
-      if (
-        askDiscard &&
-        !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 새 파일을 열까요?", "버리고 열기"))
-      )
-        return;
-      if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
-      const decision = classifyOpenPaths(paths);
-      if (decision.kind === "reject") return showToast(decision.message);
-      if (decision.kind === "video") {
-        setBusy(true);
-        try {
-          const info = await api.probeVideo(decision.path);
-          if (id === openId.current && !returningRef.current) setImportReq({ id, expected, kind: "video", path: decision.path, info });
-        } catch (e) {
-          if (id === openId.current && !returningRef.current && e !== "") showToast(errText(e));
-        } finally {
-          if (id === openId.current) setBusy(false);
-        }
-      } else if (decision.kind === "import") {
-        await exec(() => api.importFiles(expected, decision.paths, 100, "contain"), true);
-      } else {
-        setImportReq({ id, expected, kind: "images", paths: decision.paths });
+      } finally {
+        if (pendingOpen.current === id) pendingOpen.current = 0;
       }
     },
     [exec, showToast, blockWhileAppending, discardToolChanges, returnToRecorderIfCancelled, setBusy, setImportReq],

@@ -2796,9 +2796,9 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
     .map_err(err)?
 }
 
-/// 영역 선택 중에는 녹화 틀이 숨는다. 창을 바꾸는 도중 모두 숨었다면 새로 띄우지 않는다.
+/// 영역 선택 중에는 녹화 틀이 숨으므로 선택 창을 먼저 찾는다. 보이는 창이 없으면 편집 창을 띄운다.
 fn instance_target<W>(get: impl Fn(&'static str) -> Option<W>, visible: impl Fn(&W) -> bool) -> Option<W> {
-    ["selector", "recorder", "main"].into_iter().find_map(|label| get(label).filter(&visible))
+    ["selector", "recorder", "main"].into_iter().find_map(|label| get(label).filter(&visible)).or_else(|| get("main"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2820,6 +2820,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let target = instance_target(|label| app.get_webview_window(label), |w| w.is_visible().unwrap_or(false));
             if let Some(w) = target {
+                let _ = w.show();
                 let _ = w.unminimize();
                 let _ = w.set_focus();
             }
@@ -3012,7 +3013,8 @@ mod tests {
         assert_eq!(target(&["selector", "recorder"]), Some("selector"));
         assert_eq!(target(&["recorder"]), Some("recorder"));
         assert_eq!(target(&["main"]), Some("main"));
-        assert_eq!(target(&[]), None);
+        // 창을 띄우지 못해 모두 숨었어도 다시 실행하면 편집 창으로 돌아올 수 있다.
+        assert_eq!(target(&[]), Some("main"));
     }
 
     #[test]

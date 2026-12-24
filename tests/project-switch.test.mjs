@@ -477,6 +477,41 @@ test("파일 선택 뒤 저장본 보호와 설정을 다시 읽고 승인한 �
   }
 });
 
+test("버리기를 묻는 동안 열기를 또 눌러도 처음 고른 파일을 연다", async () => {
+  const h = harness(), answer = Promise.withResolvers();
+  let picks = 0;
+  h.api.pickOpenFiles = async () => { picks++; return null; };
+  h.draw().setView(project(2, true));
+  h.answers.push(answer.promise);
+  const opening = h.draw().openPaths(["a.gif"]);
+  await Promise.resolve();
+  assert.match(h.questions[0], /저장하지 않은/);
+  await h.draw().openPaths(); // 확인 창 뒤에 초점이 남은 열기 단추
+  assert.equal(picks, 0);
+  answer.resolve(true);
+  h.files.resolve(project(3));
+  await opening;
+  assert.deepEqual(h.actions, ["열기"]);
+  assert.deepEqual(h.draw().view, project(3));
+  // 끝났거나 취소한 뒤에는 다시 열 수 있다.
+  await h.draw().openPaths();
+  await h.draw().openPaths();
+  assert.equal(picks, 2);
+});
+
+test("이전 파일 선택이 끝나지 않았어도 새 작업에서는 열 수 있다", async () => {
+  const h = harness();
+  let picks = 0;
+  const first = h.draw().openPaths();
+  await h.draw().load();
+  h.api.pickOpenFiles = async () => { picks++; return null; };
+  await h.draw().openPaths();
+  assert.equal(picks, 1);
+  h.picked.resolve(["a.gif"]);
+  await first;
+  assert.deepEqual(h.actions, []);
+});
+
 test("불러오기 확인 중 도착한 새 녹화와 늦은 저장 결과가 서로 덮이지 않는다", async () => {
   const h = harness(), answer = Promise.withResolvers(), saved = Promise.withResolvers();
   h.api.projectDirty = () => saved.promise;
