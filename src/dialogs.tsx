@@ -19,12 +19,12 @@ import { bounds, framesBackMs, framesForMs, spanText } from "./timeline";
 export const ModalInPanel = createContext(false);
 
 /** 열린 대화상자 순서. 겹쳐 있으면 맨 위 것만 Enter·Esc를 받는다. */
-const modalStack: number[] = [];
+const modalStack: { id: number; inPanel: boolean }[] = [];
 let nextModalId = 1;
 
-/** 대화상자가 하나라도 열려 있으면 true (편집 창 단축키를 막을 때) */
-export function isModalOpen(): boolean {
-  return modalStack.length > 0;
+/** 패널의 저장 단축키도 다른 확인 창이 떠 있을 때는 막는다. */
+export function isModalOpen(ignorePanel = false): boolean {
+  return modalStack.some((m) => !ignorePanel || !m.inPanel);
 }
 
 export function Modal({
@@ -70,17 +70,17 @@ export function Modal({
   useReportDirty(inPanel && !!dirty);
 
   useEffect(() => {
-    const me = id.current;
+    const me = { id: id.current, inPanel };
     modalStack.push(me);
     return () => {
       const i = modalStack.indexOf(me);
       if (i >= 0) modalStack.splice(i, 1);
     };
-  }, []);
+  }, [inPanel]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (modalStack[modalStack.length - 1] !== id.current) return;
+      if (modalStack[modalStack.length - 1]?.id !== id.current) return;
       if (e.key === "Escape") {
         if (!cancelOnly) onClose();
       }
@@ -453,6 +453,7 @@ export function UpscaleDialog({
   return (
     <Modal
       title="고품질 확대"
+      dirty={factor !== "2"}
       desc="학습된 모델(ESPCN)로 글자·경계를 또렷하게 키웁니다. 큰 녹화는 시간이 걸립니다."
       onClose={onClose}
       onOk={() => onApply(k)}
@@ -591,6 +592,7 @@ export function TransitionDialog({
   return (
     <Modal
       title="화면 전환"
+      dirty={kind !== "fadeIn" || color !== "Black" || ms !== 500}
       onClose={onClose}
       onOk={() => onApply(real, Math.max(10, Math.round(ms)))}
       disabledReason={!(ms >= 10) ? "효과 시간은 10ms 이상으로 입력하세요" : null}

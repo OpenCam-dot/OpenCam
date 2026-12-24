@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import { harness } from "./editorHarness.mjs";
 
 // 웹뷰를 띄우지 않고 실제 버튼·단축키와 검사 함수의 연결도 확인한다.
 const source = ts.createSourceFile(
@@ -58,30 +59,18 @@ test("현재 저장본에 한 장만 남을 때만 알리고 취소하면 저장
 });
 
 test("덮어쓴 뒤 새 녹화와 종료 시 버릴지 묻고 전체를 다시 저장하거나 확인을 끄면 묻지 않는다", async () => {
-  const value = (name) => findAll(source, (node) =>
-    ts.isVariableDeclaration(node) && node.name.getText(source) === name)[0].initializer.getText(source);
-  const [close] = calls(source, "listen").filter((node) => node.arguments[0].getText(source) === '"close-requested"');
   const [saved] = findAll(source, (node) => ts.isJsxAttribute(node) && node.name.getText(source) === "onSaveFinished");
   assert.equal(saved.initializer.expression.getText(source), "syncDirty");
-  const run = new Function("api", "settings", "confirmAsk", `return (async () => {
-    let view = { frames: Array(6), dirty: false }, saveUncertain = false;
-    const EMPTY = {}, setView = (v) => { view = typeof v === "function" ? v(view) : v; };
-    const setSaveUncertain = (v) => { saveUncertain = v; };
-    const blockWhileAppending = () => false, discardToolChanges = async () => true;
-    const closingRef = {}, fromRecorder = {}, saveWorkingRef = {}, appendGuard = {};
-    const busy = false, blocksProjectChange = () => false, setModeRaw = () => {}, setDialog = () => {};
-    const syncDirty = ${value("syncDirty")};
-    await syncDirty();
-    const askDiscard = ${value("askDiscard")};
-    await (${close.arguments[1].getText(source)})();
-    await (${callback("backToRecorder").getText(source)})();
-  })()`);
   for (const [dirty, disabled] of [[true, false], [false, false], [true, true]]) {
-    const steps = [];
-    await run({
-      projectDirty: async () => dirty, quitApp: () => steps.push("종료"), showRecorder: () => steps.push("녹화"),
-    }, { doNotAskDiscardRecording: disabled }, async (_, button) => { steps.push(button); return false; });
-    assert.deepEqual(steps, dirty && !disabled ? ["버리고 끝내기", "버리고 돌아가기"] : ["종료", "녹화"]);
+    const h = harness();
+    h.api.projectDirty = async () => dirty;
+    h.draw().setView({ frames: Array.from({ length: 6 }, () => ({ delayMs: 50 })), revision: 2, dirty: false });
+    h.draw().setSettings({ doNotAskDiscardRecording: disabled });
+    await h.draw().syncDirty();
+    const ed = h.draw();
+    await h.close();
+    await ed.backToRecorder();
+    assert.deepEqual(h.steps, dirty && !disabled ? ["버리고 끝내기", "버리고 돌아가기"] : ["종료", "녹화"]);
   }
 });
 

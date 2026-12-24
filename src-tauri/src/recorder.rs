@@ -626,7 +626,7 @@ fn report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 캡처할 때마다 색이 바뀌는 4×4 가짜 화면
@@ -680,7 +680,7 @@ mod tests {
         }
     }
 
-    fn start_static(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> Recorder {
+    pub(crate) fn start_static(skip: bool, direct: Option<Mp4Stream>, timer_ms: Option<u64>) -> Recorder {
         let rgb = direct.as_ref().is_some_and(|s| s.format == CaptureFormat::Rgb24);
         let screen = StaticScreen(Arc::new(if rgb { [23, 76, 118].repeat(16) } else { [23, 76, 118, 255].repeat(16) }));
         let opts = test_options(skip, direct, timer_ms);

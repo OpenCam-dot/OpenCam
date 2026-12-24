@@ -63,6 +63,29 @@ struct AppState {
     recovery_stop: std::sync::atomic::AtomicBool,
 }
 
+impl AppState {
+    fn new(settings: Settings) -> Self {
+        let mut project = Project::default();
+        project.undo_enabled = settings.enable_undo;
+        Self {
+            project: Mutex::new(project),
+            append_busy: AtomicBool::new(false),
+            settings: Mutex::new(settings),
+            recorder: Mutex::new(None),
+            finishing: AtomicBool::new(false),
+            preparing: Mutex::default(),
+            hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
+            full_capture: Mutex::new(None),
+            hotkeys: Mutex::new((None, None)),
+            ctrl_prtsc_hotkey: Mutex::new(None),
+            startup_notice: Mutex::new(None),
+            snapshot_hotkey: Mutex::new(false),
+            recovery_io: Mutex::new(false),
+            recovery_stop: AtomicBool::new(false),
+        }
+    }
+}
+
 type CmdResult<T> = Result<T, String>;
 
 /// 오류·취소로 끝나도 붙이기 처리 중 표시를 푼다. 프로젝트 잠금은 기다리는 동안 잡지 않는다.
@@ -808,10 +831,22 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
 
 /// 편집 창을 닫고 녹화 틀로 돌아간다 (편집 중인 프레임은 버린다)
 #[tauri::command]
-fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
-    use std::sync::atomic::Ordering;
-    state.recovery_stop.store(true, Ordering::SeqCst);
-    state.project.lock().load(vec![]);
+fn show_recorder(app: AppHandle, state: State<AppState>, expected: OpenTarget) -> CmdResult<u64> {
+    let r = recorder_window(&app)?;
+    // 창을 띄우는 동안 잠금을 잡지 않는다. 그사이 작업이 바뀌면 편집본과 복구본을 그대로 둔다.
+    expected.check(&state.project.lock())?;
+    r.show().map_err(err)?;
+    let revision = {
+        let mut p = state.project.lock();
+        if let Err(e) = expected.check(&p) {
+            drop(p);
+            let _ = r.hide();
+            return Err(e);
+        }
+        state.recovery_stop.store(true, Ordering::SeqCst);
+        p.load(vec![]);
+        p.revision
+    };
     {
         let _io = state.recovery_io.lock();
         if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
@@ -822,10 +857,8 @@ fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     if let Some(m) = app.get_webview_window("main") {
         let _ = m.hide();
     }
-    let r = recorder_window(&app)?;
-    r.show().map_err(err)?;
     let _ = r.set_focus();
-    Ok(())
+    Ok(revision)
 }
 
 // ---------- 설정 ----------
@@ -988,6 +1021,7 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectView {
+    revision: u64,
     frames: Vec<FrameInfo>,
     can_undo: bool,
     can_redo: bool,
@@ -1001,6 +1035,7 @@ struct ProjectView {
 
 fn view(p: &Project, selection: Option<Vec<usize>>, message: Option<String>) -> ProjectView {
     ProjectView {
+        revision: p.revision,
         frames: p.infos(),
         can_undo: p.can_undo(),
         can_redo: p.can_redo(),
@@ -1709,11 +1744,12 @@ async fn filter_preview(
 // ---------- 열기 ----------
 
 #[tauri::command(async)]
-fn pick_open_files(app: AppHandle) -> Option<Vec<String>> {
+fn pick_open_files(app: AppHandle, window: WebviewWindow) -> Option<Vec<String>> {
     let all: Vec<&str> = import::IMAGE_EXTS.iter().chain(import::VIDEO_EXTS).copied().collect();
     let picked = app
         .dialog()
         .file()
+        .set_parent(&window)
         .add_filter("지원하는 파일", &all)
         .add_filter("움직이는 그림·이미지", import::IMAGE_EXTS)
         .add_filter("동영상", import::VIDEO_EXTS)
@@ -1739,6 +1775,7 @@ fn memory_limit(app: &AppHandle) -> usize {
 #[tauri::command]
 fn new_blank(
     app: AppHandle,
+    expected: OpenTarget,
     width: u32,
     height: u32,
     fps: f32,
@@ -1746,9 +1783,11 @@ fn new_blank(
     color: [u8; 3],
     transparent: bool,
 ) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    begin_open(&state, expected, false)?;
     let [r, g, b] = color;
     let frames = collage::blank(width, height, fps, sec, [r, g, b, if transparent { 0 } else { 255 }]).map_err(err)?;
-    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, None))
+    start_editing(&state, expected, frames, None, OpenKind::New)
 }
 
 /// 콜라주 재료 하나 불러오기. 동영상은 앞 10초를 15FPS, 가로 640 이하로.
@@ -1766,18 +1805,16 @@ fn load_clip(path: &str, max: usize) -> anyhow::Result<Vec<frame::Frame>> {
 #[tauri::command]
 async fn make_collage(
     app: AppHandle,
+    expected: OpenTarget,
     paths: Vec<String>,
     use_current: bool,
     background_image: Option<String>,
     options: collage::CollageOptions,
 ) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    let current = begin_open(&state, expected, use_current)?;
     let max = memory_limit(&app);
-    let (current, revision) = {
-        let state = app.state::<AppState>();
-        let p = state.project.lock();
-        (if use_current { p.frames.clone() } else { vec![] }, p.revision)
-    };
-    let progress = import_progress(&app);
+    let progress = import_progress(&app, Some(expected.revision));
     let frames = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<frame::Frame>> {
         let mut clips = vec![];
         if !current.is_empty() {
@@ -1804,18 +1841,8 @@ async fn make_collage(
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
-    if use_current {
-        // 지금 편집 중인 영상을 넣었으면 새로 여는 것이 아니라 편집 한 번으로 친다.
-        // 새로 열면 되돌리기 기록이 지워져 원래 영상으로 돌아갈 수 없었다.
-        let state = app.state::<AppState>();
-        let mut p = state.project.lock();
-        if p.revision != revision {
-            return Err("콜라주를 만드는 동안 편집 내용이 바뀌어 적용하지 않았습니다. 다시 만들어 주세요".into());
-        }
-        p.replace(frames);
-        return Ok(view(&p, Some(vec![]), None));
-    }
-    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, None))
+    let kind = if use_current { OpenKind::Edit } else { OpenKind::New };
+    start_editing(&state, expected, frames, None, kind)
 }
 
 // ---------- 파일 관리 ----------
@@ -2174,24 +2201,72 @@ async fn video_frame(path: String, at_ms: u64) -> CmdResult<tauri::ipc::Response
         .map_err(|e| format!("{e:#}"))
 }
 
-/// 불러온 프레임으로 편집을 새로 시작하고 편집 창을 띄운다.
-/// 빈 영상과 콜라주는 원본 파일이 없으므로 버릴 때 묻는다.
-fn start_editing(app: &AppHandle, loaded: import::Loaded, sources: Option<Vec<String>>) -> ProjectView {
-    let state = app.state::<AppState>();
-    let v = {
-        let mut p = state.project.lock();
-        p.set_undo_enabled(state.settings.lock().enable_undo);
-        p.load(loaded.frames);
-        if let Some(versions) = sources {
-            let revision = p.revision;
-            p.mark_saved(revision, versions);
-        } else {
-            p.dirty = true;
+/// 편집 창에서 버릴지 확인한 작업. 저장본을 지우면 프레임 판은 그대로여도 다시 보호해야 한다.
+#[derive(Clone, Copy, Deserialize)]
+struct OpenTarget {
+    revision: u64,
+    dirty: bool,
+}
+
+impl OpenTarget {
+    fn check(self, p: &Project) -> CmdResult<()> {
+        if self.revision != p.revision || (p.dirty && !self.dirty) {
+            return Err("편집 내용이 바뀌어 작업을 전환하지 않았습니다. 다시 시도해 주세요".into());
         }
-        view(&p, Some(vec![]), loaded.warning)
-    };
-    show_editor(app);
-    v
+        Ok(())
+    }
+}
+
+/// 녹화 시작·정지와 같은 순서로 잠근다. 확인과 프레임 교체 사이에 녹화나 편집이 끼어들 수 없다.
+fn with_idle_project<T>(state: &AppState, expected: OpenTarget, f: impl FnOnce(&mut Project) -> T) -> CmdResult<T> {
+    let recorder = state.recorder.lock();
+    let preparing = state.preparing.lock();
+    if recorder.is_some() || *preparing != Preparation::Idle || state.finishing.load(Ordering::SeqCst) {
+        return Err("녹화가 끝난 뒤 다시 열어 주세요".into());
+    }
+    let mut p = state.project.lock();
+    if state.recovery_stop.load(Ordering::SeqCst) || state.append_busy.load(Ordering::SeqCst) {
+        return Err("진행 중인 작업이 끝난 뒤 다시 열어 주세요".into());
+    }
+    expected.check(&p)?;
+    Ok(f(&mut p))
+}
+
+/// 명령이 늦게 도착했을 때도 먼저 확인한다. 파일을 읽는 동안에는 잠그지 않는다.
+fn begin_open(state: &AppState, expected: OpenTarget, use_current: bool) -> CmdResult<Vec<frame::Frame>> {
+    with_idle_project(state, expected, |p| if use_current { p.frames.clone() } else { vec![] })
+}
+
+enum OpenKind {
+    Files(Vec<String>),
+    New,
+    Edit,
+}
+
+/// 열기는 이미 보이는 편집 창에서만 요청한다. 늦은 결과로 창을 다시 띄우거나 녹화 틀을 숨기지 않는다.
+fn start_editing(
+    state: &AppState,
+    expected: OpenTarget,
+    frames: Vec<frame::Frame>,
+    warning: Option<String>,
+    kind: OpenKind,
+) -> CmdResult<ProjectView> {
+    with_idle_project(state, expected, |p| {
+        match kind {
+            // 지금 영상을 넣은 콜라주는 한 번에 되돌릴 수 있게 한다.
+            OpenKind::Edit => p.replace(frames),
+            OpenKind::New | OpenKind::Files(_) => {
+                p.set_undo_enabled(state.settings.lock().enable_undo);
+                p.load(frames);
+                if let OpenKind::Files(versions) = kind {
+                    p.mark_saved(p.revision, versions);
+                } else {
+                    p.dirty = true;
+                }
+            }
+        }
+        view(p, Some(vec![]), warning)
+    })
 }
 
 // ---------- 작업 자동 저장·복구 ----------
@@ -2374,19 +2449,33 @@ fn recovery_discard(state: State<AppState>, id: String) -> CmdResult<()> {
     recovery::discard(&recovery::root(), &id).map_err(|e| format!("지우지 못했습니다: {e:#}"))
 }
 
-fn import_progress(app: &AppHandle) -> impl Fn(f32, &str) + Sync + use<> {
+fn import_progress(app: &AppHandle, revision: Option<u64>) -> impl Fn(f32, &str) + Sync + use<> {
+    #[derive(Clone, Serialize)]
+    struct ImportProgress {
+        revision: Option<u64>,
+        progress: f32,
+        message: String,
+    }
     let h = app.clone();
     move |progress, msg| {
-        let _ = h.emit("import-progress", ExportProgress { progress, message: msg.into() });
+        let _ = h.emit("import-progress", ImportProgress { revision, progress, message: msg.into() });
     }
 }
 
 /// GIF·WebP·APNG·이미지 여러 장 열기. 크기가 다르면 첫 그림에 맞춘다.
 #[tauri::command]
-async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: import::Fit) -> CmdResult<ProjectView> {
+async fn import_files(
+    app: AppHandle,
+    expected: OpenTarget,
+    paths: Vec<String>,
+    still_ms: u32,
+    fit: import::Fit,
+) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    begin_open(&state, expected, false)?;
     let only_path = (paths.len() == 1).then(|| paths[0].clone());
     let max = memory_limit(&app);
-    let progress = import_progress(&app);
+    let progress = import_progress(&app, Some(expected.revision));
     let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
         let versions = paths.iter().filter_map(|path| export::media_version_at(Path::new(path)).ok()).collect();
         import::load_files(&paths, still_ms, fit, max, &progress).map(|loaded| (loaded, versions))
@@ -2394,10 +2483,11 @@ async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: im
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
+    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(versions))?;
     if let Some(p) = only_path {
         record_recent(&app, Path::new(&p));
     }
-    Ok(start_editing(&app, loaded, Some(versions)))
+    Ok(v)
 }
 
 /// 동영상의 구간을 프레임으로 불러온다
@@ -2405,6 +2495,7 @@ async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: im
 #[allow(clippy::too_many_arguments)]
 async fn import_video(
     app: AppHandle,
+    expected: OpenTarget,
     path: String,
     start_ms: u64,
     end_ms: u64,
@@ -2412,9 +2503,11 @@ async fn import_video(
     width: u32,
     height: u32,
 ) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    begin_open(&state, expected, false)?;
     let recent_path = path.clone();
     let max = memory_limit(&app);
-    let progress = import_progress(&app);
+    let progress = import_progress(&app, Some(expected.revision));
     let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
         let versions = export::media_version_at(Path::new(&path)).into_iter().collect();
         import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress).map(|loaded| (loaded, versions))
@@ -2422,8 +2515,9 @@ async fn import_video(
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
+    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(versions))?;
     record_recent(&app, Path::new(&recent_path));
-    Ok(start_editing(&app, loaded, Some(versions)))
+    Ok(v)
 }
 
 /// 붙이지 못하고 건너뛴 파일
@@ -2525,7 +2619,7 @@ async fn append_files(app: AppHandle, paths: Vec<String>) -> CmdResult<AppendRes
     let fps = app.state::<AppState>().settings.lock().fps as f32;
     // 편집 메모리 한도에서 이미 쓰는 만큼을 뺀 만큼만 더 불러온다 (대략)
     let max = memory_limit(&app).saturating_sub(used);
-    let progress = import_progress(&app);
+    let progress = import_progress(&app, None);
     let (frames, skipped, warning, memory_limited) = tauri::async_runtime::spawn_blocking(move || {
         let n = paths.len().max(1);
         let mut memory_limited = false;
@@ -2548,7 +2642,7 @@ async fn append_files(app: AppHandle, paths: Vec<String>) -> CmdResult<AppendRes
         Some(p.append(frames).ok_or("편집 중인 프레임의 크기가 바뀌어 붙이지 못했습니다")?)
     };
     if selection.is_some() && skipped.is_empty() && warning.is_none() && !memory_limited {
-        import_progress(&app)(1.0, "파일 붙이기 완료");
+        import_progress(&app, None)(1.0, "파일 붙이기 완료");
     }
     Ok(AppendResult { view: view(&p, selection, warning), skipped })
 }
@@ -2706,9 +2800,6 @@ pub fn run() {
         legacy_notices::after_install();
         return;
     }
-    let settings = settings::load();
-    let mut project = Project::default();
-    project.undo_enabled = settings.enable_undo;
     tauri::Builder::default()
         // 이미 켜져 있으면 새로 띄우지 않고 지금 보이는 창을 앞으로 가져온다 (가장 먼저 등록해야 한다)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -2733,22 +2824,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .manage(AppState {
-            project: Mutex::new(project),
-            append_busy: AtomicBool::new(false),
-            settings: Mutex::new(settings),
-            recorder: Mutex::new(None),
-            finishing: AtomicBool::new(false),
-            preparing: Mutex::default(),
-            hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
-            full_capture: Mutex::new(None),
-            hotkeys: Mutex::new((None, None)),
-            ctrl_prtsc_hotkey: Mutex::new(None),
-            startup_notice: Mutex::new(None),
-            snapshot_hotkey: Mutex::new(false),
-            recovery_io: Mutex::new(false),
-            recovery_stop: std::sync::atomic::AtomicBool::new(false),
-        })
+        .manage(AppState::new(settings::load()))
         .register_asynchronous_uri_scheme_protocol("frame", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
             let path = req.uri().path().to_string();
@@ -2908,6 +2984,103 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_frames(v: u8) -> Vec<frame::Frame> {
+        vec![frame::Frame::from_rgba(1, 1, &[v, 0, 0, 255], 100)]
+    }
+
+    fn open_target(state: &AppState) -> OpenTarget {
+        let p = state.project.lock();
+        OpenTarget { revision: p.revision, dirty: p.dirty }
+    }
+
+    #[test]
+    fn late_open_cannot_replace_recording_undo_or_autosave() {
+        let state = AppState::new(Settings::default());
+        let before = open_target(&state);
+        let (reading, wait) = std::sync::mpsc::channel();
+        let (finish, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let s = &state;
+            let job = scope.spawn(move || {
+                begin_open(s, before, false).unwrap();
+                reading.send(()).unwrap();
+                resume.recv().unwrap();
+                start_editing(s, before, open_frames(1), None, OpenKind::Files(vec!["old".into()]))
+            });
+            wait.recv().unwrap();
+            {
+                let mut p = state.project.lock();
+                p.load(vec![]); // 녹화 틀로 복귀
+                p.load(open_frames(2));
+                let revision = p.revision;
+                p.mark_saved(revision, ["new".into()]);
+                p.set_delay(&[0], 200);
+            }
+            let now = open_target(&state);
+            finish.send(()).unwrap();
+            assert!(job.join().unwrap().is_err());
+            assert!(begin_open(&state, before, false).is_err());
+            let mut p = state.project.lock();
+            assert_eq!(p.revision, now.revision);
+            assert!(p.dirty && p.is_saved_file("new") && !p.is_saved_file("old"));
+            assert_eq!(p.frames_for_autosave()[0].rgba()[0], 2);
+            assert_eq!(p.frames_for_autosave()[0].delay_ms, 200);
+            assert!(p.undo());
+            assert_eq!(p.frames[0].delay_ms, 100);
+        });
+    }
+
+    #[test]
+    fn open_rechecks_recording_and_recovery_before_commit() {
+        let state = AppState::new(Settings::default());
+        let before = open_target(&state);
+        begin_open(&state, before, false).unwrap();
+        let blocked = || {
+            assert!(begin_open(&state, before, false).is_err());
+            assert!(start_editing(&state, before, open_frames(1), None, OpenKind::New).is_err());
+            assert!(state.project.lock().frames.is_empty());
+        };
+        let preparing = StartPermit::acquire(&state.preparing).unwrap();
+        blocked();
+        drop(preparing);
+        // 4×4 합성 화면만 쓰고 장치와 파일은 열지 않는다.
+        *state.recorder.lock() = Some(recorder::tests::start_static(true, None, Some(180)));
+        blocked();
+        let rec = state.recorder.lock().take().unwrap();
+        rec.stop();
+        for flag in [&state.finishing, &state.recovery_stop, &state.append_busy] {
+            flag.store(true, Ordering::SeqCst);
+            blocked();
+            flag.store(false, Ordering::SeqCst);
+        }
+        accept_recovery(&mut state.project.lock(), before.revision, open_frames(3), true).unwrap();
+        assert!(start_editing(&state, before, open_frames(1), None, OpenKind::New).is_err());
+        let p = state.project.lock();
+        assert!(p.dirty && p.frames_for_autosave().is_empty());
+        assert_eq!(p.frames[0].rgba()[0], 3);
+    }
+
+    #[test]
+    fn open_respects_saved_file_protection_and_collage_undo() {
+        let state = AppState::new(Settings::default());
+        let first = open_target(&state);
+        let opened = start_editing(&state, first, open_frames(1), None, OpenKind::Files(vec!["a".into()])).unwrap();
+        assert!(!opened.dirty && !opened.can_undo);
+        let saved = open_target(&state);
+        assert_eq!(begin_open(&state, saved, true).unwrap()[0].rgba()[0], 1);
+        state.project.lock().deleting_file("a");
+        assert!(start_editing(&state, saved, open_frames(2), None, OpenKind::Edit).is_err());
+        let target = open_target(&state);
+        let collage = start_editing(&state, target, open_frames(2), None, OpenKind::Edit).unwrap();
+        assert!(collage.dirty && collage.can_undo);
+        assert!(start_editing(&state, target, open_frames(3), None, OpenKind::New).is_err());
+        assert_eq!(state.project.lock().frames[0].rgba()[0], 2);
+        assert!(state.project.lock().undo());
+        assert_eq!(state.project.lock().frames[0].rgba()[0], 1);
+        let blank = start_editing(&state, open_target(&state), open_frames(4), None, OpenKind::New).unwrap();
+        assert!(blank.dirty && !blank.can_undo && !blank.can_redo);
+    }
 
     #[test]
     fn afterimage_preview_matches_the_selected_frames_and_filter_order() {

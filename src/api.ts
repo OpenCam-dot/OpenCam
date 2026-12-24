@@ -152,11 +152,16 @@ export interface RecoveryEntry {
   totalMs: number;
 }
 
-export interface ProjectView {
+/** 편집 창에서 교체해도 된다고 확인한 프레임 판과 저장 보호 상태. */
+export interface OpenTarget {
+  revision: number;
+  dirty: boolean;
+}
+
+export interface ProjectView extends OpenTarget {
   frames: FrameInfo[];
   canUndo: boolean;
   canRedo: boolean;
-  dirty: boolean;
   selection: number[] | null;
   message: string | null;
   /** 편집에 쓰는 메모리(바이트, 되돌리기·다시 실행 기록 포함) */
@@ -422,7 +427,7 @@ export const api = {
   recSpaceWarning: () => invoke<SpaceWarning | null>("rec_space_warning"),
   recSaveImage: () => invoke<string>("rec_save_image"),
   recSnapshotGlobalActive: () => invoke<boolean>("rec_snapshot_global_active"),
-  showRecorder: () => invoke<void>("show_recorder"),
+  showRecorder: (expected: OpenTarget) => invoke<number>("show_recorder", { expected }),
   quitApp: () => invoke<void>("quit_app"),
   recoveryList: () => invoke<RecoveryEntry[]>("recovery_list"),
   recoveryThumb: (id: string) => invoke<ArrayBuffer>("recovery_thumb", { id }),
@@ -467,9 +472,11 @@ export const api = {
   probeVideo: (path: string) => invoke<VideoInfo>("probe_video", { path }),
   /** 동영상의 한 장면 PNG (구간 고르기용) */
   videoFrame: (path: string, atMs: number) => invoke<ArrayBuffer>("video_frame", { path, atMs: Math.round(atMs) }),
-  importFiles: (paths: string[], stillMs: number, fit: Fit) => invoke<ProjectView>("import_files", { paths, stillMs, fit }),
-  importVideo: (path: string, startMs: number, endMs: number, fps: number, width: number, height: number) =>
+  importFiles: (expected: OpenTarget, paths: string[], stillMs: number, fit: Fit) =>
+    invoke<ProjectView>("import_files", { expected, paths, stillMs, fit }),
+  importVideo: (expected: OpenTarget, path: string, startMs: number, endMs: number, fps: number, width: number, height: number) =>
     invoke<ProjectView>("import_video", {
+      expected,
       path,
       startMs: Math.round(startMs),
       endMs: Math.round(endMs),
@@ -479,10 +486,10 @@ export const api = {
     }),
   /** 파일들을 편집 중인 프레임 맨 뒤에 붙인다 (주는 순서대로, 되돌리기 한 번). 못 읽은 파일은 skipped로. */
   appendFiles: (paths: string[]) => invoke<AppendResult>("append_files", { paths }),
-  newBlank: (width: number, height: number, fps: number, sec: number, color: Rgb, transparent: boolean) =>
-    invoke<ProjectView>("new_blank", { width, height, fps, sec, color, transparent }),
-  makeCollage: (paths: string[], useCurrent: boolean, backgroundImage: string | null, options: CollageOptions) =>
-    invoke<ProjectView>("make_collage", { paths, useCurrent, backgroundImage, options }),
+  newBlank: (expected: OpenTarget, width: number, height: number, fps: number, sec: number, color: Rgb, transparent: boolean) =>
+    invoke<ProjectView>("new_blank", { expected, width, height, fps, sec, color, transparent }),
+  makeCollage: (expected: OpenTarget, paths: string[], useCurrent: boolean, backgroundImage: string | null, options: CollageOptions) =>
+    invoke<ProjectView>("make_collage", { expected, paths, useCurrent, backgroundImage, options }),
   listFiles: (dir: string) => invoke<FileEntry[]>("list_files", { dir }),
   renameFile: (path: string, newName: string, version: string | null) =>
     invoke<string>("rename_file", { path, newName, version: version ?? "" }),
