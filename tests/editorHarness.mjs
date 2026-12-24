@@ -28,6 +28,7 @@ ${keyboard}
   return { load, openPaths, openSave, backToRecorder, fromRecorder, reportDirty, toolDirty, toolApplyRef,
     view, setView, mode, setModeRaw, dialog, setDialog, importReq, busy, busyText, toast, setSettings,
     syncDirty, setSaveUncertain, saveUncertain, cancelImport, exec, shortcut, modalStack, openNewDialog, closeDialog, making,
+    manageOpen: ${handler("onEdit", "ManageDialog")}, recentOpen: ${handler("onOpen", "RecentList")},
     video: ${handler("onImport", "VideoImportDialog")}, images: ${handler("onImport", "ImagesImportDialog")},
     newBlank: ${handler("onCreate")}, collage: ${handler("onMake")} };
 }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });

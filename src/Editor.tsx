@@ -150,7 +150,13 @@ export default function Editor() {
   const saveWorkingRef = useRef(false);
   const closingRef = useRef(false);
   const [busyText, setBusyText] = useState("처리 중…");
-  const [importReq, setImportReq] = useState<ImportRequest>(null);
+  const [importReq, setImportState] = useState<ImportRequest>(null);
+  // 이전 화면의 열기 단추나 이벤트도 옵션 창이 열리는 순간부터 같은 요청을 지킨다.
+  const importOptionsOpen = useRef(false);
+  const setImportReq = useCallback((request: ImportRequest) => {
+    importOptionsOpen.current = request !== null;
+    setImportState(request);
+  }, []);
   const [toast, setToast] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   // 저장본을 지우거나 덮어쓰는 동안에도 종료 요청에서 편집본을 보호한다.
@@ -217,7 +223,7 @@ export default function Editor() {
     setCurrent(0);
     setPlaying(false);
     setModeRaw(null);
-  }, []);
+  }, [setImportReq]);
 
   const load = useCallback(async () => {
     const id = ++openId.current;
@@ -239,7 +245,7 @@ export default function Editor() {
     } finally {
       if (id === openId.current) setBusy(blocksProjectChange(appendGuard.current));
     }
-  }, [resetTools, setBusy, showToast]);
+  }, [resetTools, setBusy, setImportReq, showToast]);
 
   useEffect(() => {
     api.getSettings().then((s) => {
@@ -475,7 +481,7 @@ export default function Editor() {
   const openPaths = useCallback(
     async (picked?: string[] | null) => {
       if (blockWhileAppending()) return;
-      if (busyRef.current || returningRef.current) return;
+      if (busyRef.current || returningRef.current || importOptionsOpen.current) return;
       const id = ++openId.current;
       let paths = picked;
       if (!paths) {
@@ -517,7 +523,7 @@ export default function Editor() {
         setImportReq({ id, expected, kind: "images", paths: decision.paths });
       }
     },
-    [exec, showToast, blockWhileAppending, discardToolChanges, returnToRecorderIfCancelled, setBusy],
+    [exec, showToast, blockWhileAppending, discardToolChanges, returnToRecorderIfCancelled, setBusy, setImportReq],
   );
 
   const cancelImport = () => {
@@ -553,7 +559,7 @@ export default function Editor() {
   // 녹화 틀의 열기 버튼
   useEffect(() => {
     const un = listen("open-files", () => {
-      if (blockWhileAppending()) return;
+      if (blockWhileAppending() || importOptionsOpen.current) return;
       fromRecorder.current = true;
       openPaths();
     });
@@ -883,7 +889,7 @@ export default function Editor() {
           <span>{dropHint === "append" ? "놓으면 맨 뒤에 추가" : "놓으면 열기"}</span>
         </div>
       )}
-      <header className="ed-top">
+      <header className="ed-top" inert={!!importReq}>
         <button className="rec" disabled={busy} onClick={backToRecorder} title="녹화 틀을 띄워 새로 녹화">
           <IconCircleDot size={18} />새 녹화
         </button>
@@ -941,7 +947,7 @@ export default function Editor() {
         </button>
       </header>
 
-      <div className={`ed-body ${showSide ? "" : "no-side"}`} inert={busy}>
+      <div className={`ed-body ${showSide ? "" : "no-side"}`} inert={busy || !!importReq}>
         <nav className="ed-rail">
           {RAIL.map(([id, Icon, label, key]) => (
             <button

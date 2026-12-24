@@ -2,9 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { harness } from "./editorHarness.mjs";
+import { open } from "./tsx.mjs";
 
 const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
 const panels = readFileSync(new URL("../src/dialogs.tsx", import.meta.url), "utf8");
+const imports = readFileSync(new URL("../src/ImportDialogs.tsx", import.meta.url), "utf8");
+const modal = open("dialogs.tsx");
+const ask = open("ask.tsx");
 
 test("네 명령 모두 작업 전에 상태를 기억하고 공통 검사를 거쳐야 편집을 시작한다", () => {
   for (const name of ["new_blank", "make_collage", "import_files", "import_video"]) {
@@ -157,6 +161,84 @@ test("파일 고르기 창의 부모는 이 명령을 부른 편집 창이다", 
 
 const project = (revision, dirty = false) => ({
   revision, frames: [{ id: revision, delayMs: 100 }], dirty, selection: [], message: null,
+});
+
+for (const [kind, path] of [["images", "a.jpg"], ["video", "a.mp4"]]) {
+  for (const [retry, finish] of [["파일 선택 취소", "불러오기"], ["버리기 취소", "취소"]]) {
+    test(`${path} 옵션을 띄운 뒤 다시 열기를 시도해도 ${finish}가 된다 (${retry})`, async () => {
+      const h = harness();
+      h.draw().setView(project(1, true));
+      const ed = h.draw();
+      h.picked.resolve(null);
+      await ed.openPaths();
+      assert.equal(h.draw().importReq, null);
+      h.answers.push(true, false);
+      h.probe.resolve({});
+      await ed.openPaths([path]);
+      const options = h.draw();
+      assert.equal(options.importReq.kind, kind);
+      let picks = 0;
+      h.api.pickOpenFiles = async () => { picks++; return null; };
+      options.shortcut.current({ target: { tagName: "BUTTON" }, ctrlKey: true, key: "o", preventDefault() {} });
+      // 앞 화면에 남은 열기 단추와 경로를 직접 넘기는 열기 모두 기존 창을 유지해야 한다.
+      if (retry === "파일 선택 취소") await ed.openPaths();
+      else await options.openPaths(["other.png"]);
+      assert.equal(h.draw().importReq, options.importReq);
+      h.files.resolve(project(2));
+      if (finish === "불러오기") await options[kind]();
+      else await options.cancelImport();
+      assert.equal(h.draw().importReq, null);
+      assert.deepEqual(h.draw().view, finish === "불러오기" ? project(2) : project(1, true));
+      assert.equal(picks, 0);
+      assert.equal(h.questions.length, 1);
+    });
+  }
+}
+
+test("파일 관리·시작 화면·최근 파일은 각 경로에서 열기 옵션을 다시 띄울 수 있다", async () => {
+  const h = harness();
+  h.draw().setDialog("manage");
+  h.draw().manageOpen("manage.jpg");
+  await Promise.resolve();
+  assert.equal(h.draw().dialog, null);
+  assert.deepEqual(h.draw().importReq.paths, ["manage.jpg"]);
+  await h.draw().cancelImport();
+  h.picked.resolve(["start.jpg"]);
+  await h.draw().openPaths();
+  assert.deepEqual(h.draw().importReq.paths, ["start.jpg"]);
+  await h.draw().cancelImport();
+  h.draw().recentOpen("recent.jpg");
+  await Promise.resolve();
+  assert.deepEqual(h.draw().importReq.paths, ["recent.jpg"]);
+});
+
+test("Esc로 버리기 확인만 취소하고, 다시 연 옵션은 Esc로 설정을 잃지 않고 취소 단추로 닫는다", async () => {
+  const h = harness(), answer = Promise.withResolvers();
+  h.draw().setView(project(1, true));
+  h.answers.push(answer.promise, true);
+  const first = h.draw().openPaths(["a.jpg"]);
+  await Promise.resolve();
+  const cancel = ask.run(ask.variable("cancel"), { cur: { kind: "confirm", resolve: answer.resolve }, done() {} });
+  const key = (onClose, cancelOnly) => modal.run(modal.variable("onKey"), {
+    id: { current: 1 }, modalStack: [{ id: 1 }], cancelOnly, onClose,
+  })({ key: "Escape" });
+  key(cancel, false);
+  await first;
+  assert.equal(h.draw().importReq, null);
+  h.picked.resolve(null);
+  h.probe.resolve({});
+  h.answers.push(true);
+  for (const [title, path] of [["이미지 열기", "a.jpg"], ["동영상 열기", "a.mp4"]]) {
+    await h.draw().openPaths([path]);
+    const options = h.draw();
+    await options.openPaths();
+    const props = imports.split(`title="${title}"`)[1].split("\n    >")[0];
+    key(options.cancelImport, /\bcancelOnly\b/.test(props));
+    assert.ok(h.draw().importReq);
+    await options.cancelImport();
+    assert.equal(h.draw().importReq, null);
+    assert.deepEqual(h.draw().view, project(1, true));
+  }
 });
 
 test("녹화 직후 저장은 새 프레임이 도착할 때까지 기다리고 이전 진행률도 무시한다", async () => {

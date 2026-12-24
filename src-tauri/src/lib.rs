@@ -829,24 +829,33 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
     app.exit(0);
 }
 
+/// 창을 띄우는 동안 잠금을 잡지 않는다. 그사이 작업이 바뀌면 편집본과 복구본을 그대로 둔다.
+fn switch_to_recorder(
+    state: &AppState,
+    expected: OpenTarget,
+    show: impl FnOnce() -> CmdResult<()>,
+    hide: impl FnOnce(),
+) -> CmdResult<u64> {
+    expected.check(&state.project.lock())?;
+    show()?;
+    let mut p = state.project.lock();
+    if let Err(e) = expected.check(&p) {
+        drop(p);
+        hide();
+        return Err(e);
+    }
+    state.recovery_stop.store(true, Ordering::SeqCst);
+    p.load(vec![]);
+    Ok(p.revision)
+}
+
 /// 편집 창을 닫고 녹화 틀로 돌아간다 (편집 중인 프레임은 버린다)
 #[tauri::command]
 fn show_recorder(app: AppHandle, state: State<AppState>, expected: OpenTarget) -> CmdResult<u64> {
     let r = recorder_window(&app)?;
-    // 창을 띄우는 동안 잠금을 잡지 않는다. 그사이 작업이 바뀌면 편집본과 복구본을 그대로 둔다.
-    expected.check(&state.project.lock())?;
-    r.show().map_err(err)?;
-    let revision = {
-        let mut p = state.project.lock();
-        if let Err(e) = expected.check(&p) {
-            drop(p);
-            let _ = r.hide();
-            return Err(e);
-        }
-        state.recovery_stop.store(true, Ordering::SeqCst);
-        p.load(vec![]);
-        p.revision
-    };
+    let revision = switch_to_recorder(&state, expected, || r.show().map_err(err), || {
+        let _ = r.hide();
+    })?;
     {
         let _io = state.recovery_io.lock();
         if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
@@ -2221,7 +2230,8 @@ impl OpenTarget {
 fn with_idle_project<T>(state: &AppState, expected: OpenTarget, f: impl FnOnce(&mut Project) -> T) -> CmdResult<T> {
     let recorder = state.recorder.lock();
     let preparing = state.preparing.lock();
-    if recorder.is_some() || *preparing != Preparation::Idle || state.finishing.load(Ordering::SeqCst) {
+    // 취소된 준비는 정리가 끝나기 전에도 녹화를 시작할 수 없으므로 열기를 허용한다.
+    if recorder.is_some() || *preparing == Preparation::Checking || state.finishing.load(Ordering::SeqCst) {
         return Err("녹화가 끝난 뒤 다시 열어 주세요".into());
     }
     let mut p = state.project.lock();
@@ -2786,6 +2796,11 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
     .map_err(err)?
 }
 
+/// 영역 선택 중에는 녹화 틀이 숨는다. 창을 바꾸는 도중 모두 숨었다면 새로 띄우지 않는다.
+fn instance_target<W>(get: impl Fn(&'static str) -> Option<W>, visible: impl Fn(&W) -> bool) -> Option<W> {
+    ["selector", "recorder", "main"].into_iter().find_map(|label| get(label).filter(&visible))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     opencam_media::run_if_worker();
@@ -2803,12 +2818,8 @@ pub fn run() {
     tauri::Builder::default()
         // 이미 켜져 있으면 새로 띄우지 않고 지금 보이는 창을 앞으로 가져온다 (가장 먼저 등록해야 한다)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let target = app
-                .get_webview_window("recorder")
-                .filter(|r| r.is_visible().unwrap_or(false))
-                .or_else(|| app.get_webview_window("main"));
+            let target = instance_target(|label| app.get_webview_window(label), |w| w.is_visible().unwrap_or(false));
             if let Some(w) = target {
-                let _ = w.show();
                 let _ = w.unminimize();
                 let _ = w.set_focus();
             }
@@ -2992,6 +3003,52 @@ mod tests {
     fn open_target(state: &AppState) -> OpenTarget {
         let p = state.project.lock();
         OpenTarget { revision: p.revision, dirty: p.dirty }
+    }
+
+    #[test]
+    fn switch_second_launch_only_focuses_a_visible_window() {
+        let target = |shown: &[&str]| instance_target(Some, |label| shown.contains(label));
+        assert_eq!(target(&["selector"]), Some("selector"));
+        assert_eq!(target(&["selector", "recorder"]), Some("selector"));
+        assert_eq!(target(&["recorder"]), Some("recorder"));
+        assert_eq!(target(&["main"]), Some("main"));
+        assert_eq!(target(&[]), None);
+    }
+
+    #[test]
+    fn switch_open_after_cancelling_preparation_does_not_wait_for_cleanup() {
+        let state = AppState::new(Settings::default());
+        let target = open_target(&state);
+        let _permit = StartPermit::acquire(&state.preparing).unwrap();
+        assert!(*state.preparing.lock() == Preparation::Checking);
+        assert!(begin_open(&state, target, false).is_err());
+        assert!(start_editing(&state, target, open_frames(1), None, OpenKind::New).is_err());
+        assert!(state.preparing.lock().cancel());
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        begin_open(&state, target, false).unwrap();
+        let opened = start_editing(&state, target, open_frames(2), None, OpenKind::New).unwrap();
+        assert!(opened.dirty);
+        assert_eq!(state.project.lock().frames[0].rgba()[0], 2);
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        assert!(StartPermit::acquire(&state.preparing).is_none());
+    }
+
+    #[test]
+    fn switch_to_recorder_rechecks_edits_after_showing_the_window() {
+        let state = AppState::new(Settings::default());
+        state.project.lock().load(open_frames(1));
+        let expected = open_target(&state);
+        let mut hidden = false;
+        let result = switch_to_recorder(&state, expected, || {
+            // 창을 띄우는 동안 다른 편집이 먼저 끝난다.
+            state.project.try_lock().unwrap().set_delay(&[0], 250);
+            Ok(())
+        }, || hidden = true);
+        assert!(result.is_err() && hidden);
+        assert!(!state.recovery_stop.load(Ordering::SeqCst));
+        let p = state.project.lock();
+        assert!(p.dirty && p.can_undo());
+        assert_eq!(p.frames_for_autosave()[0].delay_ms, 250);
     }
 
     #[test]
