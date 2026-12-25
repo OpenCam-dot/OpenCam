@@ -32,6 +32,8 @@ export function open(name) {
     }).outputText;
     return new Function(...Object.keys(scope), `${js}\nreturn value;`)(...Object.values(scope));
   };
+  /** onClick에서 call을 부르는 버튼 전체 */
+  const button = (call) => click(call).parent.parent.parent.parent.parent;
   /** 안에서 call을 부르는 버튼의 onClick */
   const click = (call) => {
     const [node, ...more] = find((n) => ts.isJsxAttribute(n) && code(n.name) === "onClick" &&
@@ -74,5 +76,5 @@ export function open(name) {
     draw.unmount = () => slots.forEach((slot) => slot.stop?.());
     return draw;
   };
-  return { variable, click, state, effect, component, run };
+  return { variable, button, click, state, effect, component, run };
 }

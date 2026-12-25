@@ -1561,10 +1561,10 @@ export default function Recorder() {
             <option value="settings">설정…</option>
           </select>
         </label>
-        <button className="rec-btn icon ghost" onClick={() => win.minimize()} title="최소화">
+        <button className="rec-btn icon ghost" disabled={recording} onClick={() => win.minimize()} title={recording ? "녹화 중에는 최소화할 수 없습니다" : "최소화"}>
           <IconMinus size={18} />
         </button>
-        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelStart(); void win.close(); }} title="닫기 (편집 창으로 돌아갑니다)">
+        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelStart(); void win.close(); }} title={recording ? "녹화 중에는 닫을 수 없습니다" : "닫기 (편집 창으로 돌아갑니다)"}>
           <IconX size={18} />
         </button>
         {/* 틀이 좁으면 툴바 가운데에 자리가 없어서, 알림은 녹화·일시정지 버튼 오른쪽을 덮어 띄운다. 누르면 닫힌다. */}

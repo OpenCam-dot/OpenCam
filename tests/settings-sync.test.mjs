@@ -1279,6 +1279,19 @@ test("입력한 FPS를 저장하는 동안 다른 창에서 소리를 바꾸면 
   assert.deepEqual(h.started.map((s) => [s.fps, s.expectedAudio]), [[47, false]]);
 });
 
+test("녹화 중에는 최소화와 닫기 단추를 누를 수 없고, 끝나면 다시 누를 수 있다", () => {
+  const recorder = open("Recorder.tsx");
+  const draw = (call, recording) => recorder.run(recorder.button(call), {
+    React, recording, win: { minimize() {}, close() {} }, cancelStart() {}, IconMinus: () => null, IconX: () => null,
+  }).props;
+  for (const [call, idle, busy] of [["win.minimize", /^최소화$/, /최소화할 수 없습니다/], ["win.close", /^닫기/, /닫을 수 없습니다/]])
+    for (const recording of [false, true, false]) {
+      const { disabled, title } = draw(call, recording);
+      assert.equal(disabled, recording);
+      assert.match(title, recording ? busy : idle);
+    }
+});
+
 test("설정을 못 읽은 화면은 좁은 툴바 자리에 오류와 다시 시도·닫기를 그린다", () => {
   const recorder = open("Recorder.tsx");
   const LoadPanel = recorder.run(recorder.variable("LoadPanel"), { React, TOOLBAR: 40, IconX: () => null });
