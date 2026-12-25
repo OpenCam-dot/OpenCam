@@ -141,6 +141,29 @@ fn capture_rect(app: &AppHandle) -> CmdResult<Rect> {
     Ok(Rect { x: pos.x + hole.x, y: pos.y + hole.y, ..hole })
 }
 
+/// 최소화한 녹화 틀을 원래 자리로 되살린다. 최소화한 동안에는 녹화할 자리를 알 수 없고 안내도 보이지 않는다.
+/// 녹화하려는 창의 초점은 빼앗지 않고, 숨겨 둔 틀은 띄우지 않는다.
+fn restore_recorder(app: &AppHandle) -> CmdResult<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    let w = recorder_window(app)?;
+    if w.is_visible().map_err(err)? && w.is_minimized().map_err(err)? {
+        let hwnd = HWND(w.hwnd().map_err(err)?.0);
+        // 반환값은 성공 여부가 아니라 앞서 보였는지다.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
+    Ok(())
+}
+
+/// 녹화 틀을 최소화하거나 되살릴 때의 움직임을 끈다. 틀이 녹화 영역 위를 지나가며 영상에 찍힌다.
+fn disable_transitions(w: &WebviewWindow) -> CmdResult<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    let hwnd = HWND(w.hwnd().map_err(err)?.0);
+    let on = 1i32; // Win32 BOOL
+    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const on).cast(), 4) }.map_err(err)
+}
+
 /// 창에 구멍을 뚫는다. 구멍 부분은 마우스 클릭도 아래 창으로 그대로 넘어간다.
 #[cfg(windows)]
 /// keep: 창에서 남길 부분(툴바, 틀). 비어 있으면 창 전체를 남긴다.
@@ -516,6 +539,8 @@ fn start_recording(
     timer_ms: Option<u64>,
     expected_audio: bool,
 ) -> CmdResult<()> {
+    // 준비하는 동안 최소화했을 수 있다. 되살리면 창 이동 알림이 녹화 잠금을 기다리므로 잠그기 전에 한다.
+    restore_recorder(app)?;
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     if slot.is_some() || *state.preparing.lock() != Preparation::Checking {
@@ -758,6 +783,8 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>, expected_audio: bool,
     }
     let s = state.settings.lock().clone();
     check_recording_audio(&s, expected_audio)?;
+    // 카운트다운 중에 최소화했을 수 있다.
+    restore_recorder(&app)?;
     let prepared = if s.rec_direct_save && s.mp4_gpu {
         // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
         let r = capture_rect(&app)?;
@@ -915,6 +942,8 @@ fn show_recorder(app: AppHandle, state: State<AppState>, expected: OpenTarget) -
     let revision = switch_to_recorder(&state, expected, || r.show().map_err(err), || {
         let _ = r.hide();
     })?;
+    // 최소화한 채 녹화를 끝냈으면 다시 띄워도 최소화된 그대로다.
+    let _ = restore_recorder(&app);
     {
         let _io = state.recovery_io.lock();
         if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
@@ -1116,6 +1145,8 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         if recording {
             request_finish(app);
         } else if visible && !state.finishing.load(Ordering::SeqCst) {
+            // 카운트다운이나 시작하지 못한 까닭이 최소화한 틀 안에만 뜨지 않게 한다.
+            let _ = restore_recorder(app);
             let _ = match state.press_record_key() {
                 // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
                 Preparation::Idle => app.emit("rec-start-request", ()),
@@ -3100,6 +3131,8 @@ pub fn run() {
             let on_top = h.state::<AppState>().settings.lock().always_on_top;
             if let Ok(r) = recorder_window(&h) {
                 let _ = r.set_always_on_top(on_top);
+                // 끄지 못해도 움직임이 잠깐 찍힐 뿐 녹화는 된다.
+                let _ = disable_transitions(&r);
             }
             let root = recovery::root();
             let notice = match recovery::adopt_leftover(&root) {
@@ -3122,8 +3155,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             let app = window.app_handle();
             match (window.label(), event) {
-                // 녹화 중에 틀을 옮기면 녹화 영역도 따라간다
-                ("recorder", tauri::WindowEvent::Moved(_)) => {
+                // 녹화 중에 틀을 옮기면 녹화 영역도 따라간다. 최소화하면 창이 화면 밖(-32000)으로 옮겨지므로 있던 자리를 계속 녹화한다.
+                ("recorder", tauri::WindowEvent::Moved(_)) if !window.is_minimized().unwrap_or(false) => {
                     let state = app.state::<AppState>();
                     if let Some(r) = state.recorder.lock().as_ref()
                         && let Ok(rect) = capture_rect(app)

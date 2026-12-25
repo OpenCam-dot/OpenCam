@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { onScreen, pullOnScreen } from "../src/areaGeometry.ts";
 import { createAreaQueue } from "../src/areaQueue.ts";
 import { createSettingsSync } from "../src/settingsSync.ts";
 import { open } from "./tsx.mjs";
@@ -112,7 +113,9 @@ function harness(replies = []) {
       loadRun: { current: 0 }, relayoutRun: { current: 0 }, holeJob: { current: Promise.resolve() },
       setLoadError(e) { h.loadError = e; }, setLayoutError(e) { h.layoutError = e; }, setLayout(v) { h.layout = v; },
       setLayoutLost(v) { h.lost = v; },
+      onScreen, pullOnScreen,
       win: {
+        isMinimized: async () => h.minimized ?? false,
         scaleFactor: async () => {
           h.layoutReads++;
           const scale = h.scale ?? 1, error = h.scaleError;
@@ -180,6 +183,7 @@ function harness(replies = []) {
       now("editSize")({ w, h: height });
     };
     h.typeFps = load.setFpsDraft;
+    h.setBottom = (v) => { load.bottomRef.current = v; };
     /** 지금 화면 값으로 Recorder의 함수를 만든다. */
     const now = (name, more) => recorder.run(recorder.variable(name), {
       ...load, layout: h.layout, fullMonitor: h.fullRef.current, sizeDraft: h.sizeDraft, fpsDraft: h.fpsDraft, ...more,
@@ -188,7 +192,7 @@ function harness(replies = []) {
     const areaTools = () => {
       const tools = { changeArea: now("changeArea"), disableFull: now("disableFull") };
       tools.setHoleSize = now("setHoleSize", tools);
-      for (const name of ["fitMonitor", "fitFullMonitor", "resetFrame", "fitRect"]) tools[name] = now(name, tools);
+      for (const name of ["fitRect", "resizeFrame", "fitMonitor", "fitFullMonitor", "resetFrame"]) tools[name] = now(name, tools);
       tools.fitWindow = now("fitWindow", tools);
       return tools;
     };
@@ -1098,10 +1102,13 @@ test("앱이 바꾼 크기의 늦은 알림, 같은 크기의 알림, 최소화�
     await tick();
     kept();
   }
-  // 최소화하면 크기가 0으로 온다. 되살린 뒤에도 툴바보다 좁은 틀이 그대로다.
-  drag(h, 0, 0);
+  // 최소화하면 작은 제목 표시줄 크기가 온다. 최소화한 동안에도, 되살린 뒤에도 툴바보다 좁은 틀이 그대로다.
+  h.minimized = true;
+  drag(h, 199, 34);
   await tick();
   kept();
+  assert.deepEqual(target(h), [320, 180]);
+  h.minimized = false;
   drag(h, 400, 230);
   await tick();
   kept();
@@ -1215,6 +1222,46 @@ test("배율이 다른 모니터에 저장한 위치도 저장한 크기와 자�
   await record(h);
   assert.deepEqual([shot(h), h.notices], [[[640, 360, 30]], []]);
   assert.deepEqual([h.x + h.rustHole.x, h.y + h.rustHole.y], [2000, 100]);
+});
+
+test("화면 끝에서 크기를 고르거나 입력하면 툴바까지 화면 안으로 옮겨 녹화한다", async () => {
+  const hole = (h) => [h.x + h.rustHole.x, h.y + h.rustHole.y, h.rustHole.w, h.rustHole.h];
+  // 오른쪽 아래 끝: 두 번째 모니터는 x 1920~4480, y 0~1440
+  for (const [x, y, bottom, expected] of [
+    [4000, 1300, false, [3840, 890]], [4000, 1300, true, [3840, 845]], [4000, 100, false, [3840, 145]],
+    [-300, 200, false, [0, 245]], [200, -500, false, [205, 45]],
+  ]) {
+    for (const choose of [(h) => h.pick("size:0"), (h) => h.typeSize("640", "550")]) {
+      const h = await areaFrame();
+      Object.assign(h, { x, y });
+      h.setBottom(bottom);
+      choose(h);
+      await record(h);
+      assert.deepEqual([hole(h), h.notices], [[...expected, 640, 550], []]);
+      assert.deepEqual(shot(h), [[640, 550, 30]]);
+    }
+  }
+  // 두 모니터에 걸쳐 다 보이는 영역은 옮기지 않는다.
+  const h = await areaFrame();
+  Object.assign(h, { x: 1600, y: 100 });
+  h.pick("size:0");
+  await record(h);
+  assert.deepEqual([hole(h), h.notices], [[1605, 145, 640, 550], []]);
+});
+
+test("모니터만 한 크기는 화면에 꼭 맞추고, 화면보다 크면 검게 녹화될 부분이 있다고 알린다", async () => {
+  const h = await areaFrame();
+  h.typeSize("1920", "1080");
+  await record(h);
+  assert.deepEqual([h.x + h.rustHole.x, h.y + h.rustHole.y, shot(h), h.notices], [0, 0, [[1920, 1080, 30]], []]);
+  // 툴바를 둘 자리가 없으면 녹화 영역 위에 띄우고 캡처에서 뺀다.
+  assert.equal(h.detached.current !== null, true);
+
+  const big = await areaFrame();
+  big.typeSize("5000", "1000");
+  await record(big);
+  assert.deepEqual(shot(big), [[5000, 1000, 30]]);
+  assert.match(big.notices.join(), /화면보다 큽니다/);
 });
 
 test("입력한 FPS를 저장하는 동안 다른 창에서 소리를 바꾸면 시작하지 않고 확인하게 한다", async () => {

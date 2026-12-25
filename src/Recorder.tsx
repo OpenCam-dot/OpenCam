@@ -28,6 +28,7 @@ import {
 } from "@tabler/icons-react";
 import { api, errText, CaptureWindow, RecStatus, Rect, Settings, SpaceWarning } from "./api";
 import { TIMER_PRESETS, recordingTime, remainingTime, timerFields, timerLabel, timerSeconds } from "./recorderTime";
+import { onScreen, pullOnScreen } from "./areaGeometry";
 import { createAreaQueue } from "./areaQueue";
 import { createSettingsSync } from "./settingsSync";
 import "./recorder.css";
@@ -373,10 +374,14 @@ export default function Recorder() {
       await sendHole(...args).catch(failed);
       finish(null);
     };
-    const [dpr, size] = await Promise.all([win.scaleFactor(), win.innerSize()]).catch(failed);
+    // 크기를 읽는 사이에 최소화하거나 되살릴 수 있어 앞뒤로 확인한다.
+    const [before, dpr, size, after] = await Promise.all([
+      win.isMinimized(), win.scaleFactor(), win.innerSize(), win.isMinimized(),
+    ]).catch(failed);
     if (run !== relayoutRun.current) return;
-    // 최소화한 창의 크기는 0이다. 사용자가 정한 크기가 아니므로 틀과 입력을 그대로 둔다. 되살리면 다시 알림이 온다.
-    if (!size.width || !size.height) return finish(lostRef.current ? "창이 최소화되어 있습니다" : null);
+    // 최소화한 창은 작은 제목 표시줄 크기(199×34 등)로 읽힌다. 사용자가 정한 크기가 아니므로 틀과 입력을 그대로 둔다.
+    // 되살리면 다시 알림이 온다.
+    if (before || after || !size.width || !size.height) return finish(lostRef.current ? "창이 최소화되어 있습니다" : null);
     const b = Math.round(BORDER * dpr);
     const t = Math.round(TOOLBAR * dpr);
     if (fullRef.current) {
@@ -527,7 +532,7 @@ export default function Recorder() {
     setFullMonitor(null);
   }, []);
 
-  // 아래 setHoleSize·fitMonitor·fitFullMonitor·resetFrame·fitRect는 changeArea 안에서만 부른다. 앞 차례가 바꾼 상태를
+  // 아래 setHoleSize·fitRect·resizeFrame·fitMonitor·fitFullMonitor·resetFrame은 changeArea 안에서만 부른다. 앞 차례가 바꾼 상태를
   // 봐야 하므로 화면에 그린 값(layout·bottom 등) 대신 창과 ref에서 읽는다. 고른 대로 정확히 맞췄으면 true를 돌려준다.
 
   /**
@@ -563,6 +568,103 @@ export default function Recorder() {
     },
     [syncLayout, disableFull],
   );
+
+  // 영역을 바꾼 뒤 "맞췄습니다" 같은 알림은 띄우지 않는다. 정확히 못 맞췄을 때 등 확인할 일만 알린다.
+  const fitRect = useCallback(async (r: Rect, activated = true): Promise<boolean> => {
+    before.current ??= { bottom: bottomRef.current };
+    // 지금 툴바가 화면 어디에 있는지 (자리가 없을 때 툴바만 그 자리에 남긴다)
+    const pos0 = await win.innerPosition();
+    const shown = layoutRef.current?.bar;
+    const bar0 = shown ? { x: pos0.x + shown.x, y: pos0.y + shown.y, w: shown.w } : null;
+    await disableFull();
+    // 먼저 대상 모니터로 이동하여 그 모니터의 배율을 얻는다.
+    await win.setPosition(new PhysicalPosition(r.x, r.y));
+    const dpr = await win.scaleFactor();
+    const b = Math.round(BORDER * dpr);
+    const t = Math.round(TOOLBAR * dpr);
+    const frameW = r.w + 2 * b;
+    const minTb = Math.round(MIN_TOOLBAR * dpr);
+    // 최대화한 창이나 화면 맨 위 영역은 툴바가 모니터 밖으로 나간다. 그러면 반대쪽에 붙인다.
+    const mons = await api.monitors();
+    const overlap = (m: Rect) =>
+      Math.max(0, Math.min(m.x + m.w, r.x + r.w) - Math.max(m.x, r.x)) *
+      Math.max(0, Math.min(m.y + m.h, r.y + r.h) - Math.max(m.y, r.y));
+    const mon = mons.reduce<Rect | null>((best, m) => (!best || overlap(m) > overlap(best) ? m : best), null);
+    const fitsTop = !mon || r.y - b - t >= mon.y;
+    const fitsBottom = !mon || r.y + r.h + b + t <= mon.y + mon.h;
+    const wasBottom = bottomRef.current;
+    let toolbarBottom = wasBottom;
+    if (wasBottom ? !fitsBottom : !fitsTop) {
+      if (wasBottom ? fitsTop : fitsBottom) {
+        toolbarBottom = !wasBottom;
+        // 툴바를 옮기지 못했으면 틀을 맞출 자리가 어긋나므로 그만둔다 (이유는 이미 알렸다)
+        if (!(await saveSettings({ recToolbarBottom: toolbarBottom }))) {
+          bottomRef.current = wasBottom;
+          throw "";
+        }
+        bottomRef.current = toolbarBottom;
+      } else if (mon) {
+        // 위아래 모두 자리가 없다(최대화한 창 등): 틀만 창에 맞추고 툴바는 있던 자리에 둔다.
+        const w = clampTo(bar0?.w ?? minTb, minTb, Math.min(mon.w, Math.round(FLOAT_BAR * dpr)));
+        const bx = clampTo(bar0?.x ?? mon.x + Math.round((mon.w - w) / 2), mon.x, mon.x + mon.w - w);
+        const by = clampTo(bar0?.y ?? mon.y, mon.y, mon.y + mon.h - t);
+        const bar = { x: bx, y: by, w, h: t };
+        const frame = { x: r.x - b, y: r.y - b, w: r.w + 2 * b, h: r.h + 2 * b };
+        const ux = Math.min(frame.x, bar.x), uy = Math.min(frame.y, bar.y);
+        const uw = Math.max(frame.x + frame.w, bar.x + bar.w) - ux;
+        const uh = Math.max(frame.y + frame.h, bar.y + bar.h) - uy;
+        const rel = (q: Rect) => ({ ...q, x: q.x - ux, y: q.y - uy });
+        detached.current = { hole: rel(r), frame: rel(frame), bar: rel(bar) };
+        frameOverride.current = null;
+        await win.setSize(new PhysicalSize(uw, uh));
+        await win.setPosition(new PhysicalPosition(ux, uy));
+        await syncLayout();
+        // 툴바가 녹화할 곳 위에 떠 있으면 같이 찍히지 않게 이 창을 캡처에서 뺀다
+        const onTop = overlaps(bar, r);
+        let excluded = true;
+        await api.setCaptureExcluded(onTop).catch(() => { excluded = false; });
+        const pos = await win.innerPosition();
+        const size = await win.innerSize();
+        if (pos.x !== ux || pos.y !== uy || size.width !== uw || size.height !== uh) return false;
+        if (onTop && !excluded) showNotice("툴바가 녹화 영역 위에 있어 같이 찍힐 수 있습니다. 툴바 자리를 비워 두세요.");
+        return true;
+      }
+    }
+    frameOverride.current = frameW < minTb ? frameW : null;
+    await win.setSize(new PhysicalSize(Math.max(frameW, minTb), r.h + t + 2 * b));
+    await win.setPosition(new PhysicalPosition(r.x - b, r.y - (toolbarBottom ? b : t + b)));
+    await syncLayout();
+    const size = await win.innerSize();
+    const pos = await win.innerPosition();
+    const scale = await win.scaleFactor();
+    const actualB = Math.round(BORDER * scale);
+    const actualT = Math.round(TOOLBAR * scale);
+    const actualW = Math.min(size.width, frameOverride.current ?? size.width) - 2 * actualB;
+    const actualH = size.height - actualT - 2 * actualB;
+    if (pos.x + actualB !== r.x || pos.y + (toolbarBottom ? actualB : actualT + actualB) !== r.y || actualW !== r.w || actualH !== r.h)
+      return false;
+    if (!activated) showNotice("창에 맞췄지만 앞으로 가져오지 못했습니다. 가린 창이 없는지 확인하세요.");
+    return true;
+  }, [saveSettings, syncLayout, showNotice, disableFull]);
+
+  /**
+   * 고른 해상도로 바꾼다. 지금 자리에서 화면 밖으로 나가면 드래그로 고른 영역처럼 화면 안에 맞춘다.
+   * 모니터보다 커서 다 들어가지 않으면 바깥이 검게 녹화된다고 알린다.
+   */
+  const resizeFrame = useCallback(async (w: number, h: number): Promise<boolean> => {
+    const [mons, pos, dpr] = await Promise.all([api.monitors(), win.innerPosition(), win.scaleFactor()]);
+    const full = fullRef.current;
+    const b = Math.round(BORDER * dpr);
+    const bar = Math.round(TOOLBAR * dpr) + b;
+    const [above, below] = bottomRef.current ? [0, bar] : [bar, 0];
+    const now = full
+      ? { x: full.x + Math.floor((full.w - w) / 2), y: full.y + Math.floor((full.h - h) / 2), w, h }
+      : { x: pos.x + b, y: pos.y + (above || b), w, h };
+    const to = pullOnScreen(now, mons, above, below);
+    const exact = to === now ? await setHoleSize(w, h) : await fitRect(to);
+    if (exact && !onScreen(to, mons)) showNotice("고른 크기가 화면보다 큽니다. 화면 밖으로 나간 부분은 검게 녹화됩니다");
+    return exact;
+  }, [setHoleSize, fitRect, showNotice]);
 
   const cancelCountdown = useCallback(() => {
     if (countdownTimer.current !== null) {
@@ -631,8 +733,8 @@ export default function Recorder() {
 
   /** 입력한 해상도를 틀에 적용한다. 새 영역까지 반영했으면 true. 아니면 까닭을 알리고 false. */
   const applySize = useCallback(
-    (w: number, h: number) => changeArea(() => setHoleSize(w, h), true),
-    [changeArea, setHoleSize],
+    (w: number, h: number) => changeArea(() => resizeFrame(w, h), true),
+    [changeArea, resizeFrame],
   );
 
   /**
@@ -876,84 +978,6 @@ export default function Recorder() {
     }
   }, [recording, showNotice]);
 
-  // 영역을 바꾼 뒤 "맞췄습니다" 같은 알림은 띄우지 않는다. 정확히 못 맞췄을 때 등 확인할 일만 알린다.
-  const fitRect = useCallback(async (r: Rect, activated = true): Promise<boolean> => {
-    before.current ??= { bottom: bottomRef.current };
-    // 지금 툴바가 화면 어디에 있는지 (자리가 없을 때 툴바만 그 자리에 남긴다)
-    const pos0 = await win.innerPosition();
-    const shown = layoutRef.current?.bar;
-    const bar0 = shown ? { x: pos0.x + shown.x, y: pos0.y + shown.y, w: shown.w } : null;
-    await disableFull();
-    // 먼저 대상 모니터로 이동하여 그 모니터의 배율을 얻는다.
-    await win.setPosition(new PhysicalPosition(r.x, r.y));
-    const dpr = await win.scaleFactor();
-    const b = Math.round(BORDER * dpr);
-    const t = Math.round(TOOLBAR * dpr);
-    const frameW = r.w + 2 * b;
-    const minTb = Math.round(MIN_TOOLBAR * dpr);
-    // 최대화한 창이나 화면 맨 위 영역은 툴바가 모니터 밖으로 나간다. 그러면 반대쪽에 붙인다.
-    const mons = await api.monitors();
-    const overlap = (m: Rect) =>
-      Math.max(0, Math.min(m.x + m.w, r.x + r.w) - Math.max(m.x, r.x)) *
-      Math.max(0, Math.min(m.y + m.h, r.y + r.h) - Math.max(m.y, r.y));
-    const mon = mons.reduce<Rect | null>((best, m) => (!best || overlap(m) > overlap(best) ? m : best), null);
-    const fitsTop = !mon || r.y - b - t >= mon.y;
-    const fitsBottom = !mon || r.y + r.h + b + t <= mon.y + mon.h;
-    const wasBottom = bottomRef.current;
-    let toolbarBottom = wasBottom;
-    if (wasBottom ? !fitsBottom : !fitsTop) {
-      if (wasBottom ? fitsTop : fitsBottom) {
-        toolbarBottom = !wasBottom;
-        // 툴바를 옮기지 못했으면 틀을 맞출 자리가 어긋나므로 그만둔다 (이유는 이미 알렸다)
-        if (!(await saveSettings({ recToolbarBottom: toolbarBottom }))) {
-          bottomRef.current = wasBottom;
-          throw "";
-        }
-        bottomRef.current = toolbarBottom;
-      } else if (mon) {
-        // 위아래 모두 자리가 없다(최대화한 창 등): 틀만 창에 맞추고 툴바는 있던 자리에 둔다.
-        const w = clampTo(bar0?.w ?? minTb, minTb, Math.min(mon.w, Math.round(FLOAT_BAR * dpr)));
-        const bx = clampTo(bar0?.x ?? mon.x + Math.round((mon.w - w) / 2), mon.x, mon.x + mon.w - w);
-        const by = clampTo(bar0?.y ?? mon.y, mon.y, mon.y + mon.h - t);
-        const bar = { x: bx, y: by, w, h: t };
-        const frame = { x: r.x - b, y: r.y - b, w: r.w + 2 * b, h: r.h + 2 * b };
-        const ux = Math.min(frame.x, bar.x), uy = Math.min(frame.y, bar.y);
-        const uw = Math.max(frame.x + frame.w, bar.x + bar.w) - ux;
-        const uh = Math.max(frame.y + frame.h, bar.y + bar.h) - uy;
-        const rel = (q: Rect) => ({ ...q, x: q.x - ux, y: q.y - uy });
-        detached.current = { hole: rel(r), frame: rel(frame), bar: rel(bar) };
-        frameOverride.current = null;
-        await win.setSize(new PhysicalSize(uw, uh));
-        await win.setPosition(new PhysicalPosition(ux, uy));
-        await syncLayout();
-        // 툴바가 녹화할 곳 위에 떠 있으면 같이 찍히지 않게 이 창을 캡처에서 뺀다
-        const onTop = overlaps(bar, r);
-        let excluded = true;
-        await api.setCaptureExcluded(onTop).catch(() => { excluded = false; });
-        const pos = await win.innerPosition();
-        const size = await win.innerSize();
-        if (pos.x !== ux || pos.y !== uy || size.width !== uw || size.height !== uh) return false;
-        if (onTop && !excluded) showNotice("툴바가 녹화 영역 위에 있어 같이 찍힐 수 있습니다. 툴바 자리를 비워 두세요.");
-        return true;
-      }
-    }
-    frameOverride.current = frameW < minTb ? frameW : null;
-    await win.setSize(new PhysicalSize(Math.max(frameW, minTb), r.h + t + 2 * b));
-    await win.setPosition(new PhysicalPosition(r.x - b, r.y - (toolbarBottom ? b : t + b)));
-    await syncLayout();
-    const size = await win.innerSize();
-    const pos = await win.innerPosition();
-    const scale = await win.scaleFactor();
-    const actualB = Math.round(BORDER * scale);
-    const actualT = Math.round(TOOLBAR * scale);
-    const actualW = Math.min(size.width, frameOverride.current ?? size.width) - 2 * actualB;
-    const actualH = size.height - actualT - 2 * actualB;
-    if (pos.x + actualB !== r.x || pos.y + (toolbarBottom ? actualB : actualT + actualB) !== r.y || actualW !== r.w || actualH !== r.h)
-      return false;
-    if (!activated) showNotice("창에 맞췄지만 앞으로 가져오지 못했습니다. 가린 창이 없는지 확인하세요.");
-    return true;
-  }, [saveSettings, syncLayout, showNotice, disableFull]);
-
   const fitWindow = useCallback((target: CaptureWindow) => changeArea(async () => {
     const { rect, activated } = await api.captureWindowBounds(target.id, target.pid);
     return fitRect(rect, activated);
@@ -1166,7 +1190,7 @@ export default function Recorder() {
           saveSettings({ sizePresets: settings.sizePresets.filter((_, i) => i !== presetValue) });
         } else if (v.startsWith("size:")) {
           const [w, h] = settings.sizePresets[Number(v.slice(5))];
-          void changeArea(() => setHoleSize(w, h));
+          void changeArea(() => resizeFrame(w, h));
         }
       }}
     >
