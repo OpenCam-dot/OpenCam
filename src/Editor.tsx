@@ -194,9 +194,14 @@ export default function Editor() {
   const expected = { revision: view.revision, dirty: view.dirty || saveUncertain };
   const askDiscard = (frames.length > 0 || view.canUndo) && expected.dirty && !settings?.doNotAskDiscardRecording;
   // 파일 선택이 끝난 뒤에는 열기를 누른 시점의 값으로 판단하지 않는다.
-  const latest = useRef({ expected, askDiscard, empty: frames.length === 0 });
+  // untouched: 녹화 틀로 돌아가도 잃을 것이 없다. 비운 타임라인은 Ctrl+Z나 붙여넣기로 되살릴 수 있어 빈 것과 다르다.
+  const state = {
+    expected, askDiscard, empty: frames.length === 0,
+    untouched: frames.length === 0 && !view.canUndo && !view.canRedo && !expected.dirty,
+  };
+  const latest = useRef(state);
   useLayoutEffect(() => {
-    latest.current = { expected, askDiscard, empty: frames.length === 0 };
+    latest.current = state;
     if (dialog || mode || making || importReq || menu || busy) allowRecordedSave.current = false;
   });
   const cur = frames[Math.min(current, frames.length - 1)];
@@ -419,9 +424,12 @@ export default function Editor() {
     }
   }, [resetTools, setBusy, showToast]);
 
-  /** 녹화 틀에서 넘어왔다가 아무것도 불러오지 않고 끝냈으면 녹화 틀로 돌아간다 */
+  /**
+   * 녹화 틀에서 넘어왔다가 아무것도 불러오지 않고 끝냈으면 녹화 틀로 돌아간다.
+   * 녹화 틀의 요청이 삭제와 겹쳤을 수 있으므로, 되살릴 작업이 남아 있으면 묻지 않고 버리지 않게 편집 창에 머문다.
+   */
   const returnToRecorderIfCancelled = useCallback(() => {
-    if (blockWhileAppending() || !fromRecorder.current || !latest.current.empty) return;
+    if (blockWhileAppending() || !fromRecorder.current || !latest.current.untouched) return;
     return showRecorder(latest.current.expected);
   }, [blockWhileAppending, showRecorder]);
 
@@ -502,7 +510,7 @@ export default function Editor() {
       closingRef.current = true;
       try {
         const id = openId.current;
-        const returning = fromRecorder.current && latest.current.empty;
+        const returning = fromRecorder.current && latest.current.untouched;
         if (busyRef.current || blocksProjectChange(appendGuard.current) || saveWorkingRef.current) {
           const ok = returning
             ? await confirmAsk("진행 중인 작업이 있습니다. 불러오기를 취소하고 녹화 틀로 돌아갈까요?", "돌아가기")
@@ -1015,9 +1023,8 @@ export default function Editor() {
     settings?.thumbSize === "small" || settings?.thumbSize === "large" ? settings.thumbSize : "medium";
   const changeThumbSize = (sz: Settings["thumbSize"]) => {
     if (!settings || settings.thumbSize === sz) return;
-    const next = { ...settings, thumbSize: sz };
-    setSettings(next);
-    api.setSettings(next).catch((e) => showToast(errText(e)));
+    setSettings({ ...settings, thumbSize: sz });
+    api.updateSettings({ thumbSize: sz }).catch((e) => showToast(errText(e)));
   };
   const frameCtx = useMemo(() => ({ current, total: frames.length, sel }), [current, frames.length, sel]);
   const timelineCtx = useMemo<TimelineCtx>(

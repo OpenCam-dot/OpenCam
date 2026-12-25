@@ -78,8 +78,49 @@ const clampTo = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(Mat
 
 const win = getCurrentWindow();
 
+/** 취소한 준비를 정리하는 동안 다시 녹화를 눌렀을 때의 안내 (lib.rs의 START_CLEANUP과 같게) */
+const CANCELING = "앞선 녹화 준비를 정리하는 중이라 시작하지 않았습니다. 잠시 뒤 다시 눌러 주세요";
+
+/**
+ * 설정이나 배치를 아직 읽지 못했을 때의 툴바. 창 가운데는 뚫려 있고 틀 둘레는 투명하므로,
+ * 어떤 배치에서도 잘리지 않는 툴바 자리에만 그린다.
+ */
+const LoadPanel = ({ layout, what, error, onRetry, onClose }: {
+  layout: Layout | null;
+  what: string;
+  /** null이면 읽는 중 */
+  error: string | null;
+  onRetry: () => void;
+  onClose: () => void;
+}) => {
+  const css = (v: number) => v / (layout?.dpr ?? 1);
+  const style = layout
+    ? { left: css(layout.bar.x), top: css(layout.bar.y), width: css(layout.bar.w), height: css(layout.t) }
+    : { left: 0, top: 0, width: "100%", height: TOOLBAR };
+  const message = error === null ? `${what}을 불러오는 중입니다…` : `${what}을 불러오지 못했습니다. ${error}`;
+  return (
+    <div className="rec idle">
+      <div className="rec-toolbar float" style={style} data-tauri-drag-region="">
+        <span className={`rec-load ${error === null ? "" : "failed"}`} role={error === null ? "status" : "alert"} title={message}>
+          {message}
+        </span>
+        {error !== null && (
+          <button className="rec-btn" onClick={onRetry} title="다시 불러옵니다. 녹화는 시작하지 않습니다">다시 시도</button>
+        )}
+        <button className="rec-btn icon ghost close" onClick={onClose} title="닫기 (편집 창으로 돌아갑니다)">
+          <IconX size={18} />
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export default function Recorder() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  // 설정이나 배치를 읽지 못한 까닭. 녹화 틀을 그리기 전에만 보여 준다.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loaded = useRef(false);
+  loaded.current = settings !== null;
   const [layout, setLayout] = useState<Layout | null>(null);
   const [status, setStatus] = useState<RecStatus | null>(null);
   const [fullMonitor, setFullMonitor] = useState<Rect | null>(null);
@@ -104,6 +145,9 @@ export default function Recorder() {
   const hover = useRef(false);
   const [preparing, setPreparing] = useState(false);
   const startPending = useRef<symbol | null>(null);
+  // Rust에 보낸 시작 요청의 답을 기다리는 중인가. 취소해도 장치 정리가 끝나야 답이 온다.
+  const starting = useRef(false);
+  const [canceling, setCanceling] = useState(false);
   const [timerSec, setTimerSec] = useState<number | null>(null);
   const [timerDraft, setTimerDraft] = useState<ReturnType<typeof timerFields> | null>(null);
   const selectedSec = timerDraft ? timerSeconds(timerDraft) : timerSec;
@@ -125,7 +169,7 @@ export default function Recorder() {
   // 알림·입력칸·창 고르기가 떠 있으면 전체 화면에서도 툴바를 내려 둔다
   // 카운트다운 중에도 툴바를 띄워 둔다 (남은 초는 녹화 단추에만 보인다)
   const choosingAreaOrFps = sizeDraft !== null || fpsDraft !== null || windowChoices !== null;
-  const pinned = notice !== null || spaceMessage !== null || choosingAreaOrFps || timerDraft !== null || countdown !== null || preparing;
+  const pinned = notice !== null || spaceMessage !== null || choosingAreaOrFps || timerDraft !== null || countdown !== null || preparing || canceling || !settings;
   const barVisible = !fullMonitor || barOpen || pinned;
 
   const showNotice = useCallback((m: string) => {
@@ -136,8 +180,14 @@ export default function Recorder() {
 
   const [settingsSync] = useState(() => createSettingsSync<Settings>({
     load: api.getSettings,
-    store: api.setSettings,
+    store: api.updateSettings,
     show: setSettings,
+    // 실패한 녹음 켜기는 함께 켠 MP4까지 다시 보내지 않는다. 그사이 다른 창에서 끈 소리가 FPS만 바꿔도 되살아난다.
+    retry: (failed) => {
+      if (!failed.recDirectSaveAudio) return failed;
+      const { recDirectSave: _mp4, recDirectSaveAudio: _sound, ...rest } = failed;
+      return rest;
+    },
     fail: (e, applied) => {
       if (applied) return showNotice(errText(e));
       // 끄려던 소리가 그대로 녹음되지 않게 카운트다운도 멈춘다
@@ -150,6 +200,15 @@ export default function Recorder() {
     },
   }));
   const saveSettings = settingsSync.save;
+
+  /** 설정을 읽는다. 처음부터 읽지 못하면 틀이 없어 알림을 띄울 수 없으므로 LoadPanel에 까닭을 보여 준다. */
+  const loadSettings = useCallback(() => {
+    setLoadError(null);
+    void settingsSync.refresh().catch((e) => {
+      setLoadError(errText(e));
+      if (loaded.current) showNotice(errText(e));
+    });
+  }, [settingsSync, showNotice]);
 
   // 녹화 전에는 선택한 폴더를, 녹화 중에는 실제 녹화 파일이 있는 드라이브를 확인한다.
   useEffect(() => {
@@ -242,8 +301,7 @@ export default function Recorder() {
   }, [bottom, fullMonitor, barVisible]);
 
   useEffect(() => {
-    const refresh = () => void settingsSync.refresh().catch((e) => showNotice(errText(e)));
-    refresh();
+    loadSettings();
     api.getFullCapture().then(setFullMonitor);
     // 처음 요청한 상태가 늦게 도착해서 더 최근 녹화 알림을 덮지 않게 한다.
     let updated = false;
@@ -258,16 +316,22 @@ export default function Recorder() {
       listen<string>("notice", (e) => {
         void win.isVisible().then((v) => v && showNotice(e.payload));
       }),
-      listen("settings-changed", refresh),
+      listen("settings-changed", loadSettings),
     ];
     return () => {
       updated = true;
       un.forEach((p) => p.then((f) => f()));
     };
-  }, [showNotice, settingsSync]);
+  }, [showNotice, loadSettings]);
+
+  /** 녹화 틀을 그리지 못했을 때 다시 읽는다. 성공해도 녹화는 시작하지 않는다. */
+  const retryLoad = useCallback(() => {
+    loadSettings();
+    void relayout().catch((e) => setLoadError(errText(e)));
+  }, [loadSettings, relayout]);
 
   useEffect(() => {
-    relayout();
+    void relayout().catch((e) => setLoadError(errText(e)));
     const un = [win.onResized(() => relayout()), win.onScaleChanged(() => relayout())];
     return () => un.forEach((p) => p.then((f) => f()));
   }, [relayout]);
@@ -382,6 +446,8 @@ export default function Recorder() {
     cancelCountdown();
     startPending.current = null;
     setPreparing(false);
+    // 이미 Rust로 넘어간 준비는 정리가 끝날 때까지 취소 중으로 보인다. 창을 닫았다 다시 열어도 같다.
+    if (starting.current) setCanceling(true);
   }, [cancelCountdown]);
 
   useEffect(() => {
@@ -407,7 +473,7 @@ export default function Recorder() {
   }, [timerDraft, invalidTimer, selectedSec]);
 
   const beginRecord = useCallback(async () => {
-    if (startPending.current || !settings) return;
+    if (startPending.current || starting.current || !settings) return;
     const expectedAudio = settings.recDirectSave && settings.recDirectSaveAudio;
     const request = Symbol();
     startPending.current = request;
@@ -420,7 +486,13 @@ export default function Recorder() {
         showNotice("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요");
         return;
       }
-      await api.recStart(selectedSec, expectedAudio, epoch);
+      starting.current = true;
+      try {
+        await api.recStart(selectedSec, expectedAudio, epoch);
+      } finally {
+        starting.current = false;
+        setCanceling(false);
+      }
     } catch (e) {
       if (startPending.current === request) showNotice(errText(e));
     } finally {
@@ -441,13 +513,19 @@ export default function Recorder() {
       }
       return;
     }
+    if (starting.current) return showNotice(CANCELING);
     if (countdownTimer.current !== null) {
       cancelCountdown();
       return;
     }
+    // 설정을 모르면 소리를 넣을지 알 수 없다. 다시 읽기만 하고, 녹화는 화면이 나온 뒤 새로 눌러야 시작한다.
+    if (!settings || !layout) {
+      if (loadError !== null) retryLoad();
+      return;
+    }
     if (invalidTimer) return;
     applyTimer();
-    const sec = Math.max(0, Math.min(5, settings?.recCountdownSec ?? 0));
+    const sec = Math.max(0, Math.min(5, settings.recCountdownSec ?? 0));
     if (sec <= 0) {
       await beginRecord();
       return;
@@ -464,7 +542,7 @@ export default function Recorder() {
         setCountdown(left);
       }
     }, 1000);
-  }, [recording, invalidTimer, applyTimer, settings?.recCountdownSec, cancelCountdown, cancelStart, beginRecord, showNotice]);
+  }, [recording, invalidTimer, applyTimer, settings, layout, loadError, retryLoad, cancelCountdown, cancelStart, beginRecord, showNotice]);
   toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
@@ -749,7 +827,19 @@ export default function Recorder() {
     await emitTo("main", "open-settings");
   };
 
-  if (!layout || !settings) return null;
+  if (!layout || !settings)
+    return (
+      <LoadPanel
+        layout={layout}
+        what={settings ? "녹화 틀" : "설정"}
+        error={loadError}
+        onRetry={retryLoad}
+        onClose={() => {
+          cancelStart();
+          void win.close().catch((e) => setLoadError(errText(e)));
+        }}
+      />
+    );
   const { dpr, hole, t, b, mode } = layout;
   const css = (v: number) => v / dpr;
   const frameStyle = layout.frame
@@ -790,7 +880,9 @@ export default function Recorder() {
   const elapsed = status?.elapsedMs ?? 0;
   const duration = timerLabel(recording ? (timerMs === null ? null : timerMs / 1000) : selectedSec);
   const timerTitle = invalidTimer ? "1초 이상 입력해 주세요. 분과 초는 각각 59까지입니다." : `녹화 타이머 · ${duration} (이번 녹화만)`;
-  const setDirect = (on: boolean) => saveSettings({ recDirectSave: on, recDirectSaveAudio: on && soundOn });
+  // MP4를 켤 때는 소리 값을 보내지 않는다. 다른 창이 바꾼 소리를 아직 못 읽은 화면 값으로 덮지 않는다.
+  const setDirect = (on: boolean) =>
+    saveSettings(on ? { recDirectSave: true } : { recDirectSave: false, recDirectSaveAudio: false });
   const setSound = (on: boolean) =>
     saveSettings(on ? { recDirectSave: true, recDirectSaveAudio: true } : { recDirectSaveAudio: false });
   const setCursor = (on: boolean) => saveSettings({ captureCursor: on });
@@ -970,14 +1062,16 @@ export default function Recorder() {
         )}
         <button
           className={`rec-btn record ${recording ? "on" : ""}`}
-          disabled={!recording && !preparing && invalidTimer}
+          disabled={!recording && !preparing && !canceling && invalidTimer}
+          aria-busy={canceling && !recording}
           onClick={toggleRecord}
-          title={`${recording ? "정지" : preparing ? "녹화 준비 취소" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord}) · ${timerTitle}${warning ? " · " + warning.message : ""}`}
+          title={`${recording ? "정지" : preparing ? "녹화 준비 취소" : canceling ? "녹화 준비를 취소하는 중" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord}) · ${timerTitle}${warning ? " · " + warning.message : ""}`}
         >
           {warning ? <IconAlertTriangleFilled size={16} color="#fde68a" aria-label={warning.message} /> :
-            recording || preparing || countdown !== null ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
-          {recording ? "정지" : preparing ? "준비 취소" : countdown !== null ? `${countdown}초…` : "녹화"}
-          {withHotkey && countdown === null && <small>{settings.hotkeyRecord}</small>}
+            recording || preparing || countdown !== null ? <IconPlayerStopFilled size={14} /> :
+              canceling ? <IconClock size={14} /> : <span className="dot" />}
+          {recording ? "정지" : preparing ? "준비 취소" : canceling ? "취소 중…" : countdown !== null ? `${countdown}초…` : "녹화"}
+          {withHotkey && countdown === null && (recording || !canceling) && <small>{settings.hotkeyRecord}</small>}
         </button>
         <button
           ref={pauseBtn}

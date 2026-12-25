@@ -419,11 +419,29 @@ impl AppState {
         preparing.cancel();
     }
 
-    fn begin_start(&self, epoch: u32) -> Option<StartPermit<'_>> {
-        let permit = StartPermit::acquire(&self.preparing)?;
-        (epoch == self.start_epoch.load(Ordering::SeqCst)).then_some(permit)
+    /// 이미 취소된 요청이면 None. 앞선 준비를 아직 정리하는 중이면 조용히 넘기지 않고 까닭을 돌려준다.
+    fn begin_start(&self, epoch: u32) -> CmdResult<Option<StartPermit<'_>>> {
+        let current = || epoch == self.start_epoch.load(Ordering::SeqCst);
+        match StartPermit::acquire(&self.preparing) {
+            Some(permit) => Ok(current().then_some(permit)),
+            None if current() => Err(START_CLEANUP.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// 녹화 단축키를 누른 순간의 준비 상태를 돌려준다. 준비 중이었으면 취소한다.
+    fn press_record_key(&self) -> Preparation {
+        let mut phase = self.preparing.lock();
+        let before = std::mem::take(&mut *phase);
+        if before != Preparation::Idle {
+            *phase = Preparation::Cancelled;
+        }
+        before
     }
 }
+
+/// 취소한 준비가 장치를 정리하는 동안 다시 시작하려 할 때의 안내 (Recorder.tsx의 CANCELING과 같게)
+const START_CLEANUP: &str = "앞선 녹화 준비를 정리하는 중이라 시작하지 않았습니다. 잠시 뒤 다시 눌러 주세요";
 
 struct StartPermit<'a>(&'a Mutex<Preparation>);
 
@@ -732,7 +750,7 @@ fn rec_start_epoch(state: State<AppState>) -> u32 {
 async fn rec_start(app: AppHandle, timer_sec: Option<u32>, expected_audio: bool, epoch: u32) -> CmdResult<()> {
     let timer_ms = recorder::timer_ms(timer_sec).map_err(err)?;
     let state = app.state::<AppState>();
-    let Some(_preparing) = state.begin_start(epoch) else { return Ok(()) };
+    let Some(_preparing) = state.begin_start(epoch)? else { return Ok(()) };
     if state.recorder.lock().is_some() || state.finishing.load(Ordering::SeqCst)
         || !recorder_window(&app)?.is_visible().map_err(err)?
     {
@@ -923,14 +941,37 @@ fn auto_edit_memory_mb() -> u32 {
     edit_memory::automatic_mb()
 }
 
+/// 화면에서 바꾼 항목만 담은 설정
+type SettingsPatch = serde_json::Map<String, serde_json::Value>;
+
+fn merge_settings(current: &Settings, patch: SettingsPatch) -> CmdResult<Settings> {
+    let mut merged = serde_json::to_value(current).map_err(err)?;
+    for (key, value) in patch {
+        // 이름이 틀린 항목을 조용히 버리면 저장된 것으로 보인다.
+        let slot = merged.get_mut(&key).ok_or_else(|| format!("알 수 없는 설정입니다: {key}"))?;
+        *slot = value;
+    }
+    serde_json::from_value(merged).map_err(err)
+}
+
 fn commit_settings(
     current: &Mutex<Settings>,
-    mut next: Settings,
+    next: Settings,
     save: impl FnOnce(&Settings) -> anyhow::Result<()>,
 ) -> CmdResult<()> {
+    change_settings(current, |_| Ok(next), save)
+}
+
+/// 지금 설정을 읽고 바꿔 저장할 때까지 잠금을 놓지 않는다. 그사이 다른 창이 바꾼 값을 되돌리지 않는다.
+fn change_settings(
+    current: &Mutex<Settings>,
+    change: impl FnOnce(&Settings) -> CmdResult<Settings>,
+    save: impl FnOnce(&Settings) -> anyhow::Result<()>,
+) -> CmdResult<()> {
+    let mut guard = current.lock();
+    let mut next = change(&guard)?;
     // 나중에 MP4 저장만 켰는데 소리까지 들어가는 일이 없도록 한다.
     next.rec_direct_save_audio &= next.rec_direct_save;
-    let mut guard = current.lock();
     // 목록은 저장·열기 때만 바꾼다. 가져온 설정이나 다른 창의 옛 목록으로 덮지 않는다.
     next.recent_files = guard.recent_files.clone();
     save(&next).map_err(err)?;
@@ -940,16 +981,30 @@ fn commit_settings(
 
 #[tauri::command]
 fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<()> {
-    let on_top = settings.always_on_top;
-    let enable_undo = settings.enable_undo;
     commit_settings(&state.settings, settings, settings::save)?;
+    apply_settings(&app, &state)
+}
+
+/// 녹화 창에서 바꾼 항목만 지금 설정에 합친다. 녹화 창이 아직 못 읽은 다른 창의 변경은 그대로 둔다.
+#[tauri::command]
+fn update_settings(app: AppHandle, state: State<AppState>, patch: SettingsPatch) -> CmdResult<()> {
+    change_settings(&state.settings, |now| merge_settings(now, patch), settings::save)?;
+    apply_settings(&app, &state)
+}
+
+/// 저장한 설정을 편집 기록·창·단축키에 적용하고 다른 창에 알린다.
+fn apply_settings(app: &AppHandle, state: &AppState) -> CmdResult<()> {
+    let (on_top, enable_undo) = {
+        let s = state.settings.lock();
+        (s.always_on_top, s.enable_undo)
+    };
     let undo_changed = state.project.lock().set_undo_enabled(enable_undo);
-    if let Ok(r) = recorder_window(&app) {
+    if let Ok(r) = recorder_window(app) {
         let _ = r.set_always_on_top(on_top);
     }
     // 단축키 등록이 실패해도 설정은 이미 바뀌었으므로 다른 창에 먼저 알린다.
     // 알리지 않으면 다른 창이 옛 설정을 들고 있다가 통째로 저장해 방금 바꾼 값을 되돌렸다.
-    let hotkeys = register_hotkeys(&app);
+    let hotkeys = register_hotkeys(app);
     // 편집 창은 되돌리기 사용 여부가 바뀐 때만 기록 상태를 다시 읽는다.
     let _ = app.emit("settings-changed", undo_changed);
     hotkeys
@@ -1059,11 +1114,14 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         if recording {
             request_finish(app);
         } else if visible && !state.finishing.load(Ordering::SeqCst) {
-            if state.preparing.lock().cancel() {
-                return;
-            }
-            // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
-            let _ = app.emit("rec-start-request", ());
+            let _ = match state.press_record_key() {
+                // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
+                Preparation::Idle => app.emit("rec-start-request", ()),
+                // 녹화 창도 "취소 중"으로 바꾼다.
+                Preparation::Checking => app.emit("rec-cancel-countdown", ()),
+                // 정리가 막 끝났어도 이 키로 시작하지 않도록 시작 요청 대신 안내만 보낸다.
+                Preparation::Cancelled => app.emit("notice", START_CLEANUP),
+            };
         }
     } else if Some(*sc) == pause
         && let Some(r) = state.recorder.lock().as_ref()
@@ -3075,6 +3133,7 @@ pub fn run() {
             get_settings,
             auto_edit_memory_mb,
             set_settings,
+            update_settings,
             project_view,
             project_dirty,
             undo_enabled,
@@ -3186,6 +3245,53 @@ mod tests {
         assert_eq!(actual.fps, 24);
         assert_eq!(actual.recent_files, ["최근.gif"]);
         assert!(!actual.rec_direct_save_audio);
+    }
+
+    #[test]
+    fn recorder_changes_only_its_own_fields_on_the_latest_settings() {
+        let patch = |json: &str| serde_json::from_str::<SettingsPatch>(json).unwrap();
+        let current = Mutex::new(Settings {
+            fps: 30,
+            rec_direct_save: true,
+            rec_direct_save_audio: true,
+            recent_files: vec!["최근.gif".into()],
+            ..Settings::default()
+        });
+        // 설정 창이 소리를 끈 뒤, 이를 아직 모르는 녹화 창이 커서와 FPS를 바꾼다.
+        current.lock().rec_direct_save_audio = false;
+        for change in [r#"{"captureCursor":true}"#, r#"{"fps":24,"recentFiles":[]}"#] {
+            change_settings(&current, |now| merge_settings(now, patch(change)), |_| Ok(())).unwrap();
+        }
+        let expected = Settings {
+            fps: 24,
+            capture_cursor: true,
+            rec_direct_save: true,
+            recent_files: vec!["최근.gif".into()],
+            ..Settings::default()
+        };
+        let json = |s: &Settings| serde_json::to_value(s).unwrap();
+        assert_eq!(json(&current.lock()), json(&expected));
+        assert!(check_recording_audio(&current.lock(), true).is_err());
+
+        // 이름·값이 틀리거나 파일에 쓰지 못하면 아무것도 바꾸지 않는다.
+        for bad in [r#"{"captureCursor":false,"없는설정":1}"#, r#"{"captureCursor":false,"fps":"빠르게"}"#] {
+            let result = change_settings(&current, |now| merge_settings(now, patch(bad)), |_| unreachable!());
+            assert!(result.is_err());
+        }
+        let failed = change_settings(
+            &current,
+            |now| merge_settings(now, patch(r#"{"recDirectSaveAudio":true}"#)),
+            |_| anyhow::bail!("저장 실패"),
+        );
+        assert!(failed.is_err());
+        assert_eq!(json(&current.lock()), json(&expected));
+
+        // MP4 저장을 끄면 소리도 꺼지고, 다시 MP4만 켜도 소리는 돌아오지 않는다.
+        for change in [r#"{"recDirectSaveAudio":true}"#, r#"{"recDirectSave":false}"#, r#"{"recDirectSave":true}"#] {
+            change_settings(&current, |now| merge_settings(now, patch(change)), |_| Ok(())).unwrap();
+        }
+        let actual = current.lock();
+        assert!(actual.rec_direct_save && !actual.rec_direct_save_audio);
     }
 
     #[test]
@@ -3360,14 +3466,35 @@ mod tests {
         let state = AppState::new(Settings::default());
         let first = state.start_epoch.load(Ordering::SeqCst);
         state.cancel_start();
-        assert!(state.begin_start(first).is_none());
+        assert!(state.begin_start(first).unwrap().is_none());
         let second = state.start_epoch.load(Ordering::SeqCst);
-        let permit = state.begin_start(second).unwrap();
+        let permit = state.begin_start(second).unwrap().unwrap();
         state.cancel_start();
         assert!(*state.preparing.lock() == Preparation::Cancelled);
+        // 창을 닫았다 다시 열어 새로 누른 시작은 까닭을 알리고, 취소된 옛 요청은 조용히 끝낸다.
+        let third = state.start_epoch.load(Ordering::SeqCst);
+        assert_eq!(state.begin_start(third).err().as_deref(), Some(START_CLEANUP));
+        assert!(state.begin_start(second).unwrap().is_none());
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
         drop(permit);
-        assert!(state.begin_start(second).is_none());
-        assert!(state.begin_start(state.start_epoch.load(Ordering::SeqCst)).is_some());
+        assert!(state.begin_start(second).unwrap().is_none());
+        assert!(state.begin_start(third).unwrap().is_some());
+    }
+
+    #[test]
+    fn record_key_cancels_once_and_never_requests_a_start_during_cleanup() {
+        let state = AppState::new(Settings::default());
+        assert!(state.press_record_key() == Preparation::Idle);
+        assert!(*state.preparing.lock() == Preparation::Idle);
+        let permit = state.begin_start(0).unwrap().unwrap();
+        assert!(state.press_record_key() == Preparation::Checking);
+        for _ in 0..2 {
+            assert!(state.press_record_key() == Preparation::Cancelled);
+            assert!(*state.preparing.lock() == Preparation::Cancelled);
+        }
+        drop(permit);
+        assert!(state.press_record_key() == Preparation::Idle);
+        assert!(state.begin_start(0).unwrap().is_some());
     }
 
     #[test]

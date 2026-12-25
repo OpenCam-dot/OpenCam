@@ -327,6 +327,125 @@ test("전체 삭제 중 다른 창의 요청으로 설정 창이 열려도 닫�
   assert.equal(h.draw().dialog, "settings");
 });
 
+/** 전체 삭제를 기다리는 사이 녹화 창의 설정 열기가 겹쳐, 빈 타임라인 위에 설정 창이 떠 있는 상태 */
+async function emptiedUnderSettings(emptied) {
+  const h = harness(), state = Promise.withResolvers();
+  h.draw();
+  h.mount();
+  await tick();
+  h.draw().setView(project(4));
+  h.api.undoEnabled = () => state.promise;
+  h.api.edit = async (op) => {
+    h.actions.push(op.op);
+    return op.op === "undo" ? { ...project(6), dirty: true, canRedo: true } : { ...project(5, 0), dirty: true, ...emptied };
+  };
+  const pending = h.draw().run({ op: "delete", sel: [0, 1, 2] });
+  h.events["open-settings"]();
+  h.draw();
+  state.resolve(true);
+  await pending;
+  assert.equal(h.draw().dialog, "settings");
+  assert.equal(h.draw().fromRecorder.current, true);
+  return h;
+}
+
+test("비운 타임라인 위의 설정 창을 닫거나 X를 눌러도 녹화 틀로 넘어가지 않고 Ctrl+Z로 되돌린다", async () => {
+  for (const way of ["설정 닫기", "설정 읽기 실패 창 닫기", "창 X", "설정 닫고 창 X"]) {
+    const h = await emptiedUnderSettings({ canUndo: true });
+    if (way.startsWith("설정 닫")) h.draw().closeSettings();
+    if (way.startsWith("설정 읽기")) h.draw().closeDialog();
+    await tick();
+    h.draw();
+    if (way.endsWith("창 X")) {
+      await h.close();
+      assert.deepEqual(h.steps, ["버리고 끝내기"], way);
+    } else assert.deepEqual(h.questions, [], way);
+    assert.deepEqual(h.actions, ["delete"], way);
+    if (h.draw().dialog) h.draw().closeSettings();
+    await tick();
+    key(h, "z");
+    await tick();
+    assert.deepEqual(h.actions, ["delete", "undo"], way);
+    assert.equal(h.draw().view.frames.length, 3);
+    assert.equal(h.draw().fromRecorder.current, false);
+  }
+});
+
+test("되돌리기 기록이 없어도 저장하지 않은 삭제 결과가 남아 있으면 저절로 녹화 틀로 넘어가지 않는다", async () => {
+  const h = await emptiedUnderSettings({ canUndo: false });
+  h.draw().closeSettings();
+  await tick();
+  assert.deepEqual(h.actions, ["delete"]);
+  assert.equal(h.draw().view.dirty, true);
+});
+
+test("비운 타임라인은 버리기에 동의해야만 녹화 틀로 넘어가고 끝낼 수 있다", async () => {
+  const h = await emptiedUnderSettings({ canUndo: true });
+  h.draw().closeSettings();
+  await h.draw().backToRecorder();
+  assert.deepEqual([h.steps, h.actions], [["버리고 돌아가기"], ["delete"]]);
+  h.answers.push(true);
+  await h.close();
+  assert.deepEqual(h.actions, ["delete", "끝내기"]);
+  h.api.showRecorder = (expected) => {
+    assert.deepEqual(expected, { revision: 5, dirty: true });
+    h.actions.push("녹화 틀");
+    return 6;
+  };
+  h.answers.push(true);
+  await h.draw().backToRecorder();
+  assert.equal(h.actions.at(-1), "녹화 틀");
+  assert.equal(h.draw().view.canUndo, false);
+});
+
+test("녹화 창의 열기·만들기 요청이 전체 삭제와 겹친 뒤 취소해도 되돌리기 기록을 지킨다", async () => {
+  // 파일 고르기 창이 늦게 닫히는 사이 타임라인을 비운다.
+  const h = harness();
+  h.draw();
+  h.mount();
+  await tick();
+  h.draw().setView(project(4));
+  h.api.edit = async (op) => { h.actions.push(op.op); return { ...project(5, 0), dirty: true, canUndo: true }; };
+  h.draw().fromRecorder.current = true; // open-files 이벤트가 하는 일
+  const picking = h.draw().openPaths();
+  assert.equal(await h.draw().run({ op: "delete", sel: [0, 1, 2] }), true);
+  h.draw();
+  h.picked.resolve(null);
+  await picking;
+  assert.deepEqual(h.actions, ["delete"]);
+  // 비운 뒤에 도착한 만들기·파일 관리 요청도 열리고, 닫으면 편집 창에 남는다.
+  for (const name of ["newBlank", "collage", "manage"]) {
+    h.events["open-dialog"]({ payload: name });
+    assert.equal(h.draw().making ?? h.draw().dialog, name);
+    h.draw().closeDialog();
+    await tick();
+    assert.deepEqual([h.draw().making, h.draw().dialog, h.actions], [null, null, ["delete"]]);
+  }
+  assert.equal(h.draw().view.canUndo, true);
+});
+
+test("작업 없이 녹화 창에서 연 설정·열기·만들기는 취소하면 묻지 않고 녹화 틀로 돌아간다", async () => {
+  const cancel = {
+    설정: async (h) => { h.events["open-settings"](); h.draw().closeSettings(); },
+    "설정 중 창 X": async (h) => { h.events["open-settings"](); h.draw(); await h.close(); },
+    열기: async (h) => { h.draw().fromRecorder.current = true; h.picked.resolve(null); await h.draw().openPaths(); },
+    만들기: async (h) => { h.events["open-dialog"]({ payload: "newBlank" }); h.draw().closeDialog(); },
+    콜라주: async (h) => { h.events["open-dialog"]({ payload: "collage" }); h.draw().closeDialog(); },
+  };
+  for (const [name, run] of Object.entries(cancel)) {
+    const h = harness();
+    h.api.projectView = async () => project(1, 0);
+    h.draw();
+    h.mount();
+    await tick();
+    h.draw();
+    await run(h);
+    await tick();
+    assert.deepEqual([h.actions, h.questions], [["녹화 틀"], []], name);
+    assert.deepEqual([h.draw().dialog, h.draw().making, h.draw().busy], [null, null, false], name);
+  }
+});
+
 test("되돌리기 사용 여부가 그대로인 설정 변경은 설정만 읽고 프레임 정보를 다시 받지 않는다", async () => {
   const h = harness();
   h.draw();

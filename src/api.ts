@@ -441,6 +441,8 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   autoEditMemoryMb: () => invoke<number>("auto_edit_memory_mb"),
   setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
+  /** 바꾼 항목만 지금 설정에 합친다. 화면이 아직 못 읽은 다른 창의 변경은 되돌리지 않는다. */
+  updateSettings: (patch: Partial<Settings>) => invoke<void>("update_settings", { patch }),
   projectView: () => invoke<ProjectView>("project_view"),
   projectDirty: () => invoke<boolean>("project_dirty"),
   /** 지금 편집에 실제로 적용된 되돌리기 사용 여부 */

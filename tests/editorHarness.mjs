@@ -31,7 +31,7 @@ ${keyboard}
     loadError, replacePanel, saveImage, frameAction, setSel, sel, current, selectFrame, cancelTool, startDelete, finishDelete,
     settings, readSettings, settingsError, cancelPanel, menu, setMenu, run,
     onMenu: ${handler("onMenu", "FrameStrip")}, exportFrames: ${handler("onExport", "ExportFramesDialog")},
-    recover: ${handler("onOpen", "RecoveryList")},
+    recover: ${handler("onOpen", "RecoveryList")}, closeSettings: ${handler("onClose", "SettingsDialog")},
     panel: { ${["ReduceDialog", "ResizeDialog", "UpscaleDialog", "TransitionDialog", "SummaryDialog"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     apply: { ${["CropView", "DrawView", "FilterView", "ZoomView", "InsertView"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     manageOpen: ${handler("onEdit", "ManageDialog")}, recentOpen: ${handler("onOpen", "RecentList")},
