@@ -54,7 +54,11 @@ function harness(replies = []) {
     placing: { current: null }, lostRef: { current: false }, fullRef: { current: null },
     CANCELING: recorder.run(recorder.variable("CANCELING"), {}),
     setPreparing(v) { h.preparing = v; }, setCanceling(v) { h.canceling = v; },
+    // 직접 입력 중인 해상도·FPS. h.first()를 부르면 실제 적용 함수를 잇는다.
+    sizeInput: { current: null }, fpsInput: { current: null }, sizing: { current: null },
+    applyInputsRef: { current: async (live) => live() },
   };
+  begin.settleInputs = recorder.run(recorder.variable("settleInputs"), begin);
   begin.cancelStart = recorder.run(recorder.variable("cancelStart"), begin);
   h.close = recorder.run(recorder.click("win.close"), { ...begin, win: { close() {} } });
   recorder.run(recorder.effect("cancelStart"), {
@@ -80,7 +84,10 @@ function harness(replies = []) {
       screen: null, loadError: null, layout: null, layoutError: null, layoutReads: 0,
       // holes: Rust에 보낸 구멍, rustHole: 그중 Rust가 마지막으로 적용해 녹화에 쓰는 것
       lost: false, holes: [], rustHole: null, fullRef: begin.fullRef, countdown: null, second: null,
+      // resizes: 창에 요청한 크기
+      sizeDraft: null, fpsDraft: null, resizes: [], detached: { current: null },
     });
+    begin.sizeInput.current = begin.fpsInput.current = begin.sizing.current = null;
     begin.lostRef.current = false;
     begin.placing.current = null;
     const setHole = async (hole) => {
@@ -91,7 +98,7 @@ function harness(replies = []) {
       h.rustHole = hole;
     };
     const load = {
-      ...begin, api: { ...api, setHole }, loaded: { get current() { return h.screen !== null; } },
+      ...begin, api: { ...api, setHole, setFullCapture: async () => {}, setCaptureExcluded: async () => {} }, loaded: { get current() { return h.screen !== null; } },
       loadRun: { current: 0 }, relayoutRun: { current: 0 }, holeJob: { current: Promise.resolve() },
       setLoadError(e) { h.loadError = e; }, setLayoutError(e) { h.layoutError = e; }, setLayout(v) { h.layout = v; },
       setLayoutLost(v) { h.lost = v; },
@@ -105,12 +112,23 @@ function harness(replies = []) {
         },
         innerSize: async () => {
           if (h.windowError) throw h.windowError;
-          return { width: h.width ?? 820, height: 532 };
+          return { width: h.width ?? 820, height: h.height ?? 532 };
         },
+        setSize: async ({ width, height }) => {
+          h.resizes.push([width, height]);
+          const error = h.sizeError;
+          await h.sizeHold;
+          if (error) throw error;
+          Object.assign(h, { width: Math.min(width, h.maxWidth ?? width), height });
+          h.resize();
+        },
+        setPosition: async () => {},
         onResized: async (fn) => { h.resize = fn; return () => {}; },
         onScaleChanged: async (fn) => { h.rescale = fn; return () => {}; },
       },
-      detached: { current: null }, frameOverride: { current: null },
+      detached: h.detached, frameOverride: { current: null }, setFullMonitor() {}, saveSettings: h.save,
+      PhysicalSize: class { constructor(width, height) { Object.assign(this, { width, height }); } },
+      PhysicalPosition: class {},
       bottom: false, barVisible: true, BORDER: 5, TOOLBAR: 40, MIN_TOOLBAR: 400,
       // h.second()를 부르면 카운트다운이 1초 지난다.
       countdownTimer: { current: null }, setCountdown(v) { h.countdown = v; },
@@ -125,6 +143,24 @@ function harness(replies = []) {
     })();
     load.loadSettings = recorder.run(recorder.variable("loadSettings"), load);
     load.relayout = recorder.run(recorder.variable("relayout"), load);
+    for (const name of ["SIZE_HINT", "FPS_HINT", "readSize", "readFps"]) load[name] = recorder.run(recorder.variable(name), {});
+    const set = (name, ref) => (v) => { ref.current = h[name] = typeof v === "function" ? v(h[name]) : v; };
+    load.setSizeDraft = set("sizeDraft", begin.sizeInput);
+    load.setFpsDraft = set("fpsDraft", begin.fpsInput);
+    h.typeSize = (w, height) => load.setSizeDraft({ w, h: height });
+    h.typeFps = load.setFpsDraft;
+    /** 지금 화면 값으로 Recorder의 함수를 만든다. */
+    const now = (name, more) => recorder.run(recorder.variable(name), {
+      ...load, layout: h.layout, fullMonitor: h.fullRef.current, sizeDraft: h.sizeDraft, fpsDraft: h.fpsDraft, ...more,
+    });
+    const applySize = (...size) => {
+      const setHoleSize = now("setHoleSize", { disableFull: now("disableFull"), setHolePos: now("setHolePos") });
+      return now("applySize", { setHoleSize })(...size);
+    };
+    begin.applyInputsRef.current = (live) => now("applyInputs", { applySize })(live);
+    /** 입력칸의 Enter와 체크 단추 */
+    h.enterSize = () => now("commitSize", { applySize })();
+    h.enterFps = () => now("commitFps")();
     // 지금 화면의 오류로 다시 시도 단추와 단축키를 실행한다.
     h.retry = () => recorder.run(recorder.variable("retryLoad"), {
       ...load, loadError: h.loadError, layoutError: h.layoutError,
@@ -521,8 +557,8 @@ test("늦게 실패한 옛 설정·배치 응답은 새 결과를 오류로 바�
 });
 
 /** 너비 1200인 녹화 틀이 다 나온 화면. Rust의 구멍 너비는 1190이다. */
-async function wideFrame(settings = {}) {
-  const h = harness();
+async function wideFrame(settings = {}, replies = []) {
+  const h = harness(replies);
   Object.assign(h.rust, settings);
   h.width = 1200;
   h.first();
@@ -710,6 +746,218 @@ test("배치 실패는 녹화 중 정지와 전체 화면 녹화를 막지 않�
   assert.equal(full.panel(), null);
   await full.key();
   assert.equal(full.started.length, 1);
+});
+
+const shot = (h) => h.started.map((s) => [s.hole.w, s.hole.h, s.fps]);
+/** 녹화를 누르고, 카운트다운이 시작됐으면 끝까지 센다. */
+async function record(h) {
+  await h.key();
+  h.second?.();
+  await tick();
+}
+
+test("해상도와 FPS를 입력하다 녹화를 누르면 둘 다 적용을 마친 뒤 한 번만 시작한다", async () => {
+  for (const recCountdownSec of [0, 1]) {
+    const h = await wideFrame({ recCountdownSec }), size = Promise.withResolvers(), save = Promise.withResolvers();
+    h.typeSize("320", "180");
+    h.typeFps("47");
+    Object.assign(h, { sizeHold: size.promise, hold: save.promise });
+    const pressed = h.key();
+    await tick();
+    assert.deepEqual([shot(h), h.preparing, h.countdown, h.sizeDraft], [[], true, null, { w: "320", h: "180" }]);
+    size.resolve();
+    await tick();
+    assert.deepEqual([h.rustHole.w, h.rustHole.h, h.sent], [320, 180, [{ fps: 47 }]]);
+    assert.deepEqual([shot(h), h.countdown, h.sizeDraft, h.fpsDraft], [[], null, null, "47"]);
+    save.resolve();
+    await pressed;
+    if (recCountdownSec) {
+      assert.deepEqual([shot(h), h.countdown, h.preparing], [[], 1, false]);
+      h.second();
+      await tick();
+    }
+    assert.deepEqual(shot(h), [[320, 180, 47]]);
+    assert.deepEqual([h.fpsDraft, h.preparing, h.notices], [null, false, []]);
+  }
+});
+
+test("잘못된 해상도나 FPS가 남아 있으면 까닭을 알리고 녹화하지 않으며, 고쳐서 다시 누르면 시작한다", async () => {
+  for (const recCountdownSec of [0, 1]) {
+    // 앞부분만 숫자인 값도 거른다. 끝의 둘은 정확히 나타낼 수 없는 큰 수와 무한대가 되는 수다.
+    for (const bad of [
+      "", "15", "글자", "1280×720", "640x480", "1280.5", "320px", "9007199254740993", "9".repeat(400),
+    ]) {
+      for (const [w, height] of [[bad, "180"], ["320", bad]]) {
+        const h = await wideFrame({ recCountdownSec });
+        h.typeSize(w, height);
+        await record(h);
+        assert.deepEqual([shot(h), h.resizes, h.preparing, h.countdown], [[], [], false, null], `${w} / ${height}`);
+        assert.match(h.notices.join(), /16 이상/);
+        assert.deepEqual(h.sizeDraft, { w, h: height });
+        // 앞뒤 공백은 있어도 된다.
+        h.typeSize(" 320 ", "\t180 ");
+        await record(h);
+        assert.deepEqual(shot(h), [[320, 180, 30]]);
+      }
+    }
+    for (const fps of ["", "0", "101", "글자"]) {
+      const h = await wideFrame({ recCountdownSec });
+      h.typeFps(fps);
+      await record(h);
+      assert.deepEqual([shot(h), h.sent, h.preparing, h.countdown, h.fpsDraft], [[], [], false, null, fps]);
+      assert.match(h.notices.join(), /1~100/);
+      h.typeFps("47");
+      await record(h);
+      assert.deepEqual(shot(h), [[1190, 482, 47]]);
+    }
+  }
+});
+
+test("입력한 값을 적용하지 못하면 옛 값으로 시작하지 않고 입력을 남겨 다시 시도할 수 있다", async () => {
+  for (const recCountdownSec of [0, 1]) {
+    // 창 크기를 바꾸지 못하거나, 바꿨어도 크기가 제한된 경우
+    for (const [fail, fixed, notice] of [
+      [{ sizeError: "창 오류" }, { sizeError: null }, /해상도를 바꾸지 못했습니다.*창 오류/],
+      [{ maxWidth: 1000 }, { maxWidth: undefined }, /맞추지 못했습니다/],
+    ]) {
+      const h = await wideFrame({ recCountdownSec });
+      h.typeSize("1500", "180");
+      Object.assign(h, fail);
+      await record(h);
+      assert.deepEqual([shot(h), h.preparing, h.countdown, h.sizeDraft], [[], false, null, { w: "1500", h: "180" }]);
+      assert.equal(h.notices.length, 1);
+      assert.match(h.notices[0], notice);
+      Object.assign(h, fixed);
+      await record(h);
+      assert.deepEqual([shot(h), h.sizeDraft], [[[1500, 180, 30]], null]);
+    }
+
+    const fps = await wideFrame({ recCountdownSec }, ["디스크"]);
+    fps.typeFps("47");
+    await record(fps);
+    assert.deepEqual([shot(fps), fps.preparing, fps.countdown, fps.fpsDraft], [[], false, null, "47"]);
+    assert.match(fps.notices.join(), /되돌렸습니다.*디스크/);
+    await record(fps);
+    assert.deepEqual([shot(fps), fps.fpsDraft], [[[1190, 482, 47]], null]);
+
+    // 새 영역을 Rust에 알리지 못하면 오류 화면으로 바뀌고, 복구한 뒤에도 입력이 남아 있다.
+    const lost = await wideFrame({ recCountdownSec });
+    lost.typeSize("320", "180");
+    lost.holeError = "배치 실패";
+    await record(lost);
+    assert.deepEqual([shot(lost), lost.preparing, lost.panel()], [[], false, { what: "녹화 틀", error: "배치 실패" }]);
+    lost.holeError = null;
+    await record(lost);
+    assert.deepEqual([shot(lost), lost.panel(), lost.sizeDraft], [[], null, { w: "320", h: "180" }]);
+    await record(lost);
+    assert.deepEqual(shot(lost), [[320, 180, 30]]);
+  }
+});
+
+test("입력한 값을 적용하는 동안 다시 누르면 취소하고, 그 뒤 새로 누른 요청만 한 번 시작한다", async () => {
+  for (const recCountdownSec of [0, 1]) {
+    for (const again of [false, true]) {
+      const h = await wideFrame({ recCountdownSec }), size = Promise.withResolvers();
+      h.typeSize("320", "180");
+      h.typeFps("47");
+      h.sizeHold = size.promise;
+      const jobs = [h.key()];
+      await tick();
+      await h.key();
+      assert.deepEqual([h.stops, h.preparing], [1, false]);
+      // 앞서 요청한 크기 변경이 끝나기 전에 새로 눌러도 겹쳐 바꾸지 않는다.
+      if (again) jobs.push(h.key());
+      await tick();
+      size.resolve();
+      await Promise.all(jobs);
+      if (!again) {
+        assert.deepEqual([shot(h), h.countdown, h.sent, h.fpsDraft], [[], null, [], "47"]);
+        await h.key();
+      }
+      h.second?.();
+      await tick();
+      assert.deepEqual([shot(h), h.resizes.length, h.preparing], [[[320, 180, 47]], 1, false]);
+    }
+  }
+});
+
+test("Enter로 해상도를 적용하는 중에 누른 녹화도 결과를 기다리고, 실패하면 시작하지 않는다", async () => {
+  for (const recCountdownSec of [0, 1]) {
+    for (const sizeError of [null, "창 오류"]) {
+      const h = await wideFrame({ recCountdownSec }), size = Promise.withResolvers();
+      Object.assign(h, { sizeHold: size.promise, sizeError });
+      h.typeSize("320", "180");
+      h.enterSize();
+      assert.equal(h.sizeDraft, null);
+      const pressed = h.key();
+      await tick();
+      assert.deepEqual([shot(h), h.countdown], [[], null]);
+      size.resolve();
+      await pressed;
+      h.second?.();
+      await tick();
+      assert.deepEqual([shot(h), h.notices.length], sizeError ? [[], 1] : [[[320, 180, 30]], 0]);
+    }
+  }
+  // Enter와 체크는 잘못된 값을 녹화 시작과 같은 기준으로 거른다.
+  const h = await wideFrame();
+  h.typeSize("15", "180");
+  h.enterSize();
+  h.typeFps("101");
+  h.enterFps();
+  assert.deepEqual([h.resizes, h.sent, h.sizeDraft, h.fpsDraft], [[], [], null, null]);
+  assert.match(h.notices.join(), /16 이상.*1~100/);
+  h.typeFps("47");
+  h.enterFps();
+  await h.key();
+  assert.deepEqual(shot(h), [[1190, 482, 47]]);
+});
+
+test("카운트다운 중에 입력한 값도 시작 직전에 적용하고, 잘못된 값이면 시작하지 않는다", async () => {
+  for (const [w, expected] of [["320", [[320, 180, 30]]], ["5", []]]) {
+    const h = await wideFrame({ recCountdownSec: 1 });
+    await h.key();
+    h.typeSize(w, "180");
+    h.second();
+    await tick();
+    assert.deepEqual([shot(h), h.notices.length, h.preparing], [expected, expected.length ? 0 : 1, false]);
+  }
+});
+
+test("전체 화면과 창 맞추기는 입력칸만 열고 바꾸지 않았으면 유지하고, 바꿨으면 새 틀로 녹화한다", async () => {
+  const area = { x: 0, y: 0, w: 1920, h: 1080 };
+  for (const kind of ["fullRef", "detached"]) {
+    for (const edited of [false, true]) {
+      const h = await wideFrame(), before = kind === "fullRef" ? area : { hole: area };
+      h[kind].current = before;
+      h.typeSize(edited ? "320" : "1920", edited ? "180" : "1080");
+      if (kind === "detached" && edited) h.typeSize("640", "360");
+      await h.key();
+      assert.deepEqual([h.started.length, h.sizeDraft], [1, null], kind);
+      if (edited) {
+        assert.equal(h[kind].current, null);
+        assert.deepEqual(shot(h), [kind === "fullRef" ? [320, 180, 30] : [640, 360, 30]]);
+      } else {
+        assert.equal(h[kind].current, before);
+        assert.deepEqual(h.resizes, []);
+      }
+    }
+  }
+});
+
+test("입력한 FPS를 저장하는 동안 다른 창에서 소리를 바꾸면 시작하지 않고 확인하게 한다", async () => {
+  const h = await wideFrame(), save = Promise.withResolvers();
+  h.typeFps("47");
+  h.hold = save.promise;
+  const pressed = h.key();
+  await tick();
+  h.rust.recDirectSaveAudio = false;
+  save.resolve();
+  await pressed;
+  assert.deepEqual([shot(h), h.fpsDraft], [[], null]);
+  assert.match(h.notices.join(), /소리 설정/);
+  await h.key();
+  assert.deepEqual(h.started.map((s) => [s.fps, s.expectedAudio]), [[47, false]]);
 });
 
 test("설정을 못 읽은 화면은 좁은 툴바 자리에 오류와 다시 시도·닫기를 그린다", () => {

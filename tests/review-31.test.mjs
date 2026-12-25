@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { harness } from "./editorHarness.mjs";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -9,6 +10,93 @@ const project = (revision, count = 3) => ({
 });
 const key = (h, k, ctrlKey = true, shiftKey = false) =>
   h.draw().shortcut.current({ key: k, ctrlKey, shiftKey, target: { tagName: "BODY" }, preventDefault() {} });
+
+/** 초점이 있는 곳에서 키를 누른다. 브라우저의 기본 동작을 막았으면 true */
+const SCRUB = { tagName: "INPUT", classList: { contains: (name) => name === "ed-scrub" } };
+function pressOn(h, target, k, held = {}) {
+  let prevented = false;
+  h.draw().shortcut.current({
+    key: k, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, target, preventDefault() { prevented = true; }, ...held,
+  });
+  return prevented;
+}
+function editing() {
+  const h = harness();
+  h.draw().setView(project(1, 5));
+  h.draw().setSel([1, 3]);
+  h.api.edit = async (op) => { h.actions.push(op); return project(2, 5); };
+  h.api.copyFrameImage = async () => {};
+  return h;
+}
+
+test("재생 위치 막대를 움직인 뒤에도 선택한 프레임에 편집 단축키를 쓴다", async () => {
+  // 단축키가 알아보는 이름을 실제 막대가 쓰는지 확인한다.
+  const editor = readFileSync(new URL("../src/Editor.tsx", import.meta.url), "utf8");
+  assert.match(editor, /<input\s+type="range"\s+className="ed-scrub"/);
+  const ctrl = { ctrlKey: true }, sel = [1, 3];
+  for (const [k, held, op] of [
+    ["Delete", {}, { op: "delete", sel }], ["x", ctrl, { op: "cut", sel }], ["c", ctrl, { op: "copy", sel }],
+    ["v", ctrl, { op: "paste", at: 1 }], ["z", ctrl, { op: "undo" }], ["y", ctrl, { op: "redo" }],
+    ["Z", { ctrlKey: true, shiftKey: true }, { op: "redo" }],
+  ]) {
+    const h = editing();
+    assert.equal(pressOn(h, SCRUB, k, held), true, k);
+    await tick();
+    assert.deepEqual(h.actions, [op]);
+  }
+  const h = editing();
+  assert.equal(pressOn(h, SCRUB, "a", ctrl), true);
+  assert.deepEqual(h.draw().sel, [0, 1, 2, 3, 4]);
+  pressOn(h, SCRUB, "Delete");
+  await tick();
+  assert.deepEqual(h.actions, [{ op: "delete", sel: [0, 1, 2, 3, 4] }]);
+});
+
+test("재생 위치 막대의 방향키·Home·End·Page 키는 막대가 그대로 쓴다", async () => {
+  for (const k of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]) {
+    for (const held of [{}, { shiftKey: true }, { altKey: true }]) {
+      const h = editing();
+      assert.equal(pressOn(h, SCRUB, k, held), false, k);
+      await tick();
+      assert.deepEqual([h.actions, h.draw().current, h.draw().sel], [[], 0, [1, 3]]);
+    }
+  }
+});
+
+test("다른 입력칸과 처리 중·도구·패널·메뉴·확인 창에서는 막대의 편집 단축키도 막고 Ctrl+S는 유지한다", async () => {
+  const other = { tagName: "INPUT", classList: { contains: () => false } };
+  for (const target of [other, { tagName: "SELECT" }, { tagName: "TEXTAREA" }]) {
+    const h = editing();
+    assert.equal(pressOn(h, target, "Delete"), false);
+    assert.equal(pressOn(h, target, "a", { ctrlKey: true }), false);
+    await tick();
+    assert.deepEqual([h.actions, h.draw().sel], [[], [1, 3]]);
+  }
+  for (const block of [
+    (ed) => ed.setModeRaw("draw"), (ed) => ed.setDialog("resize"), (ed) => ed.setMenu({ x: 1, y: 1 }),
+    (ed) => ed.modalStack.push({ id: 1, inPanel: false }),
+  ]) {
+    const h = editing();
+    block(h.draw());
+    pressOn(h, SCRUB, "Delete");
+    pressOn(h, SCRUB, "a", { ctrlKey: true });
+    await tick();
+    assert.deepEqual([h.actions, h.draw().sel], [[], [1, 3]]);
+  }
+  const busy = editing(), pending = Promise.withResolvers();
+  busy.api.edit = (op) => { busy.actions.push(op); return pending.promise; };
+  pressOn(busy, SCRUB, "Delete");
+  pressOn(busy, SCRUB, "Delete");
+  assert.equal(busy.actions.length, 1);
+  pending.resolve(project(2, 3));
+  await tick();
+  for (const target of [SCRUB, other]) {
+    const h = editing();
+    assert.equal(pressOn(h, target, "s", { ctrlKey: true }), true);
+    await tick();
+    assert.equal(h.draw().dialog, "save");
+  }
+});
 
 test("새 이름으로 내보내다가 파일 번호 확인이 실패해도 종료와 새 녹화에서 편집본을 보호한다", async () => {
   const h = harness();

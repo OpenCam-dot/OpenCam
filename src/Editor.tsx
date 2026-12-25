@@ -937,8 +937,11 @@ export default function Editor() {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement).tagName;
       const saveKey = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s";
+      // 재생 위치 막대는 글자를 받지 않는다. 막대를 움직이는 키만 막대에 남기고 나머지는 편집 단축키로 쓴다.
+      const scrubKey = !saveKey && tag === "INPUT" && (e.target as HTMLElement).classList.contains("ed-scrub") &&
+        !/^(Arrow|Page|Home$|End$)/.test(e.key);
       // 입력칸의 키는 그 칸의 것이지만, 저장(Ctrl+S)은 도구의 굵기·글자 칸에 커서가 있어도 된다
-      if (!saveKey && (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA")) return;
+      if (!saveKey && !scrubKey && (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA")) return;
       // 처리 중에는 버튼처럼 단축키도 막는다 (편집이 겹치지 않게)
       const appendAction = appendShortcutAction(appendGuard.current, e);
       if (appendAction !== "allow") {

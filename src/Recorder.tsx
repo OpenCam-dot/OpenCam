@@ -78,6 +78,32 @@ const clampTo = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(Mat
 
 const win = getCurrentWindow();
 
+const SIZE_HINT = "가로·세로는 16 이상의 숫자로 입력해 주세요";
+const FPS_HINT = "FPS는 1~100 사이로 입력해 주세요";
+/**
+ * 직접 입력한 해상도와 FPS. 쓸 수 없는 값이면 null. Enter·체크와 녹화 시작이 같은 기준을 쓴다.
+ * 해상도는 칸 전체가 정수여야 한다. 앞 숫자만 읽으면 한 칸에 붙여넣은 "1280×720"이 너비 1280으로 적용된다.
+ */
+const readSize = (draft: { w: string; h: string }): [number, number] | null => {
+  const [w, h] = [draft.w, draft.h].map((text) => (/^\d+$/.test(text.trim()) ? Number(text) : NaN));
+  return [w, h].every((v) => Number.isSafeInteger(v) && v >= 16) ? [w, h] : null;
+};
+const readFps = (draft: string): number | null => {
+  const fps = Math.round(Number(draft));
+  return fps >= 1 && fps <= 100 ? fps : null;
+};
+
+/**
+ * 위치 단축키의 번호(1~4). 아니면 null. Shift를 누르면 숫자열의 글자가 !·@ 등으로 바뀌므로 누른 자리도 본다.
+ * 글자가 이미 숫자면 그 숫자를 따른다 (숫자 키패드, 숫자 자리가 다른 자판).
+ */
+const positionKey = (e: KeyboardEvent): number | null => {
+  // Ctrl+Alt는 일부 자판에서 글자를 넣는 키(AltGr)다
+  if (!e.ctrlKey || e.altKey || e.metaKey) return null;
+  const n = /^\d$/.test(e.key) ? Number(e.key) : Number(/^Digit(\d)$/.exec(e.code)?.[1]);
+  return n >= 1 && n <= 4 ? n : null;
+};
+
 /** 취소한 준비를 정리하는 동안 다시 녹화를 눌렀을 때의 안내 (lib.rs의 START_CLEANUP과 같게) */
 const CANCELING = "앞선 녹화 준비를 정리하는 중이라 시작하지 않았습니다. 잠시 뒤 다시 눌러 주세요";
 
@@ -133,6 +159,13 @@ export default function Recorder() {
   const [sizeDraft, setSizeDraft] = useState<{ w: string; h: string } | null>(null);
   // FPS 직접 입력 중이면 숫자 칸을 보여준다 (녹화 틀은 작아서 대화상자를 띄울 수 없다)
   const [fpsDraft, setFpsDraft] = useState<string | null>(null);
+  // 카운트다운이 끝나거나 앞 저장을 기다린 뒤에도 그때 입력 중인 값을 본다
+  const sizeInput = useRef(sizeDraft);
+  sizeInput.current = sizeDraft;
+  const fpsInput = useRef(fpsDraft);
+  fpsInput.current = fpsDraft;
+  /** 입력한 해상도를 틀에 적용하는 중이면 그 결과(실제로 맞췄는지), 아니면 null */
+  const sizing = useRef<Promise<boolean> | null>(null);
   const [windowChoices, setWindowChoices] = useState<CaptureWindow[] | null>(null);
   const accel = useRef(0);
   // 틀을 툴바보다 좁게 만든 경우의 틀 너비(물리 픽셀). null이면 창 너비 그대로.
@@ -464,10 +497,13 @@ export default function Recorder() {
     [layout, bottom],
   );
 
-  /** 구멍 크기를 w×h(물리 픽셀)로 맞춘다. 틀이 툴바보다 좁으면 창은 툴바 너비로 두고 틀만 좁게. */
+  /**
+   * 구멍 크기를 w×h(물리 픽셀)로 맞춘다. 틀이 툴바보다 좁으면 창은 툴바 너비로 두고 틀만 좁게.
+   * 창의 최소·최대 크기에 걸리는 등 정확히 맞추지 못했으면 false.
+   */
   const setHoleSize = useCallback(
-    async (w: number, h: number) => {
-      if (!layout) return;
+    async (w: number, h: number): Promise<boolean> => {
+      if (!layout) return false;
       const wasFull = fullRef.current;
       await disableFull();
       const { t, b, dpr } = layout;
@@ -475,13 +511,20 @@ export default function Recorder() {
       const nh = Math.max(16, Math.round(h));
       const frameW = nw + 2 * b;
       const minTb = Math.round(MIN_TOOLBAR * dpr);
-      frameOverride.current = frameW < minTb ? frameW : null;
-      await win.setSize(new PhysicalSize(Math.max(frameW, minTb), nh + t + 2 * b));
+      const narrow = frameW < minTb ? frameW : null;
+      const width = Math.max(frameW, minTb);
+      const height = nh + t + 2 * b;
+      frameOverride.current = narrow;
+      await win.setSize(new PhysicalSize(width, height));
       if (wasFull) {
         await setHolePos(wasFull.x + Math.floor((wasFull.w - nw) / 2), wasFull.y + Math.floor((wasFull.h - nh) / 2));
       }
+      // 전체 화면을 끄면서 시작된 배치가 옛 창 크기를 보고 좁은 틀 설정을 지웠을 수 있다
+      frameOverride.current = narrow;
       // 창 크기가 그대로면 크기 바뀜 알림이 안 오므로 직접 다시 계산
       await relayout();
+      const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()]);
+      return size.width === width && size.height === height && scale === dpr && frameOverride.current === narrow;
     },
     [layout, relayout, disableFull, setHolePos],
   );
@@ -529,6 +572,72 @@ export default function Recorder() {
     setTimerDraft(null);
   }, [timerDraft, invalidTimer, selectedSec]);
 
+  /** 입력한 해상도를 틀에 적용한다. 새 영역까지 반영했으면 true. 아니면 까닭을 알리고 false. */
+  const applySize = useCallback((w: number, h: number): Promise<boolean> => {
+    const job: Promise<boolean> = setHoleSize(w, h).then(
+      (exact) => {
+        if (!exact) showNotice("창 크기가 제한되어 입력한 해상도로 맞추지 못했습니다. 녹화 영역을 확인해 주세요");
+        return exact;
+      },
+      (e) => {
+        // 배치 실패는 오류 화면이 따로 보여 준다
+        if (!lostRef.current) showNotice(`해상도를 바꾸지 못했습니다. 확인한 뒤 녹화해 주세요 (${errText(e)})`);
+        return false;
+      },
+    ).then((ok) => {
+      if (!ok) cancelCountdown();
+      if (sizing.current === job) sizing.current = null;
+      return ok;
+    });
+    sizing.current = job;
+    return job;
+  }, [setHoleSize, showNotice, cancelCountdown]);
+
+  /**
+   * Enter나 체크를 누르지 않은 해상도·FPS 입력을 녹화 전에 적용한다. 모두 적용했으면 true.
+   * 잘못된 값이거나 적용하지 못하면 고쳐서 다시 누를 수 있게 입력을 남긴다.
+   */
+  const applyInputs = useCallback(async (live: () => boolean): Promise<boolean> => {
+    while (live() && sizeInput.current) {
+      const draft = sizeInput.current;
+      const size = readSize(draft);
+      if (!size) {
+        showNotice(SIZE_HINT);
+        return false;
+      }
+      // 전체 화면이나 창 맞추기에서 입력칸만 열고 크기를 바꾸지 않았으면 그 배치를 풀지 않는다
+      const kept = fullRef.current ?? detached.current?.hole;
+      const same = kept?.w === size[0] && kept.h === size[1];
+      if (!same && !(await applySize(...size))) return false;
+      if (sizeInput.current === draft) sizeInput.current = null;
+      setSizeDraft((cur) => (cur === draft ? null : cur));
+    }
+    while (live() && fpsInput.current !== null) {
+      const draft = fpsInput.current;
+      const fps = readFps(draft);
+      if (fps === null) {
+        showNotice(FPS_HINT);
+        return false;
+      }
+      // 저장하지 못한 까닭은 settingsSync가 알린다
+      if (!(await saveSettings({ fps }))) return false;
+      if (fpsInput.current === draft) fpsInput.current = null;
+      setFpsDraft((cur) => (cur === draft ? null : cur));
+    }
+    return live();
+  }, [applySize, saveSettings, showNotice]);
+  const applyInputsRef = useRef(applyInputs);
+  applyInputsRef.current = applyInputs;
+
+  /** 저장 중인 설정과 입력 중인 값을 모두 적용한 뒤의 실제 설정. 하나라도 실패했거나 취소했으면 null. */
+  const settleInputs = useCallback(async (live: () => boolean): Promise<Settings | null> => {
+    if (!(await settingsSync.settled())) return null;
+    // Enter로 적용하는 중에 녹화를 눌렀을 수 있다
+    if (sizing.current && !(await sizing.current)) return null;
+    if (!(await applyInputsRef.current(live))) return null;
+    return settingsSync.settled();
+  }, [settingsSync]);
+
   const beginRecord = useCallback(async () => {
     if (startPending.current || starting.current || !settings) return;
     const expectedAudio = settings.recDirectSave && settings.recDirectSaveAudio;
@@ -536,7 +645,10 @@ export default function Recorder() {
     startPending.current = request;
     try {
       setPreparing(true);
-      const [epoch, actual] = await Promise.all([api.recStartEpoch(), settingsSync.settled()]);
+      const [epoch, actual] = await Promise.all([
+        api.recStartEpoch(),
+        settleInputs(() => startPending.current === request),
+      ]);
       if (!actual || startPending.current !== request) return;
       // 버튼을 누를 때 보던 소리 설정이 달라졌다면 새 값을 보여 준 뒤 다시 시작하게 한다.
       if (expectedAudio !== (actual.recDirectSave && actual.recDirectSaveAudio)) {
@@ -561,7 +673,7 @@ export default function Recorder() {
         setPreparing(false);
       }
     }
-  }, [selectedSec, settings, settingsSync, showNotice]);
+  }, [selectedSec, settings, settleInputs, showNotice]);
 
   const toggleRecord = useCallback(async () => {
     if (recording || startPending.current) {
@@ -588,6 +700,22 @@ export default function Recorder() {
       await beginRecord();
       return;
     }
+    // 입력 중인 값은 카운트다운 전에 적용해, 세는 동안 실제로 녹화할 틀을 보여 준다. 기다리는 동안 다시 누르면 취소한다.
+    if (sizeInput.current || fpsInput.current !== null || sizing.current) {
+      const request = Symbol();
+      startPending.current = request;
+      setPreparing(true);
+      let ready = false;
+      try {
+        ready = (await settleInputs(() => startPending.current === request)) !== null;
+      } catch (e) {
+        if (startPending.current === request) showNotice(errText(e));
+      }
+      if (startPending.current !== request) return;
+      startPending.current = null;
+      setPreparing(false);
+      if (!ready) return;
+    }
     let left = sec;
     setCountdown(left);
     countdownTimer.current = window.setInterval(() => {
@@ -600,7 +728,7 @@ export default function Recorder() {
         setCountdown(left);
       }
     }, 1000);
-  }, [recording, invalidTimer, applyTimer, settings, layout, retryLoad, cancelCountdown, cancelStart, beginRecord, showNotice]);
+  }, [recording, invalidTimer, applyTimer, settings, layout, retryLoad, cancelCountdown, cancelStart, settleInputs, beginRecord, showNotice]);
   toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
@@ -832,9 +960,12 @@ export default function Recorder() {
         await win.setPosition(new PhysicalPosition(pos.x + dir[0] * step, pos.y + dir[1] * step));
         return;
       }
-      const n = Number(e.key) - 1;
-      if (e.ctrlKey && n >= 0 && n < 4 && !recording) {
+      const slot = positionKey(e);
+      if (slot !== null && !recording) {
         e.preventDefault();
+        // 누르고 있는 동안 같은 위치를 거듭 저장하지 않는다
+        if (e.shiftKey && e.repeat) return;
+        const n = slot - 1;
         const positions = [...settings.savedPositions];
         while (positions.length < 4) positions.push(null);
         if (e.shiftKey) {
@@ -1083,11 +1214,17 @@ export default function Recorder() {
 
   const commitSize = () => {
     if (!sizeDraft) return;
-    const w = parseInt(sizeDraft.w, 10);
-    const h = parseInt(sizeDraft.h, 10);
+    const size = readSize(sizeDraft);
     setSizeDraft(null);
-    if (w >= 16 && h >= 16) setHoleSize(w, h);
-    else showNotice("가로·세로는 16 이상의 숫자로 입력해 주세요");
+    if (size) void applySize(...size);
+    else showNotice(SIZE_HINT);
+  };
+  const commitFps = () => {
+    if (fpsDraft === null) return;
+    const fps = readFps(fpsDraft);
+    setFpsDraft(null);
+    if (fps !== null) void saveSettings({ fps });
+    else showNotice(FPS_HINT);
   };
 
   return (
@@ -1246,25 +1383,12 @@ export default function Recorder() {
                       value={fpsDraft}
                       onChange={(e) => setFpsDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Escape") setFpsDraft(null);
-                        if (e.key !== "Enter") return;
-                        const fps = Math.round(Number(fpsDraft));
-                        setFpsDraft(null);
-                        if (fps >= 1 && fps <= 100) saveSettings({ fps });
-                        else showNotice("FPS는 1~100 사이로 입력해 주세요");
+                        if (e.key === "Enter") commitFps();
+                        else if (e.key === "Escape") setFpsDraft(null);
                       }}
                     />
                     FPS
-                    <button
-                      className="rec-btn icon small"
-                      onClick={() => {
-                        const fps = Math.round(Number(fpsDraft));
-                        setFpsDraft(null);
-                        if (fps >= 1 && fps <= 100) saveSettings({ fps });
-                        else showNotice("FPS는 1~100 사이로 입력해 주세요");
-                      }}
-                      title="적용"
-                    >
+                    <button className="rec-btn icon small" onClick={commitFps} title="적용">
                       <IconCheck size={14} />
                     </button>
                     <button className="rec-btn icon small" onClick={() => setFpsDraft(null)} title="취소 (Esc)">
