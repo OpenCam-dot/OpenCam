@@ -2348,7 +2348,8 @@ fn publish_with_check(
             };
             #[cfg(not(windows))]
             let written = if track { file_state(src)? } else { None };
-            let backup = replace_file(src, dst, &stage, more, originals[index])
+            // 마지막 파일도 교체한 뒤 확인에 실패할 수 있으므로, 확인할 파일은 모두 원본을 남긴다.
+            let backup = replace_file(src, dst, &stage, track, originals[index])
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
             #[cfg(windows)]
             let written = written
@@ -2403,6 +2404,12 @@ fn publish_with_check(
     result
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    /// 테스트용: 이 스레드에서 저장하면 파일을 옮긴 뒤 번호를 읽지 못한 것으로 한다.
+    pub(crate) static FAIL_AFTER_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct FileState {
     #[cfg(windows)]
@@ -2418,6 +2425,10 @@ impl FileState {
     // FAT에서는 폴더를 옮기면 파일 번호가 바뀔 수 있다. 크기와 시각은 옮기기 전 값을 지킨다.
     #[cfg(windows)]
     fn after_move(self, file: &std::fs::File) -> Result<Self> {
+        #[cfg(test)]
+        if FAIL_AFTER_MOVE.get() {
+            bail!("파일 번호 읽기 실패");
+        }
         Ok(Self { id: opened_id(file)?, ..self })
     }
 
@@ -2536,7 +2547,7 @@ fn move_new(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 마지막 파일은 교체에 성공하면 작업이 끝나므로 원본을 따로 보관할 필요가 없다.
+/// 되돌리거나 교체 뒤에 확인할 일이 없는 파일만 원본을 따로 보관하지 않는다.
 fn replace_file(
     src: &Path,
     dst: &Path,
@@ -4284,35 +4295,64 @@ mod tests {
     #[test]
     fn unreadable_moved_id_keeps_backup_and_restores_earlier_files() -> Result<()> {
         use std::fs;
-        let dir = image_test_dir("unverified_move");
-        let paths = ["1.png", "2.png", "3.png"].map(|name| dir.join(name));
-        for path in &paths {
-            fs::write(path, b"old")?;
+        // 하나뿐인 파일과 마지막 파일도 교체한 뒤 확인에 실패할 수 있다.
+        for (failed, total) in [(2, 3), (1, 1), (3, 3)] {
+            let dir = image_test_dir(&format!("unverified_move_{failed}_{total}"));
+            let paths: Vec<_> = (1..=total).map(|n| dir.join(format!("{n}.png"))).collect();
+            for path in &paths {
+                fs::write(path, b"old")?;
+            }
+            let confirmed = existing_files(&paths, || Ok(()))?;
+            let count = std::cell::Cell::new(0);
+            let error = publish_with_check(
+                &paths,
+                Some(&confirmed),
+                || Ok(()),
+                |_, path| Ok(fs::write(path, b"new")?),
+                |before, file| {
+                    count.set(count.get() + 1);
+                    if count.get() == failed {
+                        bail!("파일 번호 읽기 실패");
+                    }
+                    before.after_move(file)
+                },
+            )
+            .unwrap_err();
+            assert!(error.is::<UnverifiedMove>());
+            for (i, path) in paths.iter().enumerate() {
+                // 확인하지 못한 파일은 건드리지 않고 나머지는 원본을 지킨다.
+                let expected: &[u8] = if i + 1 == failed { b"new" } else { b"old" };
+                assert_eq!(fs::read(path)?, expected, "{failed}/{total}: {}", path.display());
+            }
+            let backup = fs::read_dir(&dir)?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_dir())
+                .with_context(|| format!("{failed}/{total}: 복구용 원본이 없습니다"))?;
+            assert!(format!("{error:#}").contains(backup.to_str().unwrap()));
+            assert_eq!(fs::read(backup.join(format!("{failed}.png")))?, b"old");
+            fs::remove_dir_all(dir)?;
         }
-        let confirmed = existing_files(&paths, || Ok(()))?;
-        let count = std::cell::Cell::new(0);
-        let error = publish_with_check(
-            &paths,
-            Some(&confirmed),
-            || Ok(()),
-            |_, path| Ok(fs::write(path, b"new")?),
-            |before, file| {
-                count.set(count.get() + 1);
-                if count.get() == 2 {
-                    bail!("파일 번호 읽기 실패");
-                }
-                before.after_move(file)
-            },
-        )
-        .unwrap_err();
-        assert!(error.is::<UnverifiedMove>());
-        assert_eq!(fs::read(&paths[0])?, b"old");
-        assert_eq!(fs::read(&paths[1])?, b"new");
-        assert_eq!(fs::read(&paths[2])?, b"old");
-        let backup = fs::read_dir(&dir)?.flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
-        assert!(format!("{error:#}").contains(backup.to_str().unwrap()));
-        assert_eq!(fs::read(backup.join("2.png"))?, b"old");
-        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_overwrite_leaves_no_backup_after_success() -> Result<()> {
+        use std::fs;
+        for total in [1, 3] {
+            let dir = image_test_dir(&format!("verified_move_{total}"));
+            let paths: Vec<_> = (1..=total).map(|n| dir.join(format!("{n}.png"))).collect();
+            for path in &paths {
+                fs::write(path, b"old")?;
+            }
+            let confirmed = existing_files(&paths, || Ok(()))?;
+            write_files(&paths, Some(&confirmed), || Ok(()), |_, path| Ok(fs::write(path, b"new")?))?;
+            for path in &paths {
+                assert_eq!(fs::read(path)?, b"new");
+            }
+            assert_eq!(fs::read_dir(&dir)?.count(), total, "임시 폴더나 백업이 남았습니다");
+            fs::remove_dir_all(dir)?;
+        }
         Ok(())
     }
 

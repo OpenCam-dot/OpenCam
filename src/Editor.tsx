@@ -116,7 +116,7 @@ const ZOOM_MAX = 8;
 // 재생할 때 미리 불러 둘 프레임 수 (프레임 그림을 만드는 스레드가 많아야 4개다)
 const PRELOAD_AHEAD = 4;
 
-const EMPTY: ProjectView = { revision: 0, frames: [], canUndo: false, canRedo: false, dirty: false, selection: null, message: null, memoryBytes: 0 };
+const EMPTY: ProjectView = { revision: 0, frames: [], canUndo: false, canRedo: false, undoClears: false, redoClears: false, dirty: false, selection: null, message: null, memoryBytes: 0 };
 
 export default function Editor() {
   const [view, setView] = useState<ProjectView>(EMPTY);
@@ -283,6 +283,15 @@ export default function Editor() {
     }
   }, [showToast]);
 
+  // 설정에서 되돌리기를 끄면 기록이 줄어든다. 프레임·선택·열린 도구는 두고 되돌리기 상태만 맞춘다.
+  const syncHistory = useCallback(async () => {
+    const id = openId.current;
+    const v = await api.projectView().catch(() => null);
+    if (!v || id !== openId.current) return;
+    const { revision, canUndo, canRedo, undoClears, redoClears, memoryBytes } = v;
+    setView((cur) => (cur.revision === revision ? { ...cur, canUndo, canRedo, undoClears, redoClears, memoryBytes } : cur));
+  }, []);
+
   useEffect(() => {
     void readSettings().then((s) => {
       if (s?.checkUpdates && !import.meta.env.DEV) checkForUpdate();
@@ -292,7 +301,12 @@ export default function Editor() {
     api.takeStartupNotice().then((m) => m && showToast(m));
     const un = [
       listen("project-changed", () => { loaded = load(); }),
-      listen("settings-changed", () => void readSettings()),
+      // 설정 저장과 가져오기 모두 이 이벤트로 알린다 (단축키 등록만 실패한 때도)
+      // 값은 되돌리기 사용 여부가 바뀌었는지다. 그대로면 모든 프레임 정보를 다시 받지 않는다.
+      listen<boolean>("settings-changed", (e) => {
+        void readSettings();
+        if (e.payload) void syncHistory();
+      }),
       listen<string>("notice", (e) => showToast(e.payload)),
       listen("open-settings", () => {
         if (deletingRef.current) return;
@@ -320,7 +334,7 @@ export default function Editor() {
       }),
     ];
     return () => un.forEach((p) => p.then((f) => f()));
-  }, [load, readSettings, showToast, blockWhileAppending, openNewDialog]);
+  }, [load, readSettings, syncHistory, showToast, blockWhileAppending, openNewDialog]);
 
   // 미리보기 자리의 크기를 잰다 ("맞춤" 배율의 기준). 자리가 새로 그려져도 다시 붙고,
   // 창이 숨겨지거나 최소화되어 0이 될 때는 무시한다 (그 값이 남으면 맞춤이 5%가 됐다).
@@ -516,7 +530,8 @@ export default function Editor() {
     const n = v.frames.length;
     if (n > 0) fromRecorder.current = false;
     if (!n) {
-      setDialog(null);
+      // 설정 창은 프레임과 상관없으므로 고치던 값을 그대로 둔다.
+      setDialog((d) => (d === "settings" ? d : null));
       setModeRaw(null);
       setMenu(null);
       setAnchor(0);
@@ -559,14 +574,35 @@ export default function Editor() {
   );
 
   const run = useCallback(async (op: EditOp) => {
-    if ((op.op === "delete" || op.op === "cut") && op.sel.length === frames.length) {
-      const id = openId.current;
-      if (toolDirty.current.size && !(await discardToolChanges())) return false;
-      if (settings?.enableUndo === false && !(await confirmAsk("되돌리기가 꺼져 있어 전체 삭제를 취소할 수 없습니다. 모두 지울까요?", "모두 지우기"))) return false;
-      if (id !== openId.current || latest.current.expected.revision !== view.revision) return false;
+    const removing = op.op === "delete" || op.op === "cut";
+    // 타임라인이 비면 열린 도구가 닫힌다. 되돌리기와 다시 실행으로 비는 때도 같다.
+    const clears = op.op === "undo" ? view.undoClears : op.op === "redo" ? view.redoClears
+      : removing && op.sel.length === frames.length;
+    if (!clears || busyRef.current) return exec(() => api.edit(op));
+    const id = openId.current;
+    const changed = () => id !== openId.current || latest.current.expected.revision !== view.revision;
+    // 화면의 설정은 못 읽었거나 늦을 수 있어 실제 편집 상태를 묻는다. 확인하지 못하면(null) 되돌릴 수 없다고 본다.
+    let undoable: boolean | null = true;
+    if (removing) {
+      // 답을 기다리는 동안 새 창에 입력하거나 다른 편집을 시작하면 뒤늦은 삭제가 덮으므로 편집 중처럼 잠근다.
+      setBusy(true);
+      setPlaying(false);
+      undoable = await api.undoEnabled().catch(() => null);
+      // 그사이 새 작업을 불러왔다면 지금 잠금은 그 작업의 것이므로 풀지 않는다.
+      if (id !== openId.current) return false;
+      setBusy(false);
     }
-    return exec(() => api.edit(op));
-  }, [exec, discardToolChanges, settings?.enableUndo, frames.length, view.revision]);
+    if (changed() || !(await discardToolChanges())) return false;
+    if (!undoable) {
+      const reason = undoable === null
+        ? "되돌리기를 쓸 수 있는지 확인하지 못했습니다. 전체 삭제를 취소하지 못할 수 있습니다."
+        : "되돌리기가 꺼져 있어 전체 삭제를 취소할 수 없습니다.";
+      if (changed() || !(await confirmAsk(`${reason} 모두 지울까요?`, "모두 지우기"))) return false;
+    }
+    if (changed()) return false;
+    const request: EditOp = removing && !undoable ? { ...op, permanent: true } : op;
+    return exec(() => api.edit(request));
+  }, [exec, discardToolChanges, setBusy, frames.length, view.revision, view.undoClears, view.redoClears]);
 
   // 실패하거나 다른 처리가 먼저 시작됐으면 도구와 입력한 내용을 그대로 둔다.
   const applyTool = async (task: () => Promise<ProjectView>) => {
@@ -835,7 +871,8 @@ export default function Editor() {
       await api.saveFrameImage(current, chosen, revision).finally(syncDirty);
       if (!changed()) showToast("이미지로 저장했습니다");
     } catch (e) {
-      if (!changed()) showToast(errText(e));
+      // 원본을 보관한 폴더를 안내할 수 있으므로 사라지는 알림 대신 창으로 보여 준다.
+      if (!changed()) await alertAsk(errText(e));
     } finally {
       if (id === openId.current) setBusy(false);
     }

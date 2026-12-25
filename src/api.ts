@@ -162,6 +162,9 @@ export interface ProjectView extends OpenTarget {
   frames: FrameInfo[];
   canUndo: boolean;
   canRedo: boolean;
+  /** 되돌리기·다시 실행을 누르면 타임라인이 비는가 */
+  undoClears: boolean;
+  redoClears: boolean;
   selection: number[] | null;
   message: string | null;
   /** 편집에 쓰는 메모리(바이트, 되돌리기·다시 실행 기록 포함) */
@@ -363,7 +366,8 @@ export interface OverlayMeta {
 }
 
 export type EditOp =
-  | { op: "delete"; sel: number[] }
+  // permanent: 되돌릴 수 없는 전체 삭제에 사용자가 동의했다
+  | { op: "delete"; sel: number[]; permanent?: boolean }
   | { op: "deleteUnselected"; sel: number[] }
   | { op: "cutRange"; begin: number; end: number }
   | { op: "reverse"; sel: number[] }
@@ -374,7 +378,7 @@ export type EditOp =
   | { op: "move"; sel: number[]; dir: number }
   | { op: "moveToEnd"; sel: number[]; toFront: boolean; copy: boolean }
   | { op: "copy"; sel: number[] }
-  | { op: "cut"; sel: number[] }
+  | { op: "cut"; sel: number[]; permanent?: boolean }
   | { op: "paste"; at: number }
   | { op: "reduce"; sel: number[]; mode: "even" | "odd" | "nth"; n: number; keepSpeed: boolean }
   | {
@@ -439,6 +443,8 @@ export const api = {
   setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
   projectView: () => invoke<ProjectView>("project_view"),
   projectDirty: () => invoke<boolean>("project_dirty"),
+  /** 지금 편집에 실제로 적용된 되돌리기 사용 여부 */
+  undoEnabled: () => invoke<boolean>("undo_enabled"),
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),
   trimBounds: () => invoke<[number, number, number, number] | null>("trim_bounds"),
   defaultSavePath: (ext: string) => invoke<string>("default_save_path", { ext }),

@@ -196,21 +196,39 @@ impl Project {
     }
 
     /// 되돌리기 사용을 켜고 끈다. 끄면 쌓아 둔 기록은 버린다 (메모리를 돌려받고, 끈 뒤의 편집을 건너뛰어 되돌리지 않게).
-    pub fn set_undo_enabled(&mut self, on: bool) {
+    /// 타임라인을 비운 상태라면 비우기 직전 작업은 여기에만 있으므로 그 한 단계만 남긴다.
+    /// 사용 여부가 실제로 바뀌었으면 true.
+    pub fn set_undo_enabled(&mut self, on: bool) -> bool {
+        // 다른 설정만 바꿔 저장했을 때는 남겨 둔 한 단계를 그대로 둔다.
+        if self.undo_enabled == on {
+            return false;
+        }
         self.undo_enabled = on;
         if !on {
+            let last = if self.frames.is_empty() { self.undo.pop() } else { None };
             self.undo.clear();
+            self.undo.extend(last.filter(|frames| !frames.is_empty()));
             self.redo.clear();
         }
+        true
+    }
+
+    /// 지금 지우면 되돌리기로 복구할 수 없는 전체 삭제인가
+    pub fn clears_without_undo(&self, sel: &[usize]) -> bool {
+        !self.undo_enabled && !self.frames.is_empty() && self.sel(sel).len() == self.frames.len()
     }
 
     /// 편집하기 직전에 부른다
     fn checkpoint(&mut self) {
-        if self.undo_enabled {
+        // 되돌리기를 껐어도 남겨 둔 작업이 있는 빈 화면에 붙일 때는 이어서 기록해, 잘못 붙여도 그 작업을 잃지 않게 한다.
+        if self.undo_enabled || (self.frames.is_empty() && self.can_undo()) {
             self.undo.push(self.frames.clone());
             if self.undo.len() > MAX_UNDO {
                 self.undo.remove(0);
             }
+        } else {
+            // 기록하지 않는 편집을 건너뛰어 옛 상태로 돌아가지 않게 한다.
+            self.undo.clear();
         }
         self.redo.clear();
         self.dirty = true;
@@ -247,6 +265,16 @@ impl Project {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// 되돌리면 타임라인이 비는가 (빈 화면에 붙여 넣은 직후 등)
+    pub fn undo_clears(&self) -> bool {
+        self.undo.last().is_some_and(Vec::is_empty)
+    }
+
+    /// 다시 실행하면 타임라인이 비는가 (전체 삭제를 되돌린 직후 등)
+    pub fn redo_clears(&self) -> bool {
+        self.redo.last().is_some_and(Vec::is_empty)
     }
 
     pub fn set_initial(&mut self) {
@@ -1426,6 +1454,47 @@ mod tests {
         p.delete(&[0]);
         assert!(p.undo());
         assert_eq!(p.frames.len(), 3);
+    }
+
+    #[test]
+    fn turning_undo_off_on_an_empty_timeline_keeps_the_deleted_work() {
+        let all = [0, 1, 2];
+        let delays = |frames: &[Frame]| frames.iter().map(|f| f.delay_ms).collect::<Vec<_>>();
+        let mut p = Project { undo_enabled: true, ..Default::default() };
+        p.load((0..3).map(|i| solid(2, 2, i, 10)).collect());
+        p.copy(&[0]);
+        p.set_delay(&[], 50);
+        p.delete(&all);
+        assert!(p.set_undo_enabled(false));
+        // 마지막 한 단계만 남고 자동 복구에도 그대로 쓴다. 다른 설정을 저장해도 사라지지 않는다.
+        assert!(!p.set_undo_enabled(false));
+        assert!(p.can_undo() && !p.can_redo() && p.dirty);
+        assert_eq!(delays(p.frames_for_autosave()), [50, 50, 50]);
+        assert!(p.undo() && !p.can_undo());
+        assert_eq!(delays(&p.frames), [50, 50, 50]);
+        assert!(p.redo_clears() && p.redo() && p.frames.is_empty());
+
+        // 빈 화면에 붙인 것까지는 차례로 되돌릴 수 있다.
+        assert!(p.paste(0) && p.undo_clears());
+        assert!(p.undo() && p.frames.is_empty());
+        assert!(p.undo());
+        assert_eq!(delays(&p.frames), [50, 50, 50]);
+        assert!(p.redo() && p.redo());
+        assert_eq!(p.frames.len(), 1);
+
+        // 그다음 편집부터는 끈 설정대로 기록하지 않고 옛 상태로 건너뛰지도 않는다.
+        p.set_delay(&[], 80);
+        assert!(!p.can_undo() && !p.can_redo());
+        p.delete(&[0]);
+        assert!(!p.undo() && p.frames_for_autosave().is_empty());
+
+        // 새 작업을 열면 남겨 둔 기록도 없다.
+        p.set_undo_enabled(true);
+        p.load(vec![solid(2, 2, 0, 10)]);
+        p.delete(&[0]);
+        p.set_undo_enabled(false);
+        p.load(vec![solid(2, 2, 9, 10)]);
+        assert!(!p.can_undo() && !p.can_redo());
     }
 
     #[test]

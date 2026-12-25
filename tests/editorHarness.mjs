@@ -51,7 +51,7 @@ export function harness() {
     importVideo: () => { actions.push("동영상"); return files.promise; },
     newBlank: () => { actions.push("빈 영상"); return files.promise; },
     makeCollage: () => { actions.push("콜라주"); return files.promise; },
-    projectView: async () => ({ revision: 1, frames: [{ delayMs: 50 }], dirty: true }),
+    projectView: async () => ({ revision: 1, frames: [{ delayMs: 50 }], dirty: true }), undoEnabled: async () => true,
     showRecorder: ({ revision }) => { steps.push("녹화"); actions.push("녹화 틀"); return revision + 1; },
     quitApp: () => { steps.push("종료"); actions.push("끝내기"); },
   };

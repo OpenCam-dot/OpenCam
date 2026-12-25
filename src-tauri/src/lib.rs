@@ -943,14 +943,15 @@ fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> C
     let on_top = settings.always_on_top;
     let enable_undo = settings.enable_undo;
     commit_settings(&state.settings, settings, settings::save)?;
-    state.project.lock().set_undo_enabled(enable_undo);
+    let undo_changed = state.project.lock().set_undo_enabled(enable_undo);
     if let Ok(r) = recorder_window(&app) {
         let _ = r.set_always_on_top(on_top);
     }
     // 단축키 등록이 실패해도 설정은 이미 바뀌었으므로 다른 창에 먼저 알린다.
     // 알리지 않으면 다른 창이 옛 설정을 들고 있다가 통째로 저장해 방금 바꾼 값을 되돌렸다.
     let hotkeys = register_hotkeys(&app);
-    let _ = app.emit("settings-changed", ());
+    // 편집 창은 되돌리기 사용 여부가 바뀐 때만 기록 상태를 다시 읽는다.
+    let _ = app.emit("settings-changed", undo_changed);
     hotkeys
 }
 
@@ -1080,6 +1081,9 @@ struct ProjectView {
     frames: Vec<FrameInfo>,
     can_undo: bool,
     can_redo: bool,
+    /// 되돌리기·다시 실행을 누르면 타임라인이 비는가 (열린 도구를 닫기 전에 묻는다)
+    undo_clears: bool,
+    redo_clears: bool,
     dirty: bool,
     /// 편집 뒤 바뀐 선택 (앞뒤 이동 등)
     selection: Option<Vec<usize>>,
@@ -1094,6 +1098,8 @@ fn view(p: &Project, selection: Option<Vec<usize>>, message: Option<String>) -> 
         frames: p.infos(),
         can_undo: p.can_undo(),
         can_redo: p.can_redo(),
+        undo_clears: p.undo_clears(),
+        redo_clears: p.redo_clears(),
         dirty: p.dirty,
         selection,
         message,
@@ -1104,7 +1110,8 @@ fn view(p: &Project, selection: Option<Vec<usize>>, message: Option<String>) -> 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum EditOp {
-    Delete { sel: Vec<usize> },
+    /// permanent: 되돌릴 수 없는 전체 삭제에 사용자가 동의했다
+    Delete { sel: Vec<usize>, #[serde(default)] permanent: bool },
     DeleteUnselected { sel: Vec<usize> },
     CutRange { begin: usize, end: usize },
     Reverse { sel: Vec<usize> },
@@ -1115,7 +1122,7 @@ enum EditOp {
     Move { sel: Vec<usize>, dir: i32 },
     MoveToEnd { sel: Vec<usize>, to_front: bool, copy: bool },
     Copy { sel: Vec<usize> },
-    Cut { sel: Vec<usize> },
+    Cut { sel: Vec<usize>, #[serde(default)] permanent: bool },
     Paste { at: usize },
     Reduce { sel: Vec<usize>, mode: ReduceMode, n: usize, keep_speed: bool },
     ReduceSimilar { sel: Vec<usize>, similarity: u32, tolerance: u32, time_limit_ms: Option<u32>, keep_speed: bool },
@@ -1144,6 +1151,22 @@ fn project_dirty(state: State<AppState>) -> bool {
     state.project.lock().dirty
 }
 
+/// 지금 편집에 실제로 적용된 되돌리기 사용 여부. 화면이 가진 설정은 늦거나 아직 못 읽었을 수 있다.
+#[tauri::command]
+fn undo_enabled(state: State<AppState>) -> bool {
+    state.project.lock().undo_enabled
+}
+
+/// 화면에서 확인한 뒤 되돌리기 설정이 바뀌었어도 동의 없이 되돌릴 수 없는 전체 삭제를 하지 않는다.
+fn check_edit(p: &Project, op: &EditOp) -> CmdResult<()> {
+    if let EditOp::Delete { sel, permanent: false } | EditOp::Cut { sel, permanent: false } = op
+        && p.clears_without_undo(sel)
+    {
+        return Err("되돌리기가 꺼져 있어 전체 삭제를 멈췄습니다. 다시 시도하면 삭제할지 묻습니다".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
     // 화면에서 확인한 크기를 실제로 메모리를 잡기 전에도 검사한다.
@@ -1156,10 +1179,11 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut p = state.project.lock();
+        check_edit(&p, &op)?;
         let mut selection = None;
         let mut message = None;
         match op {
-            EditOp::Delete { sel } => p.delete(&sel),
+            EditOp::Delete { sel, .. } => p.delete(&sel),
             EditOp::DeleteUnselected { sel } => p.delete_unselected(&sel),
             EditOp::CutRange { begin, end } => p.cut_range(begin, end),
             EditOp::Reverse { sel } => p.reverse(&sel),
@@ -1170,7 +1194,7 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             EditOp::Move { sel, dir } => selection = Some(p.move_by(&sel, dir)),
             EditOp::MoveToEnd { sel, to_front, copy } => p.move_to_end(&sel, to_front, copy),
             EditOp::Copy { sel } => p.copy(&sel),
-            EditOp::Cut { sel } => p.cut(&sel),
+            EditOp::Cut { sel, .. } => p.cut(&sel),
             EditOp::Paste { at } => {
                 if !p.paste(at) {
                     message = Some("붙여넣을 프레임이 없거나 크기가 다릅니다".into());
@@ -2218,11 +2242,19 @@ fn write_chosen(
     })
 }
 
+/// 설정과 안내 문서는 편집본을 담지 않는다. 저장이 어떻게 끝나도 편집본의 저장 상태는 바꾸지 않는다.
 fn write_document(project: &Mutex<Project>, path: PathBuf, version: Option<String>, text: &str) -> anyhow::Result<()> {
-    if version.as_deref().is_some_and(|v| project.lock().is_saved_file(v)) {
-        anyhow::bail!("현재 작업의 저장본입니다. 다른 이름으로 저장해 주세요");
-    }
-    write_chosen(project, path, version, |tmp| Ok(std::fs::write(tmp, text)?))
+    // 쓰는 사이에 현재 작업의 저장본이 됐을 수도 있어 교체 직전에도 확인한다.
+    let not_saved_work = || {
+        if version.as_deref().is_some_and(|v| project.lock().is_saved_file(v)) {
+            anyhow::bail!("현재 작업의 저장본입니다. 다른 이름으로 저장해 주세요");
+        }
+        Ok(())
+    };
+    let confirmed: export::Overwrites = version.iter().map(|v| (path.clone(), v.clone())).collect();
+    export::write_files(std::slice::from_ref(&path), Some(&confirmed), not_saved_work, |_, tmp| {
+        Ok(std::fs::write(tmp, text)?)
+    })
 }
 
 /// 파일 하나 고르기
@@ -3045,6 +3077,7 @@ pub fn run() {
             set_settings,
             project_view,
             project_dirty,
+            undo_enabled,
             edit,
             trim_bounds,
             default_save_path,
@@ -3181,6 +3214,93 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(project.lock().dirty, !changed);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unverified_document_keeps_the_project_state_but_an_unverified_image_protects_it() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("opencam_unverified_document_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (n, kind) in ["설정", "안내 문서", "그림"].into_iter().enumerate() {
+            for existing in [true, false] {
+                let state = AppState::new(Settings::default());
+                let work = dir.join(format!("작업_{n}_{existing}.png"));
+                fs::write(&work, b"work").unwrap();
+                {
+                    let mut p = state.project.lock();
+                    p.load(open_frames(1));
+                    let revision = p.revision;
+                    p.mark_saved(revision, [export::media_version_at(&work).unwrap()]);
+                }
+                let shown = open_target(&state);
+                let folder = dir.join(format!("{n}_{existing}"));
+                fs::create_dir(&folder).unwrap();
+                let path = folder.join("파일.png");
+                if existing {
+                    fs::write(&path, b"old").unwrap();
+                }
+                let version = export::file_version(&path).unwrap();
+                let name = path.to_string_lossy().into_owned();
+                // 실제 저장 경로를 그대로 쓰고, 옮긴 파일의 번호를 읽는 단계만 실패시킨다.
+                export::FAIL_AFTER_MOVE.set(true);
+                let error = match kind {
+                    "설정" => write_settings(&state.project, name, version, Settings::default()).unwrap_err(),
+                    "안내 문서" => write_readme(&state.project, Some(path.clone())).unwrap_err(),
+                    _ => write_chosen(&state.project, path.clone(), version, |tmp| write_image(tmp, 1, 1, &[1, 2, 3, 255], 90))
+                        .map_err(|e| format!("{e:#}"))
+                        .unwrap_err(),
+                };
+                export::FAIL_AFTER_MOVE.set(false);
+                assert!(error.contains("확인할 수 없습니다"), "{error}");
+                let backup = fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir());
+                assert_eq!(backup.is_some(), existing, "{kind}");
+                if let Some(backup) = backup {
+                    assert!(error.contains(backup.to_str().unwrap()), "{error}");
+                    assert_eq!(fs::read(backup.join("파일.png")).unwrap(), b"old");
+                }
+                // 화면은 저장된 상태로 알고 있다. 문서 때문에 새 녹화와 종료가 막히면 안 된다.
+                let image = kind == "그림";
+                assert_eq!(state.project.lock().dirty, image, "{kind}");
+                assert_eq!(switch_to_recorder(&state, shown, || Err("창 표시 중단".into()), || {}).unwrap_err() == "창 표시 중단", !image);
+                assert_eq!(prepare_quit(&state, shown).is_ok(), !image, "{kind}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn permanent_clear_needs_consent_only_when_undo_is_really_off() {
+        let op = |json: &str| serde_json::from_str::<EditOp>(json).unwrap();
+        let mut p = Project::default();
+        p.load([open_frames(1), open_frames(2)].concat());
+        for name in ["delete", "cut"] {
+            let all = op(&format!(r#"{{"op":"{name}","sel":[0,1]}}"#));
+            let one = op(&format!(r#"{{"op":"{name}","sel":[1]}}"#));
+            let agreed = op(&format!(r#"{{"op":"{name}","sel":[0,1],"permanent":true}}"#));
+            p.set_undo_enabled(false);
+            assert!(check_edit(&p, &all).is_err());
+            assert!(check_edit(&p, &one).is_ok() && check_edit(&p, &agreed).is_ok());
+            p.set_undo_enabled(true);
+            assert!(check_edit(&p, &all).is_ok());
+        }
+    }
+
+    #[test]
+    fn view_reports_history_that_would_clear_the_timeline() {
+        let mut p = Project::default();
+        p.set_undo_enabled(true);
+        p.load(open_frames(1));
+        p.cut(&[0]);
+        p.set_undo_enabled(false);
+        let shown = view(&p, None, None);
+        assert!(shown.can_undo && !shown.undo_clears && !shown.can_redo && !shown.redo_clears);
+        assert!(p.undo());
+        let shown = view(&p, None, None);
+        assert!(!shown.can_undo && shown.can_redo && shown.redo_clears);
+        assert!(p.redo() && p.paste(0));
+        let shown = view(&p, None, None);
+        assert!(shown.can_undo && shown.undo_clears && !shown.can_redo);
     }
 
     #[test]
