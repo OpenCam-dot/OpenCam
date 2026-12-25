@@ -4,24 +4,24 @@ OpenCam은 한국어로 사용할 수 있는 Windows용 화면 녹화·편집 �
 
 ## 다운로드
 
-**OpenCam 1.2.10**는 Windows 10·11 x64용입니다. 설치판과 포터블판 중 **하나만** 받으세요. 둘 다 녹화와 편집을 지원합니다.
+**OpenCam 1.2.11**는 Windows 10·11 x64용입니다. 설치판과 포터블판 중 **하나만** 받으세요. 둘 다 녹화와 편집을 지원합니다.
 
 | 다운로드 | 실행 방법 |
 | --- | --- |
-| **[설치판 (.exe)](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.10/OpenCam_1.2.10_x64-setup.exe)** | 설치 파일을 실행한 뒤 시작 메뉴에서 OpenCam을 엽니다. |
-| **[포터블판 (.zip)](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.10/OpenCam_1.2.10_x64_portable.zip)** | ZIP 전체를 한 폴더에 풀고 `OpenCam.exe`를 실행합니다. |
+| **[설치판 (.exe)](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.11/OpenCam_1.2.11_x64-setup.exe)** | 설치 파일을 실행한 뒤 시작 메뉴에서 OpenCam을 엽니다. |
+| **[포터블판 (.zip)](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.11/OpenCam_1.2.11_x64_portable.zip)** | ZIP 전체를 한 폴더에 풀고 `OpenCam.exe`를 실행합니다. |
 
-[릴리스 노트](https://github.com/OpenCam-dot/OpenCam/releases/tag/v1.2.10) · [SHA-256 확인값](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.10/SHA256SUMS.txt) · [모든 버전](https://github.com/OpenCam-dot/OpenCam/releases)
+[릴리스 노트](https://github.com/OpenCam-dot/OpenCam/releases/tag/v1.2.11) · [SHA-256 확인값](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.11/SHA256SUMS.txt) · [모든 버전](https://github.com/OpenCam-dot/OpenCam/releases)
 
 - PC에 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)이 없으면 설치판이 인터넷에서 받아 설치합니다. 포터블판을 쓸 때는 먼저 설치해 주세요.
 - 코드 서명이 없어 Windows에서 보호 안내가 표시될 수 있습니다. 실행 전에 파일 출처를 확인하고 SHA-256 값을 위 목록과 대조하세요.
 
-## 1.2.10에서 달라진 점
+## 1.2.11에서 달라진 점
 
-- **복구본은 직접 버릴 때까지 남습니다.** 복구한 뒤 다시 편집하면 변경한 작업을 따로 자동 저장합니다. 복구본이 쌓이면 [저장 위치와 복구](#저장-위치와-복구)를 참고해 필요 없는 작업을 지워 주세요.
-- **MP4로만 녹화할 때 CPU 사용량을 줄였습니다.** 지원하는 NVIDIA 그래픽 카드에서 일부 60 FPS 녹화 화면을 GPU에서 인코더로 바로 전달합니다. [적용 조건과 측정 결과](docs/mp4-gpu-recording-2026-12-16.md)
-- **잔상 미리보기**에 현재 프레임, 선택한 프레임, 전체 프레임 중 고른 범위와 크로마키 적용 순서를 반영합니다. 큰 영상의 흐림 처리와 256색 APNG 저장도 개선했습니다.
-- 녹화 종료 중 인코더가 응답하지 않을 때의 대기, 저장 취소와 파일 삭제, 구버전에서 수정한 문서의 보존 처리를 개선했습니다.
+- **편집하던 작업을 더 안전하게 지킵니다.** 저장한 움짤을 지우거나 그림 한 장으로 덮어쓰면, 새 녹화나 종료 전에 편집 내용을 버릴지 묻습니다. 휴지통을 쓸 수 없는 드라이브에서는 영구 삭제하기 전에 경고합니다.
+- **타임라인을 한 번에 비울 수 있습니다.** `Ctrl+A` 다음 `Delete`로 모두 지우고 `Ctrl+Z`로 되돌립니다. 재생 위치 막대를 움직인 뒤에도 편집 단축키를 바로 쓸 수 있습니다.
+- **마지막에 고른 크기와 설정으로 녹화합니다.** 해상도나 FPS를 입력하고 바로 `F2`를 눌러도 적용을 마친 뒤 시작합니다. 화면 밖으로 나가는 크기를 고르면 녹화 틀을 화면 안으로 옮깁니다. 다른 창에서 끈 녹음이 다시 켜지지 않습니다.
+- **녹화 중에는 녹화 틀의 최소화·닫기 단추를 누를 수 없습니다.** 작업 표시줄에서 최소화해도 화면이 검게 녹화되거나 녹화가 멈추지 않습니다.
 
 ## 처음 녹화하기
 
@@ -128,7 +128,7 @@ Copyright (C) 2026 JJ · [GPL-3.0-or-later](LICENSE)
 
 설치판과 포터블판은 사용 안내와 라이선스 전문을 `README.txt`에 모아 제공합니다. **설정 → 정보 → 오픈소스 라이선스**에서 인터넷 연결 없이 검색하고 저장할 수 있습니다.
 
-[OpenCam 1.2.10 소스](https://github.com/OpenCam-dot/OpenCam/tree/v1.2.10) · [내장 코덱 소스 ZIP](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.10/OpenCam_1.2.10_media-source.zip)
+[OpenCam 1.2.11 소스](https://github.com/OpenCam-dot/OpenCam/tree/v1.2.11) · [내장 코덱 소스 ZIP](https://github.com/OpenCam-dot/OpenCam/releases/download/v1.2.11/OpenCam_1.2.11_media-source.zip)
 
 [사용한 부품과 저작권 표시](THIRD_PARTY_NOTICES.md) · [라이선스 전문](THIRD_PARTY_LICENSES.txt) · [내장 코덱 고지](media/NOTICES.txt) · [초해상도 모델 라이선스](src-tauri/models/LICENSE-ESPCN.txt)
 
