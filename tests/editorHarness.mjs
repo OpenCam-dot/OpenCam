@@ -8,7 +8,7 @@ const editor = readFileSync(new URL("../src/Editor.tsx", import.meta.url), "utf8
 const dialogs = readFileSync(new URL("../src/dialogs.tsx", import.meta.url), "utf8");
 const modal = dialogs.slice(dialogs.indexOf("const modalStack"), dialogs.indexOf("export function Modal(")).replace("export ", "");
 const panelNames = editor.slice(editor.indexOf("const PANEL_DIALOGS"), editor.indexOf("type ImportRequest"));
-const keyboard = editor.slice(editor.indexOf("const frameAction ="), editor.indexOf("const scale = cur"));
+const keyboard = editor.slice(editor.indexOf("const selectFrame ="), editor.indexOf("const scale = cur"));
 const body = editor.slice(editor.indexOf("const EMPTY:"), editor.indexOf("const appendPaths ="))
   .replace("export default ", "").replace("import.meta.env.DEV", "true");
 const source = ts.createSourceFile("Editor.tsx", editor, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -28,7 +28,11 @@ ${keyboard}
   return { load, openPaths, openSave, backToRecorder, fromRecorder, reportDirty, toolDirty, toolApplyRef,
     view, setView, mode, setModeRaw, dialog, setDialog, importReq, busy, busyText, toast, setSettings,
     syncDirty, setSaveUncertain, saveUncertain, cancelImport, exec, shortcut, modalStack, openNewDialog, closeDialog, making,
-    loadError, replacePanel, saveImage, frameAction, setSel, cancelTool, startDelete, finishDelete,
+    loadError, replacePanel, saveImage, frameAction, setSel, sel, current, selectFrame, cancelTool, startDelete, finishDelete,
+    settings, readSettings, settingsError, cancelPanel, menu, setMenu, run,
+    onMenu: ${handler("onMenu", "FrameStrip")}, exportFrames: ${handler("onExport", "ExportFramesDialog")},
+    recover: ${handler("onOpen", "RecoveryList")},
+    panel: { ${["ReduceDialog", "ResizeDialog", "UpscaleDialog", "TransitionDialog", "SummaryDialog"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     apply: { ${["CropView", "DrawView", "FilterView", "ZoomView", "InsertView"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     manageOpen: ${handler("onEdit", "ManageDialog")}, recentOpen: ${handler("onOpen", "RecentList")},
     video: ${handler("onImport", "VideoImportDialog")}, images: ${handler("onImport", "ImagesImportDialog")},
@@ -69,6 +73,7 @@ export function harness() {
     },
     listen(name, fn) { events[name] = fn; return Promise.resolve(() => {}); },
     confirmAsk: async (m, button) => { steps.push(button); questions.push(m); return answers.shift() ?? false; },
+    alertAsk: async (m) => steps.push(m),
     window: { setTimeout() {} }, frameStarts: () => [0], errText: String, hexToRgb: () => [0, 0, 0],
   };
   const render = new Function(...Object.keys(scope), outputText + "\nreturn Editor;")(...Object.values(scope));

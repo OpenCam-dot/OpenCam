@@ -59,6 +59,47 @@ fn path_text(path: &Path) -> String {
 }
 
 #[test]
+fn deleting_a_six_frame_animation_after_a_timestamp_change_blocks_stale_discard() -> anyhow::Result<()> {
+    for format in [Format::Webp, Format::Apng] {
+        let dir = TempDir::new();
+        let path = dir.path(&format!("원본.{}", format.ext()));
+        let frames: Vec<_> = [RED, GREEN, BLUE, GREEN, RED, BLUE]
+            .iter()
+            .map(|c| Frame::from_rgba(4, 4, &c.repeat(16), 100))
+            .collect();
+        let project = crate::Mutex::new(Project::default());
+        project.lock().load(frames.clone());
+        let revision = project.lock().revision;
+        let before = crate::OpenTarget { revision, dirty: false };
+        let save = || -> anyhow::Result<()> {
+            let confirmed = export::Overwrites::new();
+            let saved = export::export_checked(
+                &frames, &path, &options(format), &Settings::default(), Some(&confirmed), &quiet,
+            )?;
+            project.lock().mark_saved(revision, saved.versions.into_values());
+            Ok(())
+        };
+        save()?;
+        let old = export::media_version_at(&path)?;
+        let later = std::fs::metadata(&path)?.modified()? + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(&path)?.set_modified(later)?;
+        let files = crate::read_media_files(path_text(&dir.0)).unwrap();
+        let listed = files[0].version.as_deref().unwrap();
+        assert_ne!(listed, old);
+        assert!(project.lock().is_saved_file(listed));
+        assert!(before.check(&project.lock()).is_ok());
+        crate::delete_project_file(&project, &files[0].path, listed, false, |_| unreachable!()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(project.lock().frames.len(), 6);
+        assert!(before.check(&project.lock()).is_err());
+        save()?;
+        assert!(before.check(&project.lock()).is_ok());
+        assert_eq!(import::load_files(&[path_text(&path)], 100, Fit::Contain, MAX_BYTES, &quiet)?.frames.len(), 6);
+    }
+    Ok(())
+}
+
+#[test]
 fn saved_animation_needs_a_full_save_after_exporting_one_frame_over_it() -> anyhow::Result<()> {
     let dir = TempDir::new();
     let frames: Vec<_> =

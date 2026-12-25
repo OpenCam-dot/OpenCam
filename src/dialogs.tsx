@@ -104,10 +104,14 @@ export function Modal({
           (items[e.shiftKey ? items.length - 1 : 0] ?? el).focus();
         }
       } else if (e.key === "Escape") {
+        // 창을 닫으며 같은 키 입력 안에서 modalStack이 비어도 뒤쪽 도구가 이 키를 다시 받지 않게 한다.
+        e.preventDefault();
+        e.stopImmediatePropagation();
         if (!cancelOnly) onClose();
       } else if (e.key === "Enter" && onOk && !blocked && !["TEXTAREA", "BUTTON", "SELECT", "A"].includes((e.target as HTMLElement).tagName)) {
         // 버튼에 포커스가 있을 때의 Enter는 그 버튼을 누르는 것이다 ("취소"에서 Enter를 쳐도 적용되던 것을 막는다)
         e.preventDefault();
+        e.stopImmediatePropagation();
         onOk();
       }
     };

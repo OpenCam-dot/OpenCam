@@ -26,8 +26,9 @@ function harness(replies = []) {
       if (reply !== "디스크") Object.assign(rust, structuredClone(next), { recentFiles: ["새 파일"] });
       if (reply) throw reply;
     },
-    recStart: async (_timer, audio) => {
-      h.started.push({ ...structuredClone(rust), expectedAudio: audio });
+    recStartEpoch: async () => h.epoch ?? 0,
+    recStart: async (_timer, audio, epoch) => {
+      h.started.push({ ...structuredClone(rust), expectedAudio: audio, epoch });
     },
     recStop: async () => { h.stops++; },
   };
@@ -43,8 +44,18 @@ function harness(replies = []) {
   scope.settingsSync = created;
   h.sync = created;
   h.save = recorder.run(recorder.variable("saveSettings"), scope);
-  const startPending = { current: false }, startCancelled = { current: false };
-  const begin = { ...scope, startPending, startCancelled, setPreparing() {}, selectedSec: null };
+  const startPending = { current: null };
+  const begin = { ...scope, startPending, setPreparing(v) { h.preparing = v; }, selectedSec: null };
+  begin.cancelStart = recorder.run(recorder.variable("cancelStart"), begin);
+  h.close = recorder.run(recorder.click("win.close"), { ...begin, win: { close() {} } });
+  recorder.run(recorder.effect("cancelStart"), {
+    ...begin,
+    listen(name, fn) {
+      assert.equal(name, "rec-cancel-countdown");
+      h.altF4 = fn;
+      return Promise.resolve(() => {});
+    },
+  })();
   const start = recorder.variable("beginRecord");
   h.begin = () => recorder.run(start, { ...begin, settings: h.screen })();
   h.toggle = recorder.run(recorder.variable("toggleRecord"), {
@@ -56,6 +67,43 @@ function harness(replies = []) {
   h.change = (patch) => h.save({ ...h.screen, ...patch });
   return h;
 }
+
+test("설정을 읽거나 저장하는 동안 닫은 녹화 틀은 다시 열어도 새 요청만 시작한다", async () => {
+  for (const cancel of ["close", "altF4"]) {
+    for (const save of [false, true]) {
+      const h = harness(), waiting = Promise.withResolvers();
+      await h.ready();
+      if (save) h.hold = waiting.promise;
+      else h.readHold = waiting.promise;
+      const io = save ? h.change({ fps: 60 }) : h.sync.refresh();
+      const first = h.toggle();
+      assert.equal(h.preparing, true);
+      h[cancel]();
+      assert.equal(h.preparing, false);
+      h.epoch = 1;
+      waiting.resolve();
+      await Promise.all([io, first]);
+      assert.equal(h.started.length, 0);
+      await h.toggle();
+      assert.deepEqual(h.started.map((s) => [s.epoch, s.expectedAudio]), [[1, true]]);
+    }
+  }
+});
+
+test("이전 시작 요청이 끝나도 다시 연 녹화 틀에서 누른 준비는 취소되지 않는다", async () => {
+  const h = harness(), pending = Promise.withResolvers();
+  await h.ready();
+  h.readHold = pending.promise;
+  const reading = h.sync.refresh();
+  const first = h.toggle();
+  h.close();
+  h.epoch = 2;
+  const second = h.toggle();
+  pending.resolve();
+  await Promise.all([reading, first, second]);
+  assert.deepEqual(h.started.map((s) => s.epoch), [2]);
+  assert.equal(h.preparing, false);
+});
 
 test("설정 파일에 쓰지 못하면 녹음 스위치가 실제 값으로 돌아오고 카운트다운을 멈춘다", async () => {
   const h = harness(["디스크"]);

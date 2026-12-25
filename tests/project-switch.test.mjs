@@ -219,9 +219,18 @@ test("Esc로 버리기 확인만 취소하고, 다시 연 옵션은 Esc로 설�
   const first = h.draw().openPaths(["a.jpg"]);
   await Promise.resolve();
   const cancel = ask.run(ask.variable("cancel"), { cur: { kind: "confirm", resolve: answer.resolve }, done() {} });
-  const key = (onClose, cancelOnly) => modal.run(modal.variable("onKey"), {
-    id: { current: 1 }, modalStack: [{ id: 1 }], cancelOnly, onClose,
-  })({ key: "Escape" });
+  const key = (onClose, cancelOnly) => {
+    const win = new EventTarget();
+    win.addEventListener("keydown", modal.run(modal.variable("onKey"), {
+      id: { current: 1 }, modalStack: [{ id: 1 }], cancelOnly, onClose,
+    }));
+    let closedTool = false;
+    win.addEventListener("keydown", () => { closedTool = true; });
+    const event = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+    win.dispatchEvent(event);
+    assert.ok(event.defaultPrevented);
+    assert.equal(closedTool, false);
+  };
   key(cancel, false);
   await first;
   assert.equal(h.draw().importReq, null);

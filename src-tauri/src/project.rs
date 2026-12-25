@@ -165,7 +165,14 @@ impl Project {
     }
 
     pub fn frames_for_autosave(&self) -> &[Frame] {
-        if self.restored_revision == Some(self.revision) { &[] } else { &self.frames }
+        if self.restored_revision == Some(self.revision) {
+            return &[];
+        }
+        // 전체 삭제 직후 비정상 종료해도 되돌릴 수 있던 마지막 작업은 복구할 수 있게 한다.
+        if self.frames.is_empty() {
+            return self.undo.last().map_or(&[], Vec::as_slice);
+        }
+        &self.frames
     }
 
     pub fn infos(&self) -> Vec<FrameInfo> {
@@ -267,13 +274,22 @@ impl Project {
 
     pub fn delete(&mut self, sel: &[usize]) {
         let s = self.sel(sel);
-        if s.is_empty() || s.len() == self.frames.len() {
-            return; // 전부 지울 수는 없다
+        if s.is_empty() {
+            return;
         }
         self.checkpoint();
-        for &i in s.iter().rev() {
-            self.frames.remove(i);
+        if s.len() == self.frames.len() {
+            self.frames.clear();
+            return;
         }
+        // 앞쪽을 많이 지울 때 뒤에 남은 장들을 매번 옮기지 않고 한 번만 훑는다.
+        let mut remove = s.into_iter().peekable();
+        let mut index = 0;
+        self.frames.retain(|_| {
+            let keep = remove.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
     }
 
     pub fn delete_unselected(&mut self, sel: &[usize]) {
@@ -1291,6 +1307,48 @@ mod tests {
         // 100ms 제한: 60 + 60 > 100 이라 합치지 않고 계속 새 기준이 된다
         assert_eq!(p.reduce_similar(&[], 20, 20, Some(100), true), 0);
         assert_eq!(p.reduce_similar(&[], 20, 20, Some(130), true), 2);
+    }
+
+    #[test]
+    fn deleting_every_frame_is_one_undo_step_and_keeps_crash_recovery() {
+        for count in [1, 6] {
+            let mut p = Project { undo_enabled: true, ..Default::default() };
+            p.load((0..count).map(|i| solid(2, 2, i, 10 + i as u32)).collect());
+            let before = p.frames.clone();
+            let revision = p.revision;
+            let all = (0..before.len()).rev().chain([0, usize::MAX]).collect::<Vec<_>>();
+            p.delete(&all);
+            assert!(p.frames.is_empty() && p.can_undo() && p.dirty);
+            assert_eq!(p.revision, revision + 1);
+            assert_eq!(p.frames_for_autosave().len(), before.len());
+            p.delete(&all);
+            assert!(p.undo() && !p.can_undo() && p.can_redo());
+            assert_eq!(p.frames.len(), before.len());
+            for (restored, original) in p.frames.iter().zip(&before) {
+                assert_eq!((restored.id, restored.delay_ms), (original.id, original.delay_ms));
+            }
+            assert!(p.redo() && p.frames.is_empty());
+            assert_eq!(p.frames_for_autosave().len(), before.len());
+            assert!(p.undo());
+            p.cut(&all);
+            assert!(p.frames.is_empty() && p.paste(0));
+            assert_eq!(p.frames.len(), before.len());
+            assert!(p.undo() && p.frames.is_empty());
+            assert!(p.undo() && !p.frames.is_empty());
+            p.load(Vec::new());
+            assert!(p.frames_for_autosave().is_empty() && !p.undo());
+        }
+    }
+
+    #[test]
+    fn partial_delete_keeps_original_order_and_ignores_repeated_indices() {
+        let mut p = Project { undo_enabled: true, ..Default::default() };
+        p.load((0..6).map(|i| solid(1, 1, i, 10 + i as u32)).collect());
+        p.delete(&[4, 2, 0, 2, 6]);
+        assert_eq!(p.frames.iter().map(|f| f.delay_ms).collect::<Vec<_>>(), [11, 13, 15]);
+        p.delete(&[0, 2]);
+        assert_eq!(p.frames.len(), 1);
+        assert_eq!(p.frames[0].delay_ms, 13);
     }
 
     #[test]

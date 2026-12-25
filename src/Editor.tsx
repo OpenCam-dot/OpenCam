@@ -121,6 +121,9 @@ const EMPTY: ProjectView = { revision: 0, frames: [], canUndo: false, canRedo: f
 export default function Editor() {
   const [view, setView] = useState<ProjectView>(EMPTY);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const settingsRead = useRef(0);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const allowRecordedSave = useRef(false);
   const [sel, setSel] = useState<number[]>([]);
   const [anchor, setAnchor] = useState(0);
   const [current, setCurrent] = useState(0);
@@ -189,11 +192,12 @@ export default function Editor() {
 
   const frames = view.frames;
   const expected = { revision: view.revision, dirty: view.dirty || saveUncertain };
-  const askDiscard = frames.length > 0 && expected.dirty && !settings?.doNotAskDiscardRecording;
+  const askDiscard = (frames.length > 0 || view.canUndo) && expected.dirty && !settings?.doNotAskDiscardRecording;
   // 파일 선택이 끝난 뒤에는 열기를 누른 시점의 값으로 판단하지 않는다.
   const latest = useRef({ expected, askDiscard, empty: frames.length === 0 });
   useLayoutEffect(() => {
     latest.current = { expected, askDiscard, empty: frames.length === 0 };
+    if (dialog || mode || making || importReq || menu || busy) allowRecordedSave.current = false;
   });
   const cur = frames[Math.min(current, frames.length - 1)];
   const startMs = useMemo(() => frameStarts(frames.map((f) => f.delayMs)), [frames]);
@@ -235,6 +239,7 @@ export default function Editor() {
 
   const load = useCallback(async () => {
     const id = ++openId.current;
+    allowRecordedSave.current = false;
     loading.current = true;
     setLoadError(null);
     appendGuard.current = invalidateAppend(appendGuard.current);
@@ -249,6 +254,7 @@ export default function Editor() {
       resetTools();
       setView(v);
       loading.current = false;
+      allowRecordedSave.current = true;
       setBusy(blocksProjectChange(appendGuard.current));
       return true;
     } catch (e) {
@@ -260,17 +266,33 @@ export default function Editor() {
     }
   }, [resetTools, setBusy, setImportReq, showToast]);
 
-  useEffect(() => {
-    api.getSettings().then((s) => {
+  const readSettings = useCallback(async () => {
+    const read = ++settingsRead.current;
+    setSettingsError(null);
+    try {
+      const s = await api.getSettings();
+      if (read !== settingsRead.current) return null;
       setSettings(s);
-      if (s.checkUpdates && !import.meta.env.DEV) checkForUpdate();
+      return s;
+    } catch (e) {
+      if (read === settingsRead.current) {
+        setSettingsError(errText(e));
+        showToast(`설정을 불러오지 못했습니다. ${errText(e)}`);
+      }
+      return null;
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void readSettings().then((s) => {
+      if (s?.checkUpdates && !import.meta.env.DEV) checkForUpdate();
     });
     let loaded = load();
     // 프로그램을 켜면 편집 창이 먼저 뜨므로, 시작할 때 생긴 문제(단축키 등록 실패 등)는 여기서 알린다
     api.takeStartupNotice().then((m) => m && showToast(m));
     const un = [
       listen("project-changed", () => { loaded = load(); }),
-      listen("settings-changed", () => api.getSettings().then(setSettings)),
+      listen("settings-changed", () => void readSettings()),
       listen<string>("notice", (e) => showToast(e.payload)),
       listen("open-settings", () => {
         if (deletingRef.current) return;
@@ -285,8 +307,12 @@ export default function Editor() {
       // 녹화가 끝나면 바로 저장 창 (설정에서 "바로 편집"을 켜면 편집만)
       listen("recorded", async () => {
         const id = openId.current;
-        const [ready, s] = await Promise.all([loaded, api.getSettings()]);
-        if (ready && id === openId.current && !s.gotoEditAfterRecording) setDialog("save");
+        const [ready, s] = await Promise.all([loaded, readSettings()]);
+        // 같은 녹화본이라도 이미 편집을 시작했으면 열린 도구와 입력값을 그대로 둔다.
+        if (!ready || !s || s.gotoEditAfterRecording || id !== openId.current || !allowRecordedSave.current) return;
+        if (busyRef.current || deletingRef.current || closingRef.current || toolDirty.current.size || isModalOpen()) return;
+        allowRecordedSave.current = false;
+        setDialog((d) => d ?? "save");
       }),
       listen<{ revision: number | null; progress: number; message: string }>("import-progress", (e) => {
         if (e.payload.revision !== importRevision.current) return;
@@ -294,7 +320,7 @@ export default function Editor() {
       }),
     ];
     return () => un.forEach((p) => p.then((f) => f()));
-  }, [load, showToast, blockWhileAppending, openNewDialog]);
+  }, [load, readSettings, showToast, blockWhileAppending, openNewDialog]);
 
   // 미리보기 자리의 크기를 잰다 ("맞춤" 배율의 기준). 자리가 새로 그려져도 다시 붙고,
   // 창이 숨겨지거나 최소화되어 0이 될 때는 무시한다 (그 값이 남으면 맞춤이 5%가 됐다).
@@ -405,6 +431,11 @@ export default function Editor() {
   // 다른 창으로 대체되는 패널만 확인한다. 화면 위에 그대로 남는 그림 도구 등은 닫지 않는다.
   const replacePanel = async (next: "manage" | "cut" | "delay" | "settings" | "exportFrames") => {
     if (busyRef.current || deletingRef.current) return;
+    if (next === "exportFrames" && mode && toolDirty.current.size) {
+      const id = openId.current;
+      if (!(await confirmAsk("아직 적용하지 않은 변경이 있습니다. 변경 전 프레임을 내보낼까요?", "변경 전 상태로 내보내기"))) return;
+      if (id !== openId.current || busyRef.current || deletingRef.current) return;
+    }
     if (dialog && PANEL_DIALOGS.includes(dialog) && !(await leaveTool())) return;
     setDialog(next);
   };
@@ -484,7 +515,13 @@ export default function Editor() {
     setView(v);
     const n = v.frames.length;
     if (n > 0) fromRecorder.current = false;
-    if (v.selection) setSel(v.selection);
+    if (!n) {
+      setDialog(null);
+      setModeRaw(null);
+      setMenu(null);
+      setAnchor(0);
+      setSel([]);
+    } else if (v.selection) setSel(v.selection);
     else setSel((s) => s.filter((i) => i < n));
     setCurrent((c) => Math.min(v.selection?.[0] ?? c, Math.max(0, n - 1)));
     if (v.message) showToast(v.message);
@@ -521,6 +558,16 @@ export default function Editor() {
     [showToast, applyView, blockWhileAppending, resetTools, setBusy],
   );
 
+  const run = useCallback(async (op: EditOp) => {
+    if ((op.op === "delete" || op.op === "cut") && op.sel.length === frames.length) {
+      const id = openId.current;
+      if (toolDirty.current.size && !(await discardToolChanges())) return false;
+      if (settings?.enableUndo === false && !(await confirmAsk("되돌리기가 꺼져 있어 전체 삭제를 취소할 수 없습니다. 모두 지울까요?", "모두 지우기"))) return false;
+      if (id !== openId.current || latest.current.expected.revision !== view.revision) return false;
+    }
+    return exec(() => api.edit(op));
+  }, [exec, discardToolChanges, settings?.enableUndo, frames.length, view.revision]);
+
   // 실패하거나 다른 처리가 먼저 시작됐으면 도구와 입력한 내용을 그대로 둔다.
   const applyTool = async (task: () => Promise<ProjectView>) => {
     const id = openId.current;
@@ -530,6 +577,15 @@ export default function Editor() {
   };
   const cancelTool = () => {
     if (!busyRef.current) setModeRaw(null);
+  };
+  const applyPanel = async (op: EditOp) => {
+    const id = openId.current;
+    if (await exec(() => api.edit(op)) && id === openId.current) {
+      setDialog((d) => d === dialog ? null : d);
+    }
+  };
+  const cancelPanel = () => {
+    if (!busyRef.current) setDialog(null);
   };
 
   /** 파일 열기: 동영상이면 구간을, 이미지 여러 장이면 옵션을 묻고, 움직이는 그림 하나면 바로 불러온다 */
@@ -650,8 +706,6 @@ export default function Editor() {
       un.then((f) => f());
     };
   }, [showToast]);
-  const run = useCallback((op: EditOp) => exec(() => api.edit(op)), [exec]);
-
   const setMode = (m: Mode) => {
     setPlaying(false);
     setModeRaw((cur) => (cur === m ? null : m));
@@ -814,9 +868,12 @@ export default function Editor() {
         return;
       }
       if (mode) return; // 도구 화면이 자기 단축키를 처리한다
-      // 아무것도 열지 않은 빈 화면에서는 열기(Ctrl+O)와 콜라주(G)만 된다
+      // 전체 삭제·잘라내기 직후에는 빈 화면에서도 되돌리거나 다시 붙일 수 있다.
       if (frames.length === 0) {
         if (ctrl && k === "o") openPaths();
+        else if (ctrl && view.canRedo && (k === "y" || (e.shiftKey && k === "z"))) run({ op: "redo" });
+        else if (ctrl && view.canUndo && k === "z" && !e.shiftKey) run({ op: "undo" });
+        else if (ctrl && view.dirty && k === "v") run({ op: "paste", at: 0 });
         else if (!ctrl && !e.altKey && k === "g") openNewDialog("collage");
         else return;
         e.preventDefault();
@@ -827,7 +884,7 @@ export default function Editor() {
       else if (k === "delete") run({ op: "delete", sel: target });
       else if (ctrl && k === "a") setSel(frames.map((_, i) => i));
       else if (ctrl && k === "c") frameAction("copy");
-      else if (ctrl && e.shiftKey && k === "e") setDialog("exportFrames");
+      else if (ctrl && e.shiftKey && k === "e") void replacePanel("exportFrames");
       else if (ctrl && k === "x") run({ op: "cut", sel: target });
       else if (ctrl && k === "v") run({ op: "paste", at: current + 1 });
       else if (ctrl && (k === "y" || (e.shiftKey && k === "z"))) run({ op: "redo" });
@@ -912,7 +969,8 @@ export default function Editor() {
     }
   };
   const activeTool: string | null = mode ?? dialog;
-  const modalOpen = !!importReq || !!making || loadError !== null || (dialog !== null && !PANEL_DIALOGS.includes(dialog));
+  const needsSettings = !settings && dialog !== null && ["save", "manage", "settings", "exportFrames", "reduce"].includes(dialog);
+  const modalOpen = !!importReq || !!making || loadError !== null || needsSettings || (dialog !== null && !PANEL_DIALOGS.includes(dialog));
   /** 오른쪽 패널은 왼쪽 도구를 골랐을 때만 (그 도구의 세부 설정) */
   const showSide = !empty && (mode !== null || (dialog !== null && PANEL_DIALOGS.includes(dialog)));
   useLayoutEffect(remeasure, [showSide, empty, mode]);
@@ -946,7 +1004,8 @@ export default function Editor() {
     <FrameContext.Provider value={frameCtx}>
     <TimelineContext.Provider value={timelineCtx}>
     <DirtyReport.Provider value={reportDirty}>
-    <div className="ed">
+    <div className="ed" onPointerDownCapture={() => { allowRecordedSave.current = false; }}
+      onKeyDownCapture={() => { allowRecordedSave.current = false; }}>
       <AskHost />
       {dropHint && (
         <div className="ed-drop">
@@ -978,10 +1037,10 @@ export default function Editor() {
           <span className="lbl-wide">파일 관리</span>
         </button>
         <span className="sep" />
-        <button className="ghost icon" disabled={empty || !view.canUndo || busy || mode !== null} onClick={() => run({ op: "undo" })} title="되돌리기 (Ctrl+Z)">
+        <button className="ghost icon" disabled={!view.canUndo || busy || mode !== null} onClick={() => run({ op: "undo" })} title="되돌리기 (Ctrl+Z)">
           <IconArrowBackUp size={18} />
         </button>
-        <button className="ghost icon" disabled={empty || !view.canRedo || busy || mode !== null} onClick={() => run({ op: "redo" })} title="다시 실행 (Ctrl+Y)">
+        <button className="ghost icon" disabled={!view.canRedo || busy || mode !== null} onClick={() => run({ op: "redo" })} title="다시 실행 (Ctrl+Y)">
           <IconArrowForwardUp size={18} />
         </button>
         <button
@@ -997,7 +1056,7 @@ export default function Editor() {
           <button
             key={v}
             className="ghost"
-            disabled={empty || busy || mode !== null}
+            disabled={(empty && !(v === "paste" && view.dirty)) || busy || mode !== null}
             onClick={() => frameAction(v)}
             title={v === "saveImage" && sel.length > 1 ? "선택한 프레임을 이미지로 내보내기 (Ctrl+Shift+E)" : key ? `${label} (${key})` : label}
           >
@@ -1054,7 +1113,7 @@ export default function Editor() {
           <main className="ed-stage" ref={stageRef}>
             {empty ? (
               <div className="ed-empty">
-                <p>녹화하거나 파일을 열어 시작하세요.</p>
+                <p>{view.canUndo ? "타임라인을 비웠습니다. Ctrl+Z로 되돌릴 수 있습니다." : "녹화하거나 파일을 열어 시작하세요."}</p>
                 <div className="row" style={{ justifyContent: "center" }}>
                   <button className="primary" disabled={busy} onClick={backToRecorder} title="녹화 틀을 띄워 녹화할 곳을 정합니다">
                     <IconCircleDot size={18} />녹화
@@ -1069,7 +1128,12 @@ export default function Editor() {
                   </button>
                 </div>
                 <p className="hint">GIF·WebP·APNG·동영상·이미지 파일을 여기로 끌어 놓아도 됩니다.</p>
-                <RecoveryList busy={busy} onOpen={(id) => exec(() => api.recoveryOpen(id), true)} onError={showToast} />
+                <RecoveryList busy={busy} onOpen={async (id) => {
+                  const request = openId.current;
+                  if (askDiscard && !(await confirmAsk("삭제 전 편집 내용을 버리고 다른 작업을 복구할까요?", "버리고 복구"))) return;
+                  if (request === openId.current && latest.current.empty && latest.current.expected.revision === view.revision)
+                    await exec(() => api.recoveryOpen(id), true);
+                }} onError={showToast} />
                 <RecentList busy={busy} onOpen={(path) => void openPaths([path])} />
               </div>
             ) : mode === "crop" && cur ? (
@@ -1209,7 +1273,9 @@ export default function Editor() {
               // 효과 기록 띠를 누르면 그 구간을 고른다 (같은 구간에 다른 효과를 입히기 쉽게)
               onPickRange={(a, b) => bandSelect(timelineCtx, a, b, "start", true)}
               onMenu={(i, x, y) => {
-                if (!sel.includes(i)) selectFrame(i, { ctrlKey: false, shiftKey: false });
+                // Ctrl로 선택을 해제하면 선택한 한 장과 미리 보는 장이 다를 수 있다.
+                if (sel.length <= 1 || !sel.includes(i)) selectFrame(i, { ctrlKey: false, shiftKey: false });
+                else setPlaying(false);
                 setMenu({ x, y });
               }}
             />
@@ -1282,17 +1348,22 @@ export default function Editor() {
         />
       )}
 
+      {needsSettings && loadError === null && (
+        <Modal title={settingsError === null ? "설정을 불러오는 중입니다" : "설정을 불러오지 못했습니다"}
+          onClose={closeDialog} onOk={() => void readSettings()} okText="다시 불러오기" okDisabled={settingsError === null}>
+          <p>{settingsError ?? "잠시 기다리거나 취소하고 편집을 계속할 수 있습니다."}</p>
+        </Modal>
+      )}
       {dialog === "reduce" && settings && (
         <ModalInPanel.Provider value={true}>
           <ReduceDialog
             settings={settings}
             selCount={sel.length}
             total={frames.length}
-            onClose={() => setDialog(null)}
+            onClose={cancelPanel}
             onApply={(op) => {
-              setDialog(null);
               // 2장 이상 골랐을 때만 그 안에서 (패널 안내와 같게)
-              run({ ...op, sel: sel.length > 1 ? sel : [] } as EditOp);
+              return applyPanel({ ...op, sel: sel.length > 1 ? sel : [] } as EditOp);
             }}
           />
         </ModalInPanel.Provider>
@@ -1302,11 +1373,8 @@ export default function Editor() {
           <ResizeDialog
             width={cur.width}
             height={cur.height}
-            onClose={() => setDialog(null)}
-            onApply={(op) => {
-              setDialog(null);
-              void run(op);
-            }}
+            onClose={cancelPanel}
+            onApply={applyPanel}
           />
         </ModalInPanel.Provider>
       )}
@@ -1352,11 +1420,8 @@ export default function Editor() {
           <UpscaleDialog
             width={cur.width}
             height={cur.height}
-            onClose={() => setDialog(null)}
-            onApply={(factor) => {
-              setDialog(null);
-              run({ op: "upscale", factor });
-            }}
+            onClose={cancelPanel}
+            onApply={(factor) => applyPanel({ op: "upscale", factor })}
           />
         </ModalInPanel.Provider>
       )}
@@ -1364,11 +1429,8 @@ export default function Editor() {
         <ModalInPanel.Provider value={true}>
           <TransitionDialog
             selCount={sel.length}
-            onClose={() => setDialog(null)}
-            onApply={(kind, ms) => {
-              setDialog(null);
-              run({ op: "transition", sel: sel.length > 1 ? sel : [], kind, ms });
-            }}
+            onClose={cancelPanel}
+            onApply={(kind, ms) => applyPanel({ op: "transition", sel: sel.length > 1 ? sel : [], kind, ms })}
           />
         </ModalInPanel.Provider>
       )}
@@ -1472,13 +1534,17 @@ export default function Editor() {
                 if (!(await confirmAsk(`같은 이름의 파일이 ${count}개 있습니다.${warning} 덮어쓸까요?`, "덮어쓰기"))) return;
                 if (id !== openId.current) return;
                 if (n.inProject) setSaveUncertain(true);
-                n = await api.exportFrames(target, dir, n.prefix, format, revision, n.conflicts).finally(syncDirty);
+                n = await api.exportFrames(target, dir, n.prefix, format, revision, n.conflicts);
               }
               if (id !== openId.current || typeof n !== "number") return;
+              await syncDirty();
+              if (id !== openId.current) return;
               setDialog(null);
               showToast(`${n}장을 내보냈습니다`);
               if (openAfter) await api.revealFile(dir);
             } catch (e) {
+              // 같은 이름이 없으면 첫 요청에서 곧바로 쓴다. 이동 후 확인이 실패해도 보호 상태를 다시 읽는다.
+              if (id === openId.current) await syncDirty();
               // 원본을 복원할 수 없을 때 안내하는 폴더를 읽고 복사할 수 있게 한다.
               if (id === openId.current) await alertAsk(errText(e));
             } finally {
@@ -1495,11 +1561,8 @@ export default function Editor() {
           <SummaryDialog
             count={frames.length}
             totalMs={total}
-            onClose={() => setDialog(null)}
-            onApply={(options) => {
-              setDialog(null);
-              run({ op: "summarize", options });
-            }}
+            onClose={cancelPanel}
+            onApply={(options) => applyPanel({ op: "summarize", options })}
           />
         </ModalInPanel.Provider>
       )}

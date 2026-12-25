@@ -34,7 +34,7 @@ use recorder::{RecStatus, RecordOptions, Recorder};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -48,6 +48,8 @@ struct AppState {
     /// 끝난 녹화를 마무리하는 중 (파일 정리부터 편집 창으로 넘어갈 때까지). 그동안은 새 녹화를 시작하지 않는다.
     finishing: AtomicBool,
     preparing: Mutex<Preparation>,
+    // 녹화 틀을 닫거나 준비를 취소하기 전에 보낸 시작 명령을 구별한다.
+    start_epoch: AtomicU32,
     /// 녹화 틀 창 안에서 뚫린 구멍의 위치 (물리 픽셀, 창 왼쪽 위 기준)
     hole: Mutex<Rect>,
     full_capture: Mutex<Option<Rect>>,
@@ -74,6 +76,7 @@ impl AppState {
             recorder: Mutex::new(None),
             finishing: AtomicBool::new(false),
             preparing: Mutex::default(),
+            start_epoch: AtomicU32::new(0),
             hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
             full_capture: Mutex::new(None),
             hotkeys: Mutex::new((None, None)),
@@ -409,6 +412,19 @@ impl Preparation {
     }
 }
 
+impl AppState {
+    fn cancel_start(&self) {
+        let mut preparing = self.preparing.lock();
+        self.start_epoch.fetch_add(1, Ordering::SeqCst);
+        preparing.cancel();
+    }
+
+    fn begin_start(&self, epoch: u32) -> Option<StartPermit<'_>> {
+        let permit = StartPermit::acquire(&self.preparing)?;
+        (epoch == self.start_epoch.load(Ordering::SeqCst)).then_some(permit)
+    }
+}
+
 struct StartPermit<'a>(&'a Mutex<Preparation>);
 
 impl<'a> StartPermit<'a> {
@@ -584,7 +600,7 @@ fn request_finish(app: &AppHandle) {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     let Some(rec) = slot.take() else {
-        state.preparing.lock().cancel();
+        state.cancel_start();
         return;
     };
     // 마무리가 끝날 때까지(이 함수가 어떻게 끝나든) 새 녹화를 막는다. 잠금을 쥔 채 켜서 시작 쪽과 엇갈리지 않게 한다.
@@ -708,10 +724,15 @@ fn show_editor(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn rec_start(app: AppHandle, timer_sec: Option<u32>, expected_audio: bool) -> CmdResult<()> {
+fn rec_start_epoch(state: State<AppState>) -> u32 {
+    state.start_epoch.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+async fn rec_start(app: AppHandle, timer_sec: Option<u32>, expected_audio: bool, epoch: u32) -> CmdResult<()> {
     let timer_ms = recorder::timer_ms(timer_sec).map_err(err)?;
     let state = app.state::<AppState>();
-    let Some(_preparing) = StartPermit::acquire(&state.preparing) else { return Ok(()) };
+    let Some(_preparing) = state.begin_start(epoch) else { return Ok(()) };
     if state.recorder.lock().is_some() || state.finishing.load(Ordering::SeqCst)
         || !recorder_window(&app)?.is_visible().map_err(err)?
     {
@@ -1182,15 +1203,14 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             EditOp::Summarize { options } => p.summarize(options),
             EditOp::Upscale { factor } => {
                 let max = edit_memory::limit_bytes(&state.settings.lock());
-                if let Err(e) = p.upscale(factor, max) {
-                    message = Some(e);
-                }
+                // 실패를 정상 적용과 구분해야 편집 창이 배율 입력을 보존한다.
+                p.upscale(factor, max)?;
             }
         }
-        view(&p, selection, message)
+        Ok(view(&p, selection, message))
     })
     .await
-    .map_err(err)
+    .map_err(err)?
 }
 
 /// 바깥쪽 투명 테두리를 걷어낸 영역 (자르기의 "자동 맞춤")
@@ -2976,7 +2996,7 @@ pub fn run() {
                     api.prevent_close();
                     let state = app.state::<AppState>();
                     if state.recorder.lock().is_none() && !state.finishing.load(Ordering::SeqCst) {
-                        state.preparing.lock().cancel();
+                        state.cancel_start();
                         let _ = window.emit("rec-cancel-countdown", ());
                         show_editor(app);
                     }
@@ -3010,6 +3030,7 @@ pub fn run() {
             capture_window_bounds,
             begin_area_selection,
             finish_area_selection,
+            rec_start_epoch,
             rec_start,
             rec_stop,
             rec_pause,
@@ -3212,6 +3233,21 @@ mod tests {
         assert_eq!(target(&["main"]), Some("main"));
         // 창을 띄우지 못해 모두 숨었어도 다시 실행하면 편집 창으로 돌아올 수 있다.
         assert_eq!(target(&[]), Some("main"));
+    }
+
+    #[test]
+    fn closing_recorder_invalidates_waiting_and_in_flight_starts() {
+        let state = AppState::new(Settings::default());
+        let first = state.start_epoch.load(Ordering::SeqCst);
+        state.cancel_start();
+        assert!(state.begin_start(first).is_none());
+        let second = state.start_epoch.load(Ordering::SeqCst);
+        let permit = state.begin_start(second).unwrap();
+        state.cancel_start();
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        drop(permit);
+        assert!(state.begin_start(second).is_none());
+        assert!(state.begin_start(state.start_epoch.load(Ordering::SeqCst)).is_some());
     }
 
     #[test]

@@ -103,8 +103,7 @@ export default function Recorder() {
   const barRef = useRef<HTMLDivElement>(null);
   const hover = useRef(false);
   const [preparing, setPreparing] = useState(false);
-  const startPending = useRef(false);
-  const startCancelled = useRef(false);
+  const startPending = useRef<symbol | null>(null);
   const [timerSec, setTimerSec] = useState<number | null>(null);
   const [timerDraft, setTimerDraft] = useState<ReturnType<typeof timerFields> | null>(null);
   const selectedSec = timerDraft ? timerSeconds(timerDraft) : timerSec;
@@ -378,14 +377,21 @@ export default function Recorder() {
     setCountdown(null);
   }, []);
 
+  // 창은 닫아도 숨겨질 뿐이다. 설정을 기다리던 요청까지 취소해야 다시 열 때 시작하지 않는다.
+  const cancelStart = useCallback(() => {
+    cancelCountdown();
+    startPending.current = null;
+    setPreparing(false);
+  }, [cancelCountdown]);
+
   useEffect(() => {
     // 창의 닫기 단추 외에 Alt+F4로 편집 창에 돌아가는 경우도 있다.
-    const un = listen("rec-cancel-countdown", cancelCountdown);
+    const un = listen("rec-cancel-countdown", cancelStart);
     return () => {
-      cancelCountdown();
+      cancelStart();
       void un.then((f) => f());
     };
-  }, [cancelCountdown]);
+  }, [cancelStart]);
   // 시작 카운트다운을 취소하거나 준비에 실패하면 고른 시간을 그대로 둔다.
   useEffect(() => {
     if (recording) {
@@ -403,30 +409,31 @@ export default function Recorder() {
   const beginRecord = useCallback(async () => {
     if (startPending.current || !settings) return;
     const expectedAudio = settings.recDirectSave && settings.recDirectSaveAudio;
-    startPending.current = true;
-    startCancelled.current = false;
+    const request = Symbol();
+    startPending.current = request;
     try {
       setPreparing(true);
-      const actual = await settingsSync.settled();
-      if (!actual || startCancelled.current) return;
+      const [epoch, actual] = await Promise.all([api.recStartEpoch(), settingsSync.settled()]);
+      if (!actual || startPending.current !== request) return;
       // 버튼을 누를 때 보던 소리 설정이 달라졌다면 새 값을 보여 준 뒤 다시 시작하게 한다.
       if (expectedAudio !== (actual.recDirectSave && actual.recDirectSaveAudio)) {
         showNotice("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요");
         return;
       }
-      await api.recStart(selectedSec, expectedAudio);
+      await api.recStart(selectedSec, expectedAudio, epoch);
     } catch (e) {
-      showNotice(errText(e));
+      if (startPending.current === request) showNotice(errText(e));
     } finally {
-      startPending.current = false;
-      setPreparing(false);
+      if (startPending.current === request) {
+        startPending.current = null;
+        setPreparing(false);
+      }
     }
   }, [selectedSec, settings, settingsSync, showNotice]);
 
   const toggleRecord = useCallback(async () => {
     if (recording || startPending.current) {
-      cancelCountdown();
-      startCancelled.current = true;
+      cancelStart();
       try {
         await api.recStop();
       } catch (e) {
@@ -457,7 +464,7 @@ export default function Recorder() {
         setCountdown(left);
       }
     }, 1000);
-  }, [recording, invalidTimer, applyTimer, settings?.recCountdownSec, cancelCountdown, beginRecord, showNotice]);
+  }, [recording, invalidTimer, applyTimer, settings?.recCountdownSec, cancelCountdown, cancelStart, beginRecord, showNotice]);
   toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
@@ -634,10 +641,10 @@ export default function Recorder() {
 
   const chooseArea = useCallback(async () => {
     if (recording) return;
-    cancelCountdown();
+    cancelStart();
     try { await api.beginAreaSelection(); }
     catch (e) { showNotice(errText(e)); }
-  }, [recording, cancelCountdown, showNotice]);
+  }, [recording, cancelStart, showNotice]);
 
   useEffect(() => {
     const un = listen<Rect>("area-selected", (e) => { void fitRect(e.payload); });
@@ -715,7 +722,7 @@ export default function Recorder() {
 
   /** 편집 창에서 파일 열기. 녹화 틀은 숨었다가, 취소하면 다시 나온다. */
   const openFiles = async () => {
-    cancelCountdown();
+    cancelStart();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -725,7 +732,7 @@ export default function Recorder() {
 
   /** ☰ 메뉴: 편집 창에서 대화상자를 연다. 녹화 틀은 숨었다가, 취소하면 다시 나온다. */
   const openMenu = async (name: string) => {
-    cancelCountdown();
+    cancelStart();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -734,7 +741,7 @@ export default function Recorder() {
   };
 
   const openSettings = async () => {
-    cancelCountdown();
+    cancelStart();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -1188,7 +1195,7 @@ export default function Recorder() {
         <button className="rec-btn icon ghost" onClick={() => win.minimize()} title="최소화">
           <IconMinus size={18} />
         </button>
-        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelCountdown(); void win.close(); }} title="닫기 (편집 창으로 돌아갑니다)">
+        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelStart(); void win.close(); }} title="닫기 (편집 창으로 돌아갑니다)">
           <IconX size={18} />
         </button>
         {/* 틀이 좁으면 툴바 가운데에 자리가 없어서, 알림은 녹화·일시정지 버튼 오른쪽을 덮어 띄운다. 누르면 닫힌다. */}
