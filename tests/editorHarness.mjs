@@ -33,7 +33,7 @@ ${keyboard}
     onMenu: ${handler("onMenu", "FrameStrip")}, exportFrames: ${handler("onExport", "ExportFramesDialog")},
     recover: ${handler("onOpen", "RecoveryList")}, closeSettings: ${handler("onClose", "SettingsDialog")},
     settingsSaving: ${handler("onSaving", "SettingsDialog")}, settingsSaved: ${handler("onSaved", "SettingsDialog")},
-    settingsBusy: ${handler("saving", "SettingsDialog")}, readsSinceSave,
+    settingsBusy: ${handler("saving", "SettingsDialog")}, settingsHold: ${handler("onHold", "SettingsDialog")}, readsSinceSave,
     panel: { ${["ReduceDialog", "ResizeDialog", "UpscaleDialog", "TransitionDialog", "SummaryDialog"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     apply: { ${["CropView", "DrawView", "FilterView", "ZoomView", "InsertView"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     manageOpen: ${handler("onEdit", "ManageDialog")}, recentOpen: ${handler("onOpen", "RecentList")},

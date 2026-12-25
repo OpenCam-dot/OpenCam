@@ -23,6 +23,8 @@ type Tab = (typeof TABS)[number][0];
 interface Props {
   settings: Settings;
   onClose: () => void;
+  /** 저장을 누르거나 가져올 파일을 고르기 시작할 때 부른다. 돌려받은 함수를 부를 때까지 편집 창도 닫히지 않는다. */
+  onHold: () => () => void;
   /** 저장이나 가져오기의 응답을 기다리나. 앞서 닫힌 설정 창이 보낸 것도 포함한다. */
   saving: boolean;
   /** 저장이나 가져오기를 보내기 직전에 부른다. 편집 창이 그 뒤에 읽은 설정을 가려낸다. 돌려받은 함수는 끝나면 꼭 부른다. */
@@ -31,7 +33,7 @@ interface Props {
   onSaved: (changed: Partial<Settings>) => void;
 }
 
-export default function SettingsDialog({ settings, onClose, saving, onSaving, onSaved }: Props) {
+export default function SettingsDialog({ settings, onClose, onHold, saving, onSaving, onSaved }: Props) {
   // 이 창에서 직접 고친 항목만 따로 둔다. 나머지는 편집 창이 새로 읽은 값을 그대로 보여 주고 저장할 때 보내지 않는다.
   // 고쳤다가 이전 값으로 되돌린 항목도 사용자가 고른 값이므로 화면에 보이는 대로 저장한다.
   const [edits, setEdits] = useState<Partial<Settings>>({});
@@ -46,6 +48,8 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
   const blocked = saving || waiting;
   /** 이 창이 아직 떠 있나. 새 녹화 등으로 편집 창이 먼저 닫았으면 늦은 응답이 다음 창을 닫지 않게 한다. */
   const shown = useRef(true);
+  /** 편집 창 닫기를 다시 허용하는 함수. 요청이 끝나거나 이 창이 먼저 닫히면 부른다. 두 번 불러도 된다. */
+  const release = useRef<(() => void) | null>(null);
   const picked: Partial<Settings> = { ...sending, ...edits };
   // 녹음은 MP4 저장이 켜져 있어야 고를 수 있다. 그사이 다른 창이 MP4 저장을 껐어도 화면에 보이던 대로 함께 켠다.
   const changes: Partial<Settings> = picked.recDirectSaveAudio ? { ...picked, recDirectSave: true } : picked;
@@ -59,7 +63,10 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
 
   useLayoutEffect(() => {
     shown.current = true;
-    return () => { shown.current = false; };
+    return () => {
+      shown.current = false;
+      release.current?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -91,6 +98,7 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
     setSending(edits);
     setEdits({});
     editedSince.current = {};
+    release.current = onHold();
     const end = onSaving();
     try {
       // 고친 것이 없어도 보낸다. 앞서 등록하지 못한 단축키를 다시 등록해 볼 수 있다.
@@ -111,6 +119,7 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
       onSaved({});
     } finally {
       end();
+      release.current?.();
     }
   };
 
@@ -183,6 +192,7 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
                         if (blocked) return;
                         setImporting(true);
                         editedSince.current = {};
+                        release.current = onHold();
                         let end: (() => void) | undefined;
                         try {
                           const p = await api.pickFile([["OpenCam 설정", ["json"]]]);
@@ -200,6 +210,7 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
                           setError(errText(e));
                         } finally {
                           end?.();
+                          release.current?.();
                           setImporting(false);
                         }
                       }}
@@ -461,7 +472,7 @@ export default function SettingsDialog({ settings, onClose, saving, onSaving, on
       <div className="pane-foot">
         {error && <p className="error">{error}</p>}
         <div className="pane-foot-row">
-          <span className="grow" />
+          <span className="grow hint" role="status">{waiting && "저장이나 가져오기가 끝나면 닫을 수 있습니다"}</span>
           <button disabled={waiting} onClick={onClose}>취소</button>
           <button className="primary" disabled={blocked} onClick={save}>
             저장

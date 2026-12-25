@@ -130,6 +130,14 @@ export default function Editor() {
   /** 설정 저장·가져오기의 응답을 기다리나. 설정 창이 닫혔다 다시 열려도 앞 요청이 끝나야 다음 요청을 보낸다. */
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  /** 떠 있는 설정 창이 저장하거나 가져오는 중인 표시. 파일을 고를 때부터 끝날 때까지 X와 Alt+F4도 막는다. */
+  const settingsHolds = useRef(new Set<object>());
+  /** 돌려준 함수는 요청이 끝나거나 설정 창이 먼저 닫히면 부른다. 창마다 따로 풀어 다시 연 창의 표시는 남긴다. */
+  const holdSettings = () => {
+    const hold = {};
+    settingsHolds.current.add(hold);
+    return () => { settingsHolds.current.delete(hold); };
+  };
   const allowRecordedSave = useRef(false);
   const [sel, setSel] = useState<number[]>([]);
   const [anchor, setAnchor] = useState(0);
@@ -541,7 +549,8 @@ export default function Editor() {
 
   useEffect(() => {
     const un = listen("close-requested", async () => {
-      if (closingRef.current || loading.current || deletingRef.current) return;
+      // 설정 창의 요청이 끝나기 전에 닫으면 그사이 고친 값과 결과 안내를 잃는다. 까닭은 설정 창 아래에 보인다.
+      if (closingRef.current || loading.current || deletingRef.current || settingsHolds.current.size) return;
       closingRef.current = true;
       try {
         const id = openId.current;
@@ -550,13 +559,14 @@ export default function Editor() {
           const ok = returning
             ? await confirmAsk("진행 중인 작업이 있습니다. 불러오기를 취소하고 녹화 틀로 돌아갈까요?", "돌아가기")
             : await confirmAsk("진행 중인 작업이 있습니다. 정말 프로그램을 끝낼까요?", "끝내기");
-          if (!ok || id !== openId.current) return;
+          // 묻는 사이 설정 창의 요청이 시작됐을 수 있다.
+          if (!ok || id !== openId.current || settingsHolds.current.size) return;
         }
         if (returning) return await returnToRecorderIfCancelled();
         if (!(await discardToolChanges()) || id !== openId.current) return;
         const { askDiscard, expected } = latest.current;
         if (askDiscard && !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 끝낼까요?", "버리고 끝내기"))) return;
-        if (id === openId.current && !deletingRef.current) await api.quitApp(expected);
+        if (id === openId.current && !deletingRef.current && !settingsHolds.current.size) await api.quitApp(expected);
       } catch (e) {
         showToast(errText(e));
       } finally {
@@ -1658,6 +1668,7 @@ export default function Editor() {
             setDialog(null);
             returnToRecorderIfCancelled();
           }}
+          onHold={holdSettings}
           saving={savingSettings}
           onSaving={startSettingsSave}
           onSaved={showSaved}

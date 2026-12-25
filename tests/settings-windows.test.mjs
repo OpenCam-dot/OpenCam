@@ -83,7 +83,7 @@ async function settingsWindow(replies = []) {
   const all = (node) => [node].flat(9).flatMap((n) => (n?.props ? [n, ...all(n.props.children)] : []));
   const draw = () => all(render({
     settings: h.draw().settings, onSaving: h.draw().settingsSaving, onSaved: h.draw().settingsSaved,
-    saving: h.draw().settingsBusy, onClose: () => { w.closed++; },
+    saving: h.draw().settingsBusy, onHold: h.draw().settingsHold, onClose: () => { w.closed++; },
   }));
   /** 편집 창이 설정 창을 먼저 닫은 뒤(새 녹화 등) 새 설정 창을 연다. */
   w.reopen = () => {
@@ -517,6 +517,101 @@ test("가져올 파일을 고르는 사이 설정 창이 닫혔으면 가져오�
   saved.resolve();
   await saving;
   assert.deepEqual([w.closed, w.kept(), w.h.draw().settingsBusy], [1, null, false]);
+});
+
+const RULE_NAME = "파일 이름 규칙";
+/** 저장할 것이 없는 편집 창. 녹화 틀에서 설정을 열었으면 비어 있고, 아니면 3프레임이다. */
+function cleanProject(w, fromRecorder = false) {
+  const frames = Array.from({ length: fromRecorder ? 0 : 3 }, () => ({ delayMs: 50 }));
+  w.h.draw().setView({ revision: 1, frames, dirty: false, canUndo: false, canRedo: false });
+  if (fromRecorder) w.h.events["open-settings"]();
+  w.h.draw();
+}
+
+test("설정 저장과 가져오기가 끝나기 전에는 창 X로도 끝내거나 녹화 틀로 가지 않고, 끝나면 다시 닫을 수 있다", async () => {
+  for (const [way, reply] of ENDINGS) {
+    for (const fromRecorder of [false, true]) {
+      const name = `${way} · ${reply ?? "성공"} · ${fromRecorder ? "녹화 틀에서" : "3프레임"}`;
+      const { w, finish } = await waitingWindow(way, reply);
+      cleanProject(w, fromRecorder);
+      w.type(RULE_NAME, "새 규칙");
+      await w.h.close();
+      await w.h.close();
+      assert.deepEqual([w.h.actions, w.h.questions], [[], []], name);
+      await finish();
+      assert.deepEqual([w.text(RULE_NAME).value, w.closed, w.h.actions], ["새 규칙", 0, []], name);
+      await w.h.close();
+      assert.deepEqual(w.h.actions, [fromRecorder ? "녹화 틀" : "끝내기"], name);
+    }
+  }
+});
+
+test("가져올 파일을 고르는 동안에도 창 X로 닫히지 않고, 고르기를 취소하거나 실패하면 다시 닫을 수 있다", async () => {
+  for (const failed of [false, true]) {
+    const w = await settingsWindow(), picked = Promise.withResolvers();
+    cleanProject(w);
+    w.pickHold = picked.promise;
+    const importing = w.click(IMPORT);
+    // 화면이 다시 그려지기 전에 온 닫기 요청도 막는다.
+    await w.h.close();
+    await tick();
+    w.type(RULE_NAME, "새 규칙");
+    await w.h.close();
+    assert.deepEqual(w.h.actions, []);
+    if (failed) picked.reject("고르기 실패");
+    else picked.resolve(null);
+    await importing;
+    assert.deepEqual([w.imports, w.text(RULE_NAME).value, w.error()], [0, "새 규칙", failed ? "고르기 실패" : null]);
+    await w.h.close();
+    assert.deepEqual(w.h.actions, ["끝내기"]);
+  }
+});
+
+test("먼저 닫힌 설정 창의 요청은 창 X를 막지 않고, 늦게 끝나도 다시 연 창의 저장 보호를 풀지 않는다", async () => {
+  const { w: idle, finish } = await waitingWindow("저장", null);
+  cleanProject(idle);
+  idle.reopen();
+  await idle.h.close();
+  assert.deepEqual(idle.h.actions, ["끝내기"]);
+  await finish();
+
+  const w = await settingsWindow(), picked = Promise.withResolvers(), saved = Promise.withResolvers();
+  cleanProject(w);
+  Object.assign(w, { pickHold: picked.promise, saveHold: saved.promise });
+  const importing = w.click(IMPORT);
+  await tick();
+  w.reopen();
+  w.type(FOLDER, DIR);
+  const saving = w.click("저장");
+  await tick();
+  picked.resolve("설정.json");
+  await importing;
+  await w.h.close();
+  assert.deepEqual(w.h.actions, []);
+  saved.resolve();
+  await saving;
+  await w.h.close();
+  assert.deepEqual(w.h.actions, ["끝내기"]);
+});
+
+test("끝낼지 묻는 사이 설정 저장을 시작했으면 끝내기에 동의해도 저장이 끝날 때까지 끝내지 않는다", async () => {
+  const w = await settingsWindow(), answer = Promise.withResolvers(), saved = Promise.withResolvers();
+  w.type(FOLDER, DIR);
+  w.h.answers.push(answer.promise);
+  const closing = w.h.close();
+  await tick();
+  assert.equal(w.h.questions.length, 1);
+  w.saveHold = saved.promise;
+  const saving = w.click("저장");
+  await tick();
+  answer.resolve(true);
+  await closing;
+  assert.deepEqual(w.h.actions, []);
+  saved.resolve();
+  await saving;
+  w.h.answers.push(true);
+  await w.h.close();
+  assert.deepEqual(w.h.actions, ["끝내기"]);
 });
 
 test("가져오는 동안 새로 고친 값은 결과와 상관없이 남고, 그 전에 고치던 값은 가져왔을 때만 바뀐다", async () => {

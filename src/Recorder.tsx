@@ -83,7 +83,7 @@ const CANCELING = "앞선 녹화 준비를 정리하는 중이라 시작하지 �
 
 /**
  * 설정이나 배치를 아직 읽지 못했을 때의 툴바. 창 가운데는 뚫려 있고 틀 둘레는 투명하므로,
- * 어떤 배치에서도 잘리지 않는 툴바 자리에만 그린다.
+ * 어떤 배치에서도 잘리지 않는 툴바 자리에만 그린다. 배치를 모르면(null) 창 맨 위에 그린다.
  */
 const LoadPanel = ({ layout, what, error, onRetry, onClose }: {
   layout: Layout | null;
@@ -117,7 +117,7 @@ const LoadPanel = ({ layout, what, error, onRetry, onClose }: {
 
 export default function Recorder() {
   const [settings, setSettings] = useState<Settings | null>(null);
-  // 설정과 배치를 읽지 못한 까닭. 녹화 틀을 그리기 전에만 보여 준다. 하나를 다시 읽어도 다른 하나의 오류는 남는다.
+  // 설정과 배치를 읽지 못한 까닭. 녹화 틀을 그리기 전이나 새 배치에 실패했을 때 보여 준다. 하나를 다시 읽어도 다른 하나의 오류는 남는다.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [layoutError, setLayoutError] = useState<string | null>(null);
   const loadRun = useRef(0);
@@ -258,18 +258,55 @@ export default function Recorder() {
   }, [spaceBanner, level, notice]);
 
   const relayoutRun = useRef(0);
+  /** 가장 새 배치를 Rust에 알리는 중이면 그 결과를 기다리는 함수들, 다 알렸거나 실패했으면 null */
+  const placing = useRef<(() => void)[] | null>(null);
+  /**
+   * 마지막 배치를 Rust에 알리지 못했다. Rust에는 옛 영역이 남아 있으므로 다시 알릴 때까지 녹화하지 않는다.
+   * F2는 화면이 다시 그려지기 전에도 올 수 있어 ref로도 둔다.
+   */
+  const lostRef = useRef(false);
+  const [layoutLost, setLayoutLost] = useState(false);
+  const holeJob = useRef<Promise<void>>(Promise.resolve());
+  /** 구멍을 차례로 보낸다. 겹쳐 보낸 옛 구멍이 늦게 적용되어 새 구멍을 덮지 않게 한다. */
+  const sendHole = useCallback((...args: Parameters<typeof api.setHole>) => {
+    const job = holeJob.current.then(() => api.setHole(...args));
+    holeJob.current = job.catch(() => {});
+    return job;
+  }, []);
   // 창 크기에서 구멍 위치를 계산해 Rust에 알린다.
   // toolbarBottom: 툴바 위치 설정을 막 바꿔 아직 화면에 반영되지 않았을 때 직접 넘긴다.
   const relayout = useCallback(async (toolbarBottom = bottom) => {
     // 창 크기를 빠르게 여러 번 바꾸면 배치 계산이 겹친다. 늦게 끝난 옛 계산이 새 배치를 덮어쓰지 않게,
     // 기다리는 사이에 더 새 계산이 시작됐으면 그만둔다.
     const run = ++relayoutRun.current;
+    placing.current ??= [];
     setLayoutError(null);
-    const [dpr, size] = await Promise.all([win.scaleFactor(), win.innerSize()]).catch((e) => {
-      // 늦게 실패한 옛 계산이 새 계산의 결과를 가리지 않게 한다.
-      if (run === relayoutRun.current) setLayoutError(errText(e));
+    const finish = (error: string | null) => {
+      // 늦게 끝난 옛 계산이 새 계산의 결과를 가리지 않게 한다.
+      if (run !== relayoutRun.current) return;
+      // 전체 화면은 구멍이 아니라 모니터를 녹화하므로 실패해도 막지 않는다.
+      const lost = error !== null && !fullRef.current;
+      setLayoutError(error);
+      lostRef.current = lost;
+      setLayoutLost(lost);
+      if (lost) {
+        // 카운트다운과 기다리던 시작도 취소한다. 복구한 뒤 새로 눌러야 녹화한다.
+        if (startPending.current && starting.current) void api.recStop().catch(() => {});
+        cancelStart();
+      }
+      const waiting = placing.current ?? [];
+      placing.current = null;
+      waiting.forEach((go) => go());
+    };
+    const failed = (e: unknown): never => {
+      finish(errText(e));
       throw e;
-    });
+    };
+    const place = async (...args: Parameters<typeof api.setHole>) => {
+      await sendHole(...args).catch(failed);
+      finish(null);
+    };
+    const [dpr, size] = await Promise.all([win.scaleFactor(), win.innerSize()]).catch(failed);
     if (run !== relayoutRun.current) return;
     const b = Math.round(BORDER * dpr);
     const t = Math.round(TOOLBAR * dpr);
@@ -282,14 +319,14 @@ export default function Recorder() {
       const handle = { x: Math.round((size.width - hw) / 2), y: 0, w: hw, h: Math.round(HANDLE_H * dpr) };
       const hole = { x: 0, y: t, w: size.width, h: Math.max(1, size.height - t) };
       setLayout({ dpr, mode: "full", bar, frame: null, hole, t, b, barShown: barVisible });
-      await api.setHole(hole, [barVisible ? bar : handle]);
+      await place(hole, [barVisible ? bar : handle]);
       return;
     }
     const d = detached.current;
     if (d) {
       setLayout({ dpr, mode: "detached", bar: d.bar, frame: d.frame, hole: d.hole, t, b, barShown: true });
       // 툴바가 녹화 영역 위에 떠 있어도 잘리지 않게 구멍을 뚫은 뒤에 붙인다
-      await api.setHole(d.hole, [d.frame], [d.bar]);
+      await place(d.hole, [d.frame], [d.bar]);
       return;
     }
     const minTb = Math.round(MIN_TOOLBAR * dpr);
@@ -306,8 +343,17 @@ export default function Recorder() {
     const bar = { x: 0, y: toolbarBottom ? size.height - t : 0, w: size.width, h: t };
     const frame = { x: 0, y: toolbarBottom ? 0 : t, w: frameW, h: size.height - t };
     setLayout({ dpr, mode: "normal", bar, frame, hole, t, b, barShown: true });
-    await api.setHole(hole, [bar, frame]);
-  }, [bottom, fullMonitor, barVisible]);
+    await place(hole, [bar, frame]);
+  }, [bottom, fullMonitor, barVisible, sendHole]);
+
+  // 배치에 실패하면 창이 옛 크기로 잘려 있어 오류와 단추가 가려질 수 있다. 창 맨 위에 그 자리만 남긴다.
+  // 정지 단추를 가리지 않게 녹화 중에는 두었다가 끝난 뒤 바꾼다. 다시 배치하는 중이면 새 구멍을 덮지 않는다.
+  useEffect(() => {
+    if (!lostRef.current || recording || layoutError === null || placing.current) return;
+    // 화면 배율을 모르므로 가장 큰 배율(500%)에서도 툴바가 다 보이는 높이로 둔다
+    const h = TOOLBAR * 5;
+    void sendHole({ x: 0, y: h, w: 1, h: 1 }, [{ x: 0, y: 0, w: 30000, h }]).catch(() => {});
+  }, [layoutLost, recording, layoutError, sendHole]);
 
   useEffect(() => {
     loadSettings();
@@ -497,6 +543,9 @@ export default function Recorder() {
         showNotice("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요");
         return;
       }
+      // 창 크기나 배율이 막 바뀌었으면 새 영역을 Rust에 알린 뒤 시작한다. 알리지 못하면 relayout이 이 요청을 취소한다.
+      while (placing.current && !fullRef.current) await new Promise<void>((go) => placing.current?.push(go));
+      if (startPending.current !== request) return;
       starting.current = true;
       try {
         await api.recStart(selectedSec, expectedAudio, epoch);
@@ -529,8 +578,9 @@ export default function Recorder() {
       cancelCountdown();
       return;
     }
-    // 설정을 모르면 소리를 넣을지 알 수 없다. 다시 읽기만 하고, 녹화는 화면이 나온 뒤 새로 눌러야 시작한다.
-    if (!settings || !layout) return retryLoad();
+    // 설정을 모르면 소리를 넣을지, 배치를 모르면 어디를 녹화할지 알 수 없다.
+    // 다시 읽기만 하고, 녹화는 화면이 나온 뒤 새로 눌러야 시작한다.
+    if (!settings || !layout || lostRef.current) return retryLoad();
     if (invalidTimer) return;
     applyTimer();
     const sec = Math.max(0, Math.min(5, settings.recCountdownSec ?? 0));
@@ -838,12 +888,13 @@ export default function Recorder() {
   // 하나가 아직 읽는 중이어도 이미 실패한 쪽의 오류와 다시 시도를 먼저 보여 준다.
   const loadState =
     !settings && loadError !== null ? { what: "설정", error: loadError }
-    : !layout && layoutError !== null ? { what: "녹화 틀", error: layoutError }
+    : (!layout || layoutLost) && layoutError !== null ? { what: "녹화 틀", error: layoutError }
     : { what: settings ? "녹화 틀" : "설정", error: null };
-  if (!layout || !settings)
+  // 녹화 중에는 배치에 실패해도 정지 단추를 그대로 둔다.
+  if (!layout || !settings || (layoutLost && !recording))
     return (
       <LoadPanel
-        layout={layout}
+        layout={layoutLost ? null : layout}
         {...loadState}
         onRetry={retryLoad}
         onClose={() => {

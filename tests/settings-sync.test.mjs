@@ -31,7 +31,7 @@ function harness(replies = []) {
     },
     recStartEpoch: async () => h.epoch ?? 0,
     recStart: async (timer, audio, epoch) => {
-      h.started.push({ ...structuredClone(rust), expectedAudio: audio, epoch, timer });
+      h.started.push({ ...structuredClone(rust), expectedAudio: audio, epoch, timer, hole: h.rustHole });
       await h.startHold;
     },
     recStop: async () => { h.stops++; },
@@ -51,6 +51,7 @@ function harness(replies = []) {
   const startPending = { current: null };
   const begin = {
     ...scope, startPending, starting: { current: false }, selectedSec: 90,
+    placing: { current: null }, lostRef: { current: false }, fullRef: { current: null },
     CANCELING: recorder.run(recorder.variable("CANCELING"), {}),
     setPreparing(v) { h.preparing = v; }, setCanceling(v) { h.canceling = v; },
   };
@@ -75,19 +76,53 @@ function harness(replies = []) {
 
   /** 처음 설정을 읽는 화면. 녹화 단추와 F2가 함께 쓰는 toggleRecord를 지금 화면 값으로 실행한다. */
   h.first = () => {
-    Object.assign(h, { screen: null, loadError: null, layout: null, layoutError: null, layoutReads: 0 });
-    const load = {
-      ...begin, api: { ...api, setHole: async () => {} }, loaded: { get current() { return h.screen !== null; } },
-      loadRun: { current: 0 }, relayoutRun: { current: 0 },
-      setLoadError(e) { h.loadError = e; }, setLayoutError(e) { h.layoutError = e; }, setLayout(v) { h.layout = v; },
-      win: {
-        scaleFactor: async () => { h.layoutReads++; await h.windowHold; return 1; },
-        innerSize: async () => { if (h.windowError) throw h.windowError; return { width: 820, height: 532 }; },
-        onResized: async (fn) => { h.resize = fn; return () => {}; }, onScaleChanged: async () => () => {},
-      },
-      fullRef: { current: null }, detached: { current: null }, frameOverride: { current: null },
-      bottom: false, barVisible: true, BORDER: 5, TOOLBAR: 40, MIN_TOOLBAR: 400,
+    Object.assign(h, {
+      screen: null, loadError: null, layout: null, layoutError: null, layoutReads: 0,
+      // holes: Rust에 보낸 구멍, rustHole: 그중 Rust가 마지막으로 적용해 녹화에 쓰는 것
+      lost: false, holes: [], rustHole: null, fullRef: begin.fullRef, countdown: null, second: null,
+    });
+    begin.lostRef.current = false;
+    begin.placing.current = null;
+    const setHole = async (hole) => {
+      h.holes.push(hole);
+      const error = h.holeError;
+      await h.holeHold;
+      if (error) throw error;
+      h.rustHole = hole;
     };
+    const load = {
+      ...begin, api: { ...api, setHole }, loaded: { get current() { return h.screen !== null; } },
+      loadRun: { current: 0 }, relayoutRun: { current: 0 }, holeJob: { current: Promise.resolve() },
+      setLoadError(e) { h.loadError = e; }, setLayoutError(e) { h.layoutError = e; }, setLayout(v) { h.layout = v; },
+      setLayoutLost(v) { h.lost = v; },
+      win: {
+        scaleFactor: async () => {
+          h.layoutReads++;
+          const scale = h.scale ?? 1, error = h.scaleError;
+          await h.windowHold;
+          if (error) throw error;
+          return scale;
+        },
+        innerSize: async () => {
+          if (h.windowError) throw h.windowError;
+          return { width: h.width ?? 820, height: 532 };
+        },
+        onResized: async (fn) => { h.resize = fn; return () => {}; },
+        onScaleChanged: async (fn) => { h.rescale = fn; return () => {}; },
+      },
+      detached: { current: null }, frameOverride: { current: null },
+      bottom: false, barVisible: true, BORDER: 5, TOOLBAR: 40, MIN_TOOLBAR: 400,
+      // h.second()를 부르면 카운트다운이 1초 지난다.
+      countdownTimer: { current: null }, setCountdown(v) { h.countdown = v; },
+      window: { setInterval(fn) { h.second = fn; return 1; }, clearInterval() { h.second = null; } },
+    };
+    load.cancelCountdown = recorder.run(recorder.variable("cancelCountdown"), load);
+    load.cancelStart = recorder.run(recorder.variable("cancelStart"), load);
+    load.sendHole = recorder.run(recorder.variable("sendHole"), load);
+    /** 배치에 실패한 뒤 오류 자리만 남기는 useEffect */
+    h.showFailure = () => recorder.run(recorder.effect("sendHole"), {
+      ...load, recording: h.recording ?? false, layoutError: h.layoutError,
+    })();
     load.loadSettings = recorder.run(recorder.variable("loadSettings"), load);
     load.relayout = recorder.run(recorder.variable("relayout"), load);
     // 지금 화면의 오류로 다시 시도 단추와 단축키를 실행한다.
@@ -95,12 +130,12 @@ function harness(replies = []) {
       ...load, loadError: h.loadError, layoutError: h.layoutError,
     })();
     h.key = () => recorder.run(recorder.variable("toggleRecord"), {
-      ...load, recording: false, countdownTimer: { current: null }, invalidTimer: false, applyTimer() {},
+      ...load, recording: h.recording ?? false, invalidTimer: false, applyTimer() {},
       settings: h.screen, layout: h.layout, retryLoad: h.retry, beginRecord: h.begin,
     })();
     /** LoadPanel에 보이는 것. 녹화 틀을 그릴 수 있으면 null */
-    h.panel = () => h.screen && h.layout ? null : recorder.run(recorder.variable("loadState"), {
-      settings: h.screen, layout: h.layout, loadError: h.loadError, layoutError: h.layoutError,
+    h.panel = () => h.screen && h.layout && !(h.lost && !h.recording) ? null : recorder.run(recorder.variable("loadState"), {
+      settings: h.screen, layout: h.layout, loadError: h.loadError, layoutError: h.layoutError, layoutLost: h.lost,
     });
     h.settingsChanged = load.loadSettings;
     recorder.run(recorder.effect("relayout"), load)();
@@ -485,6 +520,198 @@ test("늦게 실패한 옛 설정·배치 응답은 새 결과를 오류로 바�
   }
 });
 
+/** 너비 1200인 녹화 틀이 다 나온 화면. Rust의 구멍 너비는 1190이다. */
+async function wideFrame(settings = {}) {
+  const h = harness();
+  Object.assign(h.rust, settings);
+  h.width = 1200;
+  h.first();
+  await tick();
+  assert.deepEqual([h.panel(), h.rustHole.w], [null, 1190]);
+  return h;
+}
+const recorded = (h) => h.started.map((s) => s.hole.w);
+
+test("창 크기나 배율이 바뀐 직후 누른 녹화는 새 영역이 Rust에 반영된 뒤 한 번만 시작한다", async () => {
+  for (const [event, change, width] of [["resize", { width: 600 }, 590], ["rescale", { scale: 1.5 }, 1184]]) {
+    for (const slow of ["windowHold", "holeHold"]) {
+      const h = await wideFrame(), late = Promise.withResolvers();
+      Object.assign(h, change, { [slow]: late.promise });
+      h[event]();
+      const pressed = h.key();
+      await tick();
+      assert.deepEqual([recorded(h), h.rustHole.w, h.preparing, h.panel()], [[], 1190, true, null], `${event} ${slow}`);
+      late.resolve();
+      await pressed;
+      assert.deepEqual([recorded(h), h.preparing], [[width], false], `${event} ${slow}`);
+    }
+  }
+  // 기다리는 동안 다시 누르면 취소한다.
+  const h = await wideFrame(), late = Promise.withResolvers();
+  Object.assign(h, { width: 600, windowHold: late.promise });
+  h.resize();
+  const pressed = h.key();
+  await tick();
+  await h.key();
+  late.resolve();
+  await pressed;
+  assert.deepEqual([recorded(h), h.stops, h.preparing], [[], 1, false]);
+});
+
+test("새 배치에 실패하면 옛 영역으로 녹화하지 않고 까닭을 보여 주며, 복구한 뒤 새로 눌러야 시작한다", async () => {
+  for (const kind of ["windowError", "scaleError", "holeError"]) {
+    for (const way of ["retry", "key"]) {
+      const h = await wideFrame();
+      Object.assign(h, { width: 600, [kind]: "배치 실패" });
+      h.resize();
+      await h.key();
+      await tick();
+      const failed = { what: "녹화 틀", error: "배치 실패" };
+      assert.deepEqual([recorded(h), h.preparing, h.panel()], [[], false, failed], kind);
+      // 실패가 이어져도 다시 읽기만 한다.
+      await h[way]();
+      await tick();
+      assert.deepEqual([recorded(h), h.panel()], [[], failed], kind);
+      h[kind] = null;
+      await h[way]();
+      assert.deepEqual(h.panel(), { what: "녹화 틀", error: null }, kind);
+      await h.key();
+      await tick();
+      assert.deepEqual([recorded(h), h.panel(), h.rustHole.w], [[], null, 590], kind);
+      await h.key();
+      assert.deepEqual([recorded(h), h.stops], [[590], 0], kind);
+    }
+  }
+});
+
+test("겹친 배치는 마지막 것만 기다리고, 늦은 옛 구멍이나 옛 오류가 새 영역을 바꾸지 않는다", async () => {
+  const h = await wideFrame(), first = Promise.withResolvers();
+  Object.assign(h, { width: 900, holeHold: first.promise });
+  h.resize();
+  await tick();
+  Object.assign(h, { width: 600, holeHold: null });
+  h.resize();
+  const pressed = h.key();
+  await tick();
+  assert.deepEqual([recorded(h), h.holes.map((r) => r.w)], [[], [1190, 890]], "앞 구멍이 끝나야 다음 구멍을 보낸다");
+  first.resolve();
+  await pressed;
+  assert.deepEqual([recorded(h), h.rustHole.w], [[590], 590]);
+
+  const late = await wideFrame(), old = Promise.withResolvers();
+  Object.assign(late, { width: 900, windowHold: old.promise });
+  late.resize();
+  Object.assign(late, { width: 600, windowHold: null });
+  late.resize();
+  // 옛 크기 조회가 끝나지 않아도 새 배치가 반영됐으면 시작한다.
+  await late.key();
+  assert.deepEqual(recorded(late), [590]);
+  old.reject("옛 오류");
+  await tick();
+  assert.deepEqual([late.panel(), late.layoutError, late.rustHole.w], [null, null, 590]);
+});
+
+test("설정 조회나 카운트다운을 기다리는 동안 창 크기가 바뀌면 새 영역으로 시작한다", async () => {
+  const h = await wideFrame(), read = Promise.withResolvers(), size = Promise.withResolvers();
+  h.readHold = read.promise;
+  const reading = h.sync.refresh();
+  const pressed = h.key();
+  Object.assign(h, { width: 600, windowHold: size.promise });
+  h.resize();
+  read.resolve();
+  await reading;
+  await tick();
+  assert.deepEqual(recorded(h), []);
+  size.resolve();
+  await pressed;
+  assert.deepEqual(recorded(h), [590]);
+
+  const c = await wideFrame({ recCountdownSec: 1 }), late = Promise.withResolvers();
+  await c.key();
+  Object.assign(c, { width: 600, windowHold: late.promise });
+  c.resize();
+  c.second();
+  await tick();
+  assert.deepEqual(recorded(c), []);
+  late.resolve();
+  await tick();
+  assert.deepEqual(recorded(c), [590]);
+});
+
+test("기다리는 동안 배치에 실패하면 시작을 취소하고, 저절로 복구돼도 다시 누를 때까지 녹화하지 않는다", async () => {
+  for (const countdown of [false, true]) {
+    const h = await wideFrame(countdown ? { recCountdownSec: 1 } : {}), read = Promise.withResolvers();
+    if (!countdown) h.readHold = read.promise;
+    const reading = countdown ? null : h.sync.refresh();
+    const pressed = h.key();
+    await tick();
+    assert.deepEqual([h.second !== null, h.preparing === true], [countdown, !countdown]);
+    Object.assign(h, { width: 600, windowError: "창 조회 실패" });
+    h.resize();
+    await tick();
+    assert.deepEqual([h.second, h.countdown, h.preparing], [null, null, false]);
+    h.windowError = null;
+    h.resize();
+    await tick();
+    read.resolve();
+    await Promise.all([reading, pressed]);
+    await tick();
+    assert.deepEqual([h.panel(), recorded(h)], [null, []]);
+    await h.key();
+    h.second?.();
+    await tick();
+    assert.deepEqual(recorded(h), [590]);
+  }
+
+  // Rust가 장치를 준비하는 중이면 그 준비도 취소한다.
+  const h = await wideFrame(), device = Promise.withResolvers();
+  h.startHold = device.promise;
+  const pressed = h.key();
+  await tick();
+  assert.equal(h.started.length, 1);
+  h.windowError = "창 조회 실패";
+  h.resize();
+  await tick();
+  assert.deepEqual([h.stops, h.preparing, h.canceling], [1, false, true]);
+  device.resolve();
+  await pressed;
+  assert.equal(h.canceling, false);
+});
+
+test("배치 실패는 녹화 중 정지와 전체 화면 녹화를 막지 않고, 오류 자리는 녹화가 끝난 뒤에만 연다", async () => {
+  const h = await wideFrame();
+  Object.assign(h, { recording: true, width: 600, windowError: "창 조회 실패" });
+  h.resize();
+  await tick();
+  h.showFailure();
+  await tick();
+  assert.deepEqual([h.panel(), h.holes.length], [null, 1]);
+  await h.key();
+  assert.equal(h.stops, 1);
+  h.recording = false;
+  assert.deepEqual(h.panel(), { what: "녹화 틀", error: "창 조회 실패" });
+  h.showFailure();
+  await tick();
+  assert.deepEqual(h.holes.at(-1), { x: 0, y: 200, w: 1, h: 1 });
+  // 다시 배치하는 중에는 새 구멍을 덮지 않는다.
+  h.windowError = null;
+  h.retry();
+  h.showFailure();
+  await tick();
+  h.showFailure();
+  await tick();
+  assert.deepEqual([h.panel(), h.holes.length, h.rustHole.w], [null, 3, 590]);
+
+  const full = await wideFrame();
+  full.fullRef.current = { x: 0, y: 0, w: 1920, h: 1080 };
+  full.windowError = "창 조회 실패";
+  full.resize();
+  await tick();
+  assert.equal(full.panel(), null);
+  await full.key();
+  assert.equal(full.started.length, 1);
+});
+
 test("설정을 못 읽은 화면은 좁은 툴바 자리에 오류와 다시 시도·닫기를 그린다", () => {
   const recorder = open("Recorder.tsx");
   const LoadPanel = recorder.run(recorder.variable("LoadPanel"), { React, TOOLBAR: 40, IconX: () => null });
@@ -724,6 +951,7 @@ test("가져오기에 성공하면 설정 창과 편집 창 모두 실제 적용
   let edits = { fps: 12 }, editor, error;
   const click = dialog.run(dialog.click("api.importSettings"), {
     blocked: false, shown: { current: true }, editedSince: { current: {} }, setImporting() {}, onSaving: () => () => {},
+    onHold: () => () => {}, release: { current: null },
     api: {
       pickFile: async () => "설정.json",
       importSettings: async () => ({ settings: applied, hotkeyError: null }),
@@ -744,6 +972,7 @@ test("설정 가져오기가 단축키에서 실패하면 적용된 값을 보�
     let edits = { fps: 12 }, editor = { fps: 30 }, error = null;
     const click = dialog.run(dialog.click("api.importSettings"), {
       blocked: false, shown: { current: true }, editedSince: { current: {} }, setImporting() {}, onSaving: () => () => {},
+      onHold: () => () => {}, release: { current: null },
       api: {
         pickFile: async () => "설정.json",
         importSettings: async () => {
