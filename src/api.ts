@@ -152,11 +152,19 @@ export interface RecoveryEntry {
   totalMs: number;
 }
 
-export interface ProjectView {
+/** 편집 창에서 교체해도 된다고 확인한 프레임 판과 저장 보호 상태. */
+export interface OpenTarget {
+  revision: number;
+  dirty: boolean;
+}
+
+export interface ProjectView extends OpenTarget {
   frames: FrameInfo[];
   canUndo: boolean;
   canRedo: boolean;
-  dirty: boolean;
+  /** 되돌리기·다시 실행을 누르면 타임라인이 비는가 */
+  undoClears: boolean;
+  redoClears: boolean;
   selection: number[] | null;
   message: string | null;
   /** 편집에 쓰는 메모리(바이트, 되돌리기·다시 실행 기록 포함) */
@@ -293,7 +301,7 @@ export interface VideoInfo {
 /** 여러 장을 한 크기로 맞추는 방법: 비율 유지(남는 곳 투명) / 꽉 채우기 */
 export type Fit = "contain" | "stretch";
 
-export { VIDEO_EXTS, extOf } from "./dropHandling";
+export { VIDEO_EXTS, extOf, withExt } from "./dropHandling";
 
 export type PlayMode = "hold" | "repeat" | "sync" | "sequence";
 
@@ -358,7 +366,8 @@ export interface OverlayMeta {
 }
 
 export type EditOp =
-  | { op: "delete"; sel: number[] }
+  // permanent: 되돌릴 수 없는 전체 삭제에 사용자가 동의했다
+  | { op: "delete"; sel: number[]; permanent?: boolean }
   | { op: "deleteUnselected"; sel: number[] }
   | { op: "cutRange"; begin: number; end: number }
   | { op: "reverse"; sel: number[] }
@@ -369,7 +378,7 @@ export type EditOp =
   | { op: "move"; sel: number[]; dir: number }
   | { op: "moveToEnd"; sel: number[]; toFront: boolean; copy: boolean }
   | { op: "copy"; sel: number[] }
-  | { op: "cut"; sel: number[] }
+  | { op: "cut"; sel: number[]; permanent?: boolean }
   | { op: "paste"; at: number }
   | { op: "reduce"; sel: number[]; mode: "even" | "odd" | "nth"; n: number; keepSpeed: boolean }
   | {
@@ -396,7 +405,7 @@ export type EditOp =
 
 /** 덮어쓰기를 확인한 파일의 경로와 상태. 상태 값은 Rust에 그대로 돌려준다. */
 export type Overwrites = Record<string, string>;
-type SaveChoice = [path: string, version: string | null];
+type SaveChoice = [path: string, version: string | null, inProject: boolean];
 
 export const api = {
   /** 녹화 틀 창에 구멍을 뚫는다. keep: 창에서 남길 부분(툴바·틀) */
@@ -415,23 +424,34 @@ export const api = {
   captureWindowBounds: (id: string, pid: number) => invoke<{ rect: Rect; activated: boolean }>("capture_window_bounds", { id, pid }),
   beginAreaSelection: () => invoke<void>("begin_area_selection"),
   finishAreaSelection: (rect: Rect | null) => invoke<void>("finish_area_selection", { rect }),
-  recStart: (timerSec: number | null) => invoke<void>("rec_start", { timerSec }),
+  recStartEpoch: () => invoke<number>("rec_start_epoch"),
+  recStart: (timerSec: number | null, expectedAudio: boolean, epoch: number) => invoke<void>("rec_start", { timerSec, expectedAudio, epoch }),
   recStop: () => invoke<void>("rec_stop"),
   recPause: () => invoke<boolean>("rec_pause"),
   recStatus: () => invoke<RecStatus | null>("rec_status"),
   recSpaceWarning: () => invoke<SpaceWarning | null>("rec_space_warning"),
   recSaveImage: () => invoke<string>("rec_save_image"),
   recSnapshotGlobalActive: () => invoke<boolean>("rec_snapshot_global_active"),
-  showRecorder: () => invoke<void>("show_recorder"),
-  quitApp: () => invoke<void>("quit_app"),
+  showRecorder: (expected: OpenTarget) => invoke<number>("show_recorder", { expected }),
+  quitApp: (expected: OpenTarget) => invoke<void>("quit_app", { expected }),
   recoveryList: () => invoke<RecoveryEntry[]>("recovery_list"),
   recoveryThumb: (id: string) => invoke<ArrayBuffer>("recovery_thumb", { id }),
   recoveryOpen: (id: string) => invoke<ProjectView>("recovery_open", { id }),
   recoveryDiscard: (id: string) => invoke<void>("recovery_discard", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   autoEditMemoryMb: () => invoke<number>("auto_edit_memory_mb"),
-  setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
+  /** 바꾼 항목만 지금 설정에 합친다. 화면이 아직 못 읽은 다른 창의 변경은 되돌리지 않는다. */
+  updateSettings: async (patch: Partial<Settings>): Promise<void> => {
+    // 단축키 등록만 실패해도 오류로 알린다. 저장됐는지까지 알아야 하는 화면은 saveSettings를 쓴다.
+    const hotkeyError = await invoke<string | null>("update_settings", { patch });
+    if (hotkeyError) throw hotkeyError;
+  },
+  /** updateSettings와 같지만 저장하지 못한 때만 오류다. 저장한 뒤 단축키를 등록하지 못했으면 그 까닭을 돌려준다. */
+  saveSettings: (patch: Partial<Settings>) => invoke<string | null>("update_settings", { patch }),
   projectView: () => invoke<ProjectView>("project_view"),
+  projectDirty: () => invoke<boolean>("project_dirty"),
+  /** 지금 편집에 실제로 적용된 되돌리기 사용 여부 */
+  undoEnabled: () => invoke<boolean>("undo_enabled"),
   edit: (op: EditOp) => invoke<ProjectView>("edit", { op }),
   trimBounds: () => invoke<[number, number, number, number] | null>("trim_bounds"),
   defaultSavePath: (ext: string) => invoke<string>("default_save_path", { ext }),
@@ -466,9 +486,11 @@ export const api = {
   probeVideo: (path: string) => invoke<VideoInfo>("probe_video", { path }),
   /** 동영상의 한 장면 PNG (구간 고르기용) */
   videoFrame: (path: string, atMs: number) => invoke<ArrayBuffer>("video_frame", { path, atMs: Math.round(atMs) }),
-  importFiles: (paths: string[], stillMs: number, fit: Fit) => invoke<ProjectView>("import_files", { paths, stillMs, fit }),
-  importVideo: (path: string, startMs: number, endMs: number, fps: number, width: number, height: number) =>
+  importFiles: (expected: OpenTarget, paths: string[], stillMs: number, fit: Fit) =>
+    invoke<ProjectView>("import_files", { expected, paths, stillMs, fit }),
+  importVideo: (expected: OpenTarget, path: string, startMs: number, endMs: number, fps: number, width: number, height: number) =>
     invoke<ProjectView>("import_video", {
+      expected,
       path,
       startMs: Math.round(startMs),
       endMs: Math.round(endMs),
@@ -478,26 +500,28 @@ export const api = {
     }),
   /** 파일들을 편집 중인 프레임 맨 뒤에 붙인다 (주는 순서대로, 되돌리기 한 번). 못 읽은 파일은 skipped로. */
   appendFiles: (paths: string[]) => invoke<AppendResult>("append_files", { paths }),
-  newBlank: (width: number, height: number, fps: number, sec: number, color: Rgb, transparent: boolean) =>
-    invoke<ProjectView>("new_blank", { width, height, fps, sec, color, transparent }),
-  makeCollage: (paths: string[], useCurrent: boolean, backgroundImage: string | null, options: CollageOptions) =>
-    invoke<ProjectView>("make_collage", { paths, useCurrent, backgroundImage, options }),
+  newBlank: (expected: OpenTarget, width: number, height: number, fps: number, sec: number, color: Rgb, transparent: boolean) =>
+    invoke<ProjectView>("new_blank", { expected, width, height, fps, sec, color, transparent }),
+  makeCollage: (expected: OpenTarget, paths: string[], useCurrent: boolean, backgroundImage: string | null, options: CollageOptions) =>
+    invoke<ProjectView>("make_collage", { expected, paths, useCurrent, backgroundImage, options }),
   listFiles: (dir: string) => invoke<FileEntry[]>("list_files", { dir }),
   renameFile: (path: string, newName: string, version: string | null) =>
     invoke<string>("rename_file", { path, newName, version: version ?? "" }),
   fileBytes: (path: string) => invoke<ArrayBuffer>("file_bytes", { path }),
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
-  saveFrameImage: (index: number, [path, version]: SaveChoice) => invoke<void>("save_frame_image", { index, path, version }),
-  exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: Overwrites) =>
-    invoke<number | { prefix: string; conflicts: Overwrites }>("export_frames", { indices, dir, prefix, format, confirmed }),
+  saveFrameImage: (index: number, [path, version]: SaveChoice, revision: number) =>
+    invoke<void>("save_frame_image", { index, path, version, revision }),
+  exportFrames: (indices: number[], dir: string, prefix: string, format: string, revision: number, confirmed?: Overwrites) =>
+    invoke<number | { prefix: string; conflicts: Overwrites; inProject: boolean }>("export_frames", { indices, dir, prefix, format, revision, confirmed }),
   pickSaveFile: (current: string, filters: FileFilter[]) => invoke<SaveChoice | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
   readmeText: () => invoke<string>("readme_text"),
   saveReadme: () => invoke<boolean>("save_readme"),
   /** 설정 창에서 고치고 있는 값을 파일로 내보낸다 (지금 쓰는 설정은 바꾸지 않음) */
   exportSettings: ([path, version]: SaveChoice, settings: Settings) => invoke<void>("export_settings", { path, version, settings }),
-  importSettings: (path: string) => invoke<Settings>("import_settings", { path }),
+  /** 가져오지 못한 때만 오류다. hotkeyError는 설정을 적용했지만 단축키를 등록하지 못한 까닭이다. */
+  importSettings: (path: string) => invoke<{ settings: Settings; hotkeyError: string | null }>("import_settings", { path }),
   /** 그림(RGBA 픽셀)을 프레임들에 덧씌운다. 픽셀은 JSON이 아니라 그대로 보낸다. */
   applyOverlay: (rgba: Uint8Array, meta: OverlayMeta) => invoke<ProjectView>("apply_overlay", overlayBody(meta, [rgba])),
   /** 여러 개(레이어)를 한 번에: 픽셀은 순서대로 이어 붙여 보내고, 앞의 것이 아래에 깔린다 */

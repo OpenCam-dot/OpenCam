@@ -28,6 +28,9 @@ import {
 } from "@tabler/icons-react";
 import { api, errText, CaptureWindow, RecStatus, Rect, Settings, SpaceWarning } from "./api";
 import { TIMER_PRESETS, recordingTime, remainingTime, timerFields, timerLabel, timerSeconds } from "./recorderTime";
+import { onScreen, pullOnScreen } from "./areaGeometry";
+import { createAreaQueue } from "./areaQueue";
+import { createSettingsSync } from "./settingsSync";
 import "./recorder.css";
 
 const TOOLBAR = 40; // CSS px
@@ -77,8 +80,83 @@ const clampTo = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(Mat
 
 const win = getCurrentWindow();
 
+const SIZE_HINT = "가로·세로는 16 이상의 숫자로 입력해 주세요";
+const FPS_HINT = "FPS는 1~100 사이로 입력해 주세요";
+/** 해상도 입력칸. edited: 사용자가 값을 고쳤나. 열기만 한 칸의 값은 그때의 크기일 뿐이라 녹화할 때 적용하지 않는다. */
+interface SizeDraft {
+  w: string;
+  h: string;
+  edited: boolean;
+}
+/**
+ * 직접 입력한 해상도와 FPS. 쓸 수 없는 값이면 null. Enter·체크와 녹화 시작이 같은 기준을 쓴다.
+ * 해상도는 칸 전체가 정수여야 한다. 앞 숫자만 읽으면 한 칸에 붙여넣은 "1280×720"이 너비 1280으로 적용된다.
+ */
+const readSize = (draft: { w: string; h: string }): [number, number] | null => {
+  const [w, h] = [draft.w, draft.h].map((text) => (/^\d+$/.test(text.trim()) ? Number(text) : NaN));
+  return [w, h].every((v) => Number.isSafeInteger(v) && v >= 16) ? [w, h] : null;
+};
+const readFps = (draft: string): number | null => {
+  const fps = Math.round(Number(draft));
+  return fps >= 1 && fps <= 100 ? fps : null;
+};
+
+/**
+ * 위치 단축키의 번호(1~4). 아니면 null. Shift를 누르면 숫자열의 글자가 !·@ 등으로 바뀌므로 누른 자리도 본다.
+ * 글자가 이미 숫자면 그 숫자를 따른다 (숫자 키패드, 숫자 자리가 다른 자판).
+ */
+const positionKey = (e: KeyboardEvent): number | null => {
+  // Ctrl+Alt는 일부 자판에서 글자를 넣는 키(AltGr)다
+  if (!e.ctrlKey || e.altKey || e.metaKey) return null;
+  const n = /^\d$/.test(e.key) ? Number(e.key) : Number(/^Digit(\d)$/.exec(e.code)?.[1]);
+  return n >= 1 && n <= 4 ? n : null;
+};
+
+/** 취소한 준비를 정리하는 동안 다시 녹화를 눌렀을 때의 안내 (lib.rs의 START_CLEANUP과 같게) */
+const CANCELING = "앞선 녹화 준비를 정리하는 중이라 시작하지 않았습니다. 잠시 뒤 다시 눌러 주세요";
+
+/**
+ * 설정이나 배치를 아직 읽지 못했을 때의 툴바. 창 가운데는 뚫려 있고 틀 둘레는 투명하므로,
+ * 어떤 배치에서도 잘리지 않는 툴바 자리에만 그린다. 배치를 모르면(null) 창 맨 위에 그린다.
+ */
+const LoadPanel = ({ layout, what, error, onRetry, onClose }: {
+  layout: Layout | null;
+  what: string;
+  /** null이면 읽는 중 */
+  error: string | null;
+  onRetry: () => void;
+  onClose: () => void;
+}) => {
+  const css = (v: number) => v / (layout?.dpr ?? 1);
+  const style = layout
+    ? { left: css(layout.bar.x), top: css(layout.bar.y), width: css(layout.bar.w), height: css(layout.t) }
+    : { left: 0, top: 0, width: "100%", height: TOOLBAR };
+  const message = error === null ? `${what}을 불러오는 중입니다…` : `${what}을 불러오지 못했습니다. ${error}`;
+  return (
+    <div className="rec idle">
+      <div className="rec-toolbar float" style={style} data-tauri-drag-region="">
+        <span className={`rec-load ${error === null ? "" : "failed"}`} role={error === null ? "status" : "alert"} title={message}>
+          {message}
+        </span>
+        {error !== null && (
+          <button className="rec-btn" onClick={onRetry} title="다시 불러옵니다. 녹화는 시작하지 않습니다">다시 시도</button>
+        )}
+        <button className="rec-btn icon ghost close" onClick={onClose} title="닫기 (편집 창으로 돌아갑니다)">
+          <IconX size={18} />
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export default function Recorder() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  // 설정과 배치를 읽지 못한 까닭. 녹화 틀을 그리기 전이나 새 배치에 실패했을 때 보여 준다. 하나를 다시 읽어도 다른 하나의 오류는 남는다.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const loadRun = useRef(0);
+  const loaded = useRef(false);
+  loaded.current = settings !== null;
   const [layout, setLayout] = useState<Layout | null>(null);
   const [status, setStatus] = useState<RecStatus | null>(null);
   const [fullMonitor, setFullMonitor] = useState<Rect | null>(null);
@@ -86,9 +164,27 @@ export default function Recorder() {
   const [idleWarning, setIdleWarning] = useState<SpaceWarning | null>(null);
   const [spaceBanner, setSpaceBanner] = useState(false);
   const [resizing, setResizing] = useState(false);
-  const [sizeDraft, setSizeDraft] = useState<{ w: string; h: string } | null>(null);
+  const [sizeDraft, setSizeDraft] = useState<SizeDraft | null>(null);
   // FPS 직접 입력 중이면 숫자 칸을 보여준다 (녹화 틀은 작아서 대화상자를 띄울 수 없다)
   const [fpsDraft, setFpsDraft] = useState<string | null>(null);
+  // 카운트다운이 끝나거나 앞 저장을 기다린 뒤에도 그때 입력 중인 값을 본다
+  const sizeInput = useRef(sizeDraft);
+  sizeInput.current = sizeDraft;
+  const fpsInput = useRef(fpsDraft);
+  fpsInput.current = fpsDraft;
+  /**
+   * 녹화 영역 변경의 순서. 메뉴·단축키·창 맞추기·직접 입력 모두 changeArea로 여기에 세우고, 나중에 고른 것이 이긴다.
+   * 창을 직접 끌어 바꾼 크기는 relayout이 areaSize와 비교해 알아낸다. 녹화는 모두 끝난 뒤 시작한다.
+   */
+  const [area] = useState(createAreaQueue);
+  /** 마지막으로 확인한 녹화 영역의 크기. 모르면 null */
+  const areaSize = useRef<{ w: number; h: number } | null>(null);
+  /** draft 뒤에 영역이 정해졌으니 그 입력을 닫는다. 그 뒤에 새로 고친 값은 남기고, 열기만 한 칸은 옛 크기를 보이므로 닫는다. */
+  const closeSize = useCallback((draft: SizeDraft | null) => {
+    const stale = (cur: SizeDraft | null) => cur !== null && (cur === draft || !cur.edited);
+    if (stale(sizeInput.current)) sizeInput.current = null;
+    setSizeDraft((cur) => (stale(cur) ? null : cur));
+  }, []);
   const [windowChoices, setWindowChoices] = useState<CaptureWindow[] | null>(null);
   const accel = useRef(0);
   // 틀을 툴바보다 좁게 만든 경우의 틀 너비(물리 픽셀). null이면 창 너비 그대로.
@@ -102,7 +198,10 @@ export default function Recorder() {
   const barRef = useRef<HTMLDivElement>(null);
   const hover = useRef(false);
   const [preparing, setPreparing] = useState(false);
-  const startPending = useRef(false);
+  const startPending = useRef<symbol | null>(null);
+  // Rust에 보낸 시작 요청의 답을 기다리는 중인가. 취소해도 장치 정리가 끝나야 답이 온다.
+  const starting = useRef(false);
+  const [canceling, setCanceling] = useState(false);
   const [timerSec, setTimerSec] = useState<number | null>(null);
   const [timerDraft, setTimerDraft] = useState<ReturnType<typeof timerFields> | null>(null);
   const selectedSec = timerDraft ? timerSeconds(timerDraft) : timerSec;
@@ -113,18 +212,22 @@ export default function Recorder() {
   const hideTimer = useRef(0);
   // 전체 화면·창 맞추기·모니터 절반 등으로 바꾸기 전의 툴바 위아래 설정. 맞추기가 툴바를 반대쪽으로 옮겼어도
   // 되돌릴 때 원래대로 한다. 직접 끌거나 크기를 바꾸면 잊는다.
-  const [changed, setChanged] = useState<{ bottom: boolean } | null>(null);
-  // 배치 계산이 늘 최신 전체 화면 상태를 보게 한다 (끄자마자 이어서 다시 배치할 때 옛 값을 쓰지 않게)
+  const before = useRef<{ bottom: boolean } | null>(null);
+  // 배치 계산과 차례를 기다린 영역 변경이 늘 최신 상태를 보게 한다 (화면이 다시 그려지기 전에 이어서 실행해도 옛 값을 쓰지 않게)
   const fullRef = useRef<Rect | null>(null);
   fullRef.current = fullMonitor;
   const bottom = settings?.recToolbarBottom ?? false;
+  const bottomRef = useRef(bottom);
+  bottomRef.current = bottom;
+  /** relayout이 마지막으로 계산한 배치 */
+  const layoutRef = useRef<Layout | null>(null);
   const recording = status?.recording ?? false;
   const warning = recording ? status?.spaceWarning : settings?.recDirectSave ? idleWarning : null;
   const spaceMessage = spaceBanner && warning ? warning.message : null;
   // 알림·입력칸·창 고르기가 떠 있으면 전체 화면에서도 툴바를 내려 둔다
   // 카운트다운 중에도 툴바를 띄워 둔다 (남은 초는 녹화 단추에만 보인다)
   const choosingAreaOrFps = sizeDraft !== null || fpsDraft !== null || windowChoices !== null;
-  const pinned = notice !== null || spaceMessage !== null || choosingAreaOrFps || timerDraft !== null || countdown !== null || preparing;
+  const pinned = notice !== null || spaceMessage !== null || choosingAreaOrFps || timerDraft !== null || countdown !== null || preparing || canceling || !settings;
   const barVisible = !fullMonitor || barOpen || pinned;
 
   const showNotice = useCallback((m: string) => {
@@ -132,6 +235,41 @@ export default function Recorder() {
     // 긴 알림(오류 내용 등)은 읽을 시간을 더 준다
     window.setTimeout(() => setNotice((cur) => (cur === m ? null : cur)), Math.max(5000, m.length * 90));
   }, []);
+
+  const [settingsSync] = useState(() => createSettingsSync<Settings>({
+    load: api.getSettings,
+    store: api.updateSettings,
+    show: setSettings,
+    // 실패한 녹음 켜기는 함께 켠 MP4까지 다시 보내지 않는다. 그사이 다른 창에서 끈 소리가 FPS만 바꿔도 되살아난다.
+    retry: (failed) => {
+      if (!failed.recDirectSaveAudio) return failed;
+      const { recDirectSave: _mp4, recDirectSaveAudio: _sound, ...rest } = failed;
+      return rest;
+    },
+    fail: (e, applied) => {
+      if (applied) return showNotice(errText(e));
+      // 끄려던 소리가 그대로 녹음되지 않게 카운트다운도 멈춘다
+      cancelCountdown();
+      if (applied === null) {
+        showNotice(`실제 설정을 확인하지 못했습니다. 녹화를 누르면 먼저 설정을 다시 확인합니다 (${errText(e)})`);
+        return;
+      }
+      showNotice(`설정을 저장하지 못해 이전 값으로 되돌렸습니다. 확인한 뒤 녹화해 주세요 (${errText(e)})`);
+    },
+  }));
+  const saveSettings = settingsSync.save;
+
+  /** 설정을 읽는다. 처음부터 읽지 못하면 틀이 없어 알림을 띄울 수 없으므로 LoadPanel에 까닭을 보여 준다. */
+  const loadSettings = useCallback(() => {
+    const run = ++loadRun.current;
+    setLoadError(null);
+    void settingsSync.refresh().catch((e) => {
+      // 그사이 다시 읽기 시작했으면 새 결과만 보여 준다.
+      if (run !== loadRun.current) return;
+      setLoadError(errText(e));
+      if (loaded.current) showNotice(errText(e));
+    });
+  }, [settingsSync, showNotice]);
 
   // 녹화 전에는 선택한 폴더를, 녹화 중에는 실제 녹화 파일이 있는 드라이브를 확인한다.
   useEffect(() => {
@@ -176,15 +314,74 @@ export default function Recorder() {
   }, [spaceBanner, level, notice]);
 
   const relayoutRun = useRef(0);
+  /** 가장 새 배치를 Rust에 알리는 중이면 그 결과를 기다리는 함수들, 다 알렸거나 실패했으면 null */
+  const placing = useRef<(() => void)[] | null>(null);
+  /**
+   * 마지막 배치를 Rust에 알리지 못했다. Rust에는 옛 영역이 남아 있으므로 다시 알릴 때까지 녹화하지 않는다.
+   * F2는 화면이 다시 그려지기 전에도 올 수 있어 ref로도 둔다.
+   */
+  const lostRef = useRef(false);
+  const [layoutLost, setLayoutLost] = useState(false);
+  const holeJob = useRef<Promise<void>>(Promise.resolve());
+  /** 구멍을 차례로 보낸다. 겹쳐 보낸 옛 구멍이 늦게 적용되어 새 구멍을 덮지 않게 한다. */
+  const sendHole = useCallback((...args: Parameters<typeof api.setHole>) => {
+    const job = holeJob.current.then(() => api.setHole(...args));
+    holeJob.current = job.catch(() => {});
+    return job;
+  }, []);
   // 창 크기에서 구멍 위치를 계산해 Rust에 알린다.
-  // toolbarBottom: 툴바 위치 설정을 막 바꿔 아직 화면에 반영되지 않았을 때 직접 넘긴다.
-  const relayout = useCallback(async (toolbarBottom = bottom) => {
+  const relayout = useCallback(async () => {
     // 창 크기를 빠르게 여러 번 바꾸면 배치 계산이 겹친다. 늦게 끝난 옛 계산이 새 배치를 덮어쓰지 않게,
     // 기다리는 사이에 더 새 계산이 시작됐으면 그만둔다.
     const run = ++relayoutRun.current;
-    const dpr = await win.scaleFactor();
-    const size = await win.innerSize();
+    placing.current ??= [];
+    setLayoutError(null);
+    const finish = (error: string | null) => {
+      // 늦게 끝난 옛 계산이 새 계산의 결과를 가리지 않게 한다.
+      if (run !== relayoutRun.current) return;
+      // 전체 화면은 구멍이 아니라 모니터를 녹화하므로 실패해도 막지 않는다.
+      const lost = error !== null && !fullRef.current;
+      setLayoutError(error);
+      lostRef.current = lost;
+      setLayoutLost(lost);
+      if (lost) {
+        // 카운트다운과 기다리던 시작도 취소한다. 복구한 뒤 새로 눌러야 녹화한다.
+        if (startPending.current && starting.current) void api.recStop().catch(() => {});
+        cancelStart();
+      }
+      const waiting = placing.current ?? [];
+      placing.current = null;
+      waiting.forEach((go) => go());
+    };
+    const failed = (e: unknown): never => {
+      // 영역을 바꾸다 실패하면 창이 어디까지 바뀌었는지 모른다. 복구할 때 읽은 크기를 사용자가 끌어 바꾼 것으로 보지 않는다.
+      if (run === relayoutRun.current && area.busy()) areaSize.current = null;
+      finish(errText(e));
+      throw e;
+    };
+    /**
+     * 새로 계산한 배치를 보인다. 고른 영역을 적용하는 중이 아닌데 크기가 달라졌으면 사용자가 창을 직접 바꾼 것이므로
+     * 그 전의 해상도 입력을 닫는다. 앱이 바꾼 크기의 늦은 알림이나 같은 크기의 알림으로는 닫지 않는다.
+     */
+    const show = (next: Layout, { w, h }: Rect) => {
+      const old = areaSize.current;
+      areaSize.current = { w, h };
+      if (old && (old.w !== w || old.h !== h) && !area.busy()) closeSize(sizeInput.current);
+      layoutRef.current = next;
+      setLayout(next);
+    };
+    const place = async (...args: Parameters<typeof api.setHole>) => {
+      await sendHole(...args).catch(failed);
+      finish(null);
+    };
+    // 크기를 읽는 사이에 최소화하거나 되살릴 수 있어 앞뒤로 확인한다.
+    const [before, dpr, size, after] = await Promise.all([
+      win.isMinimized(), win.scaleFactor(), win.innerSize(), win.isMinimized(),
+    ]).catch(failed);
     if (run !== relayoutRun.current) return;
+    // 최소화한 창은 작은 제목 표시줄 크기(199×34 등)로 읽힌다. 사용자가 정한 크기가 아니므로 틀과 입력을 그대로 둔다.
+    // 되살리면 다시 알림이 온다.
+    if (before || after || !size.width || !size.height) return finish(lostRef.current ? "창이 최소화되어 있습니다" : null);
     const b = Math.round(BORDER * dpr);
     const t = Math.round(TOOLBAR * dpr);
     if (fullRef.current) {
@@ -195,15 +392,15 @@ export default function Recorder() {
       const hw = Math.round(HANDLE_W * dpr);
       const handle = { x: Math.round((size.width - hw) / 2), y: 0, w: hw, h: Math.round(HANDLE_H * dpr) };
       const hole = { x: 0, y: t, w: size.width, h: Math.max(1, size.height - t) };
-      setLayout({ dpr, mode: "full", bar, frame: null, hole, t, b, barShown: barVisible });
-      await api.setHole(hole, [barVisible ? bar : handle]);
+      show({ dpr, mode: "full", bar, frame: null, hole, t, b, barShown: barVisible }, fullRef.current);
+      await place(hole, [barVisible ? bar : handle]);
       return;
     }
     const d = detached.current;
     if (d) {
-      setLayout({ dpr, mode: "detached", bar: d.bar, frame: d.frame, hole: d.hole, t, b, barShown: true });
+      show({ dpr, mode: "detached", bar: d.bar, frame: d.frame, hole: d.hole, t, b, barShown: true }, d.hole);
       // 툴바가 녹화 영역 위에 떠 있어도 잘리지 않게 구멍을 뚫은 뒤에 붙인다
-      await api.setHole(d.hole, [d.frame], [d.bar]);
+      await place(d.hole, [d.frame], [d.bar]);
       return;
     }
     const minTb = Math.round(MIN_TOOLBAR * dpr);
@@ -211,6 +408,7 @@ export default function Recorder() {
     if (frameOverride.current !== null && size.width !== Math.max(frameOverride.current, minTb))
       frameOverride.current = null;
     const frameW = Math.min(size.width, frameOverride.current ?? size.width);
+    const toolbarBottom = bottomRef.current;
     const hole: Rect = {
       x: b,
       y: toolbarBottom ? b : t + b,
@@ -219,12 +417,29 @@ export default function Recorder() {
     };
     const bar = { x: 0, y: toolbarBottom ? size.height - t : 0, w: size.width, h: t };
     const frame = { x: 0, y: toolbarBottom ? 0 : t, w: frameW, h: size.height - t };
-    setLayout({ dpr, mode: "normal", bar, frame, hole, t, b, barShown: true });
-    await api.setHole(hole, [bar, frame]);
-  }, [bottom, fullMonitor, barVisible]);
+    show({ dpr, mode: "normal", bar, frame, hole, t, b, barShown: true }, hole);
+    await place(hole, [bar, frame]);
+  }, [bottom, fullMonitor, barVisible, sendHole, area, closeSize]);
+
+  /** 지금 창으로 다시 배치하고, 그사이 시작된 더 새 배치까지 Rust에 반영되기를 기다린다. 반영하지 못하면 던진다. */
+  const syncLayout = useCallback(async () => {
+    await relayout();
+    while (placing.current) await new Promise<void>((go) => placing.current?.push(go));
+    // 까닭은 relayout이 layoutError에 남겼다
+    if (lostRef.current) throw "";
+  }, [relayout]);
+
+  // 배치에 실패하면 창이 옛 크기로 잘려 있어 오류와 단추가 가려질 수 있다. 창 맨 위에 그 자리만 남긴다.
+  // 정지 단추를 가리지 않게 녹화 중에는 두었다가 끝난 뒤 바꾼다. 다시 배치하는 중이면 새 구멍을 덮지 않는다.
+  useEffect(() => {
+    if (!lostRef.current || recording || layoutError === null || placing.current) return;
+    // 화면 배율을 모르므로 가장 큰 배율(500%)에서도 툴바가 다 보이는 높이로 둔다
+    const h = TOOLBAR * 5;
+    void sendHole({ x: 0, y: h, w: 1, h: 1 }, [{ x: 0, y: 0, w: 30000, h }]).catch(() => {});
+  }, [layoutLost, recording, layoutError, sendHole]);
 
   useEffect(() => {
-    api.getSettings().then(setSettings);
+    loadSettings();
     api.getFullCapture().then(setFullMonitor);
     // 처음 요청한 상태가 늦게 도착해서 더 최근 녹화 알림을 덮지 않게 한다.
     let updated = false;
@@ -239,17 +454,25 @@ export default function Recorder() {
       listen<string>("notice", (e) => {
         void win.isVisible().then((v) => v && showNotice(e.payload));
       }),
-      listen("settings-changed", () => api.getSettings().then(setSettings)),
+      listen("settings-changed", loadSettings),
     ];
     return () => {
       updated = true;
       un.forEach((p) => p.then((f) => f()));
     };
-  }, [showNotice]);
+  }, [showNotice, loadSettings]);
+
+  /** 녹화 틀을 그리지 못했을 때 읽지 못한 것만 다시 읽는다. 읽는 중인 것은 기다린다. 성공해도 녹화는 시작하지 않는다. */
+  const retryLoad = useCallback(() => {
+    if (loadError !== null) loadSettings();
+    if (layoutError !== null) void relayout().catch(() => {});
+  }, [loadError, layoutError, loadSettings, relayout]);
 
   useEffect(() => {
-    relayout();
-    const un = [win.onResized(() => relayout()), win.onScaleChanged(() => relayout())];
+    // 창 크기를 읽지 못한 까닭은 relayout이 layoutError에 남긴다.
+    const place = () => { void relayout().catch(() => {}); };
+    place();
+    const un = [win.onResized(place), win.onScaleChanged(place)];
     return () => un.forEach((p) => p.then((f) => f()));
   }, [relayout]);
 
@@ -303,64 +526,145 @@ export default function Recorder() {
       detached.current = null;
       await api.setCaptureExcluded(false).catch(() => {});
     }
-    if (!fullMonitor) return;
+    if (!fullRef.current) return;
     await api.setFullCapture(null);
     fullRef.current = null;
     setFullMonitor(null);
-  }, [fullMonitor]);
+  }, []);
 
-  /** 구멍의 화면 위치를 (x, y)로 맞춘다 */
-  const setHolePos = useCallback(
-    async (x: number, y: number) => {
-      if (!layout) return;
-      // 이 함수는 늘 setHoleSize 뒤에 부른다. 그때 창은 보통 배치(툴바 + 틀)로 돌아와 있으므로 구멍 자리는
-      // 테두리와 툴바 높이로 정해진다. 화면에 남아 있는 예전 배치(전체 화면·툴바 떼어 둠)의 구멍 자리를 쓰면
-      // 틀이 수백 픽셀 엉뚱한 곳으로 갔다.
+  // 아래 setHoleSize·fitRect·resizeFrame·fitMonitor·fitFullMonitor·resetFrame은 changeArea 안에서만 부른다. 앞 차례가 바꾼 상태를
+  // 봐야 하므로 화면에 그린 값(layout·bottom 등) 대신 창과 ref에서 읽는다. 고른 대로 정확히 맞췄으면 true를 돌려준다.
+
+  /**
+   * 구멍 크기를 w×h(물리 픽셀)로 맞춘다. 틀이 툴바보다 좁으면 창은 툴바 너비로 두고 틀만 좁게.
+   * at이 있으면 구멍을 그 자리에 놓는다. 창의 최소·최대 크기에 걸리는 등 정확히 맞추지 못했으면 false.
+   */
+  const setHoleSize = useCallback(
+    async (w: number, h: number, at?: { x: number; y: number }): Promise<boolean> => {
+      const full = fullRef.current;
+      await disableFull();
+      const nw = Math.max(16, Math.round(w));
+      const nh = Math.max(16, Math.round(h));
+      const to = at ?? (full && { x: full.x + Math.floor((full.w - nw) / 2), y: full.y + Math.floor((full.h - nh) / 2) });
+      // 배율이 다른 모니터로 옮기면 창 크기가 달라진다. 먼저 옮긴 뒤 그 모니터의 배율로 크기를 정한다.
+      if (to) await win.setPosition(new PhysicalPosition(to.x, to.y));
       const dpr = await win.scaleFactor();
       const b = Math.round(BORDER * dpr);
       const t = Math.round(TOOLBAR * dpr);
-      await win.setPosition(new PhysicalPosition(Math.round(x - b), Math.round(y - (bottom ? b : t + b))));
-    },
-    [layout, bottom],
-  );
-
-  /** 구멍 크기를 w×h(물리 픽셀)로 맞춘다. 틀이 툴바보다 좁으면 창은 툴바 너비로 두고 틀만 좁게. */
-  const setHoleSize = useCallback(
-    async (w: number, h: number) => {
-      if (!layout) return;
-      const wasFull = fullRef.current;
-      await disableFull();
-      const { t, b, dpr } = layout;
-      const nw = Math.max(16, Math.round(w));
-      const nh = Math.max(16, Math.round(h));
       const frameW = nw + 2 * b;
       const minTb = Math.round(MIN_TOOLBAR * dpr);
-      frameOverride.current = frameW < minTb ? frameW : null;
-      await win.setSize(new PhysicalSize(Math.max(frameW, minTb), nh + t + 2 * b));
-      if (wasFull) {
-        await setHolePos(wasFull.x + Math.floor((wasFull.w - nw) / 2), wasFull.y + Math.floor((wasFull.h - nh) / 2));
-      }
+      const narrow = frameW < minTb ? frameW : null;
+      const width = Math.max(frameW, minTb);
+      const height = nh + t + 2 * b;
+      frameOverride.current = narrow;
+      await win.setSize(new PhysicalSize(width, height));
+      if (to) await win.setPosition(new PhysicalPosition(Math.round(to.x - b), Math.round(to.y - (bottomRef.current ? b : t + b))));
+      // 전체 화면을 끄면서 시작된 배치가 옛 창 크기를 보고 좁은 틀 설정을 지웠을 수 있다
+      frameOverride.current = narrow;
       // 창 크기가 그대로면 크기 바뀜 알림이 안 오므로 직접 다시 계산
-      await relayout();
+      await syncLayout();
+      const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()]);
+      return size.width === width && size.height === height && scale === dpr && frameOverride.current === narrow;
     },
-    [layout, relayout, disableFull, setHolePos],
+    [syncLayout, disableFull],
   );
 
-  const saveSettings = useCallback(
-    async (next: Settings) => {
-      setSettings(next);
-      try {
-        await api.setSettings(next);
-      } catch (e) {
-        showNotice(errText(e));
+  // 영역을 바꾼 뒤 "맞췄습니다" 같은 알림은 띄우지 않는다. 정확히 못 맞췄을 때 등 확인할 일만 알린다.
+  const fitRect = useCallback(async (r: Rect, activated = true): Promise<boolean> => {
+    before.current ??= { bottom: bottomRef.current };
+    // 지금 툴바가 화면 어디에 있는지 (자리가 없을 때 툴바만 그 자리에 남긴다)
+    const pos0 = await win.innerPosition();
+    const shown = layoutRef.current?.bar;
+    const bar0 = shown ? { x: pos0.x + shown.x, y: pos0.y + shown.y, w: shown.w } : null;
+    await disableFull();
+    // 먼저 대상 모니터로 이동하여 그 모니터의 배율을 얻는다.
+    await win.setPosition(new PhysicalPosition(r.x, r.y));
+    const dpr = await win.scaleFactor();
+    const b = Math.round(BORDER * dpr);
+    const t = Math.round(TOOLBAR * dpr);
+    const frameW = r.w + 2 * b;
+    const minTb = Math.round(MIN_TOOLBAR * dpr);
+    // 최대화한 창이나 화면 맨 위 영역은 툴바가 모니터 밖으로 나간다. 그러면 반대쪽에 붙인다.
+    const mons = await api.monitors();
+    const overlap = (m: Rect) =>
+      Math.max(0, Math.min(m.x + m.w, r.x + r.w) - Math.max(m.x, r.x)) *
+      Math.max(0, Math.min(m.y + m.h, r.y + r.h) - Math.max(m.y, r.y));
+    const mon = mons.reduce<Rect | null>((best, m) => (!best || overlap(m) > overlap(best) ? m : best), null);
+    const fitsTop = !mon || r.y - b - t >= mon.y;
+    const fitsBottom = !mon || r.y + r.h + b + t <= mon.y + mon.h;
+    const wasBottom = bottomRef.current;
+    let toolbarBottom = wasBottom;
+    if (wasBottom ? !fitsBottom : !fitsTop) {
+      if (wasBottom ? fitsTop : fitsBottom) {
+        toolbarBottom = !wasBottom;
+        // 툴바를 옮기지 못했으면 틀을 맞출 자리가 어긋나므로 그만둔다 (이유는 이미 알렸다)
+        if (!(await saveSettings({ recToolbarBottom: toolbarBottom }))) {
+          bottomRef.current = wasBottom;
+          throw "";
+        }
+        bottomRef.current = toolbarBottom;
+      } else if (mon) {
+        // 위아래 모두 자리가 없다(최대화한 창 등): 틀만 창에 맞추고 툴바는 있던 자리에 둔다.
+        const w = clampTo(bar0?.w ?? minTb, minTb, Math.min(mon.w, Math.round(FLOAT_BAR * dpr)));
+        const bx = clampTo(bar0?.x ?? mon.x + Math.round((mon.w - w) / 2), mon.x, mon.x + mon.w - w);
+        const by = clampTo(bar0?.y ?? mon.y, mon.y, mon.y + mon.h - t);
+        const bar = { x: bx, y: by, w, h: t };
+        const frame = { x: r.x - b, y: r.y - b, w: r.w + 2 * b, h: r.h + 2 * b };
+        const ux = Math.min(frame.x, bar.x), uy = Math.min(frame.y, bar.y);
+        const uw = Math.max(frame.x + frame.w, bar.x + bar.w) - ux;
+        const uh = Math.max(frame.y + frame.h, bar.y + bar.h) - uy;
+        const rel = (q: Rect) => ({ ...q, x: q.x - ux, y: q.y - uy });
+        detached.current = { hole: rel(r), frame: rel(frame), bar: rel(bar) };
+        frameOverride.current = null;
+        await win.setSize(new PhysicalSize(uw, uh));
+        await win.setPosition(new PhysicalPosition(ux, uy));
+        await syncLayout();
+        // 툴바가 녹화할 곳 위에 떠 있으면 같이 찍히지 않게 이 창을 캡처에서 뺀다
+        const onTop = overlaps(bar, r);
+        let excluded = true;
+        await api.setCaptureExcluded(onTop).catch(() => { excluded = false; });
+        const pos = await win.innerPosition();
+        const size = await win.innerSize();
+        if (pos.x !== ux || pos.y !== uy || size.width !== uw || size.height !== uh) return false;
+        if (onTop && !excluded) showNotice("툴바가 녹화 영역 위에 있어 같이 찍힐 수 있습니다. 툴바 자리를 비워 두세요.");
+        return true;
       }
-    },
-    [showNotice],
-  );
+    }
+    frameOverride.current = frameW < minTb ? frameW : null;
+    await win.setSize(new PhysicalSize(Math.max(frameW, minTb), r.h + t + 2 * b));
+    await win.setPosition(new PhysicalPosition(r.x - b, r.y - (toolbarBottom ? b : t + b)));
+    await syncLayout();
+    const size = await win.innerSize();
+    const pos = await win.innerPosition();
+    const scale = await win.scaleFactor();
+    const actualB = Math.round(BORDER * scale);
+    const actualT = Math.round(TOOLBAR * scale);
+    const actualW = Math.min(size.width, frameOverride.current ?? size.width) - 2 * actualB;
+    const actualH = size.height - actualT - 2 * actualB;
+    if (pos.x + actualB !== r.x || pos.y + (toolbarBottom ? actualB : actualT + actualB) !== r.y || actualW !== r.w || actualH !== r.h)
+      return false;
+    if (!activated) showNotice("창에 맞췄지만 앞으로 가져오지 못했습니다. 가린 창이 없는지 확인하세요.");
+    return true;
+  }, [saveSettings, syncLayout, showNotice, disableFull]);
 
-  const remember = useCallback(async () => {
-    if (!changed) setChanged({ bottom });
-  }, [changed, bottom]);
+  /**
+   * 고른 해상도로 바꾼다. 지금 자리에서 화면 밖으로 나가면 드래그로 고른 영역처럼 화면 안에 맞춘다.
+   * 모니터보다 커서 다 들어가지 않으면 바깥이 검게 녹화된다고 알린다.
+   */
+  const resizeFrame = useCallback(async (w: number, h: number): Promise<boolean> => {
+    const [mons, pos, dpr] = await Promise.all([api.monitors(), win.innerPosition(), win.scaleFactor()]);
+    const full = fullRef.current;
+    const b = Math.round(BORDER * dpr);
+    const bar = Math.round(TOOLBAR * dpr) + b;
+    const [above, below] = bottomRef.current ? [0, bar] : [bar, 0];
+    const now = full
+      ? { x: full.x + Math.floor((full.w - w) / 2), y: full.y + Math.floor((full.h - h) / 2), w, h }
+      : { x: pos.x + b, y: pos.y + (above || b), w, h };
+    const to = pullOnScreen(now, mons, above, below);
+    const exact = to === now ? await setHoleSize(w, h) : await fitRect(to);
+    if (exact && !onScreen(to, mons)) showNotice("고른 크기가 화면보다 큽니다. 화면 밖으로 나간 부분은 검게 녹화됩니다");
+    return exact;
+  }, [setHoleSize, fitRect, showNotice]);
 
   const cancelCountdown = useCallback(() => {
     if (countdownTimer.current !== null) {
@@ -370,14 +674,23 @@ export default function Recorder() {
     setCountdown(null);
   }, []);
 
+  // 창은 닫아도 숨겨질 뿐이다. 설정을 기다리던 요청까지 취소해야 다시 열 때 시작하지 않는다.
+  const cancelStart = useCallback(() => {
+    cancelCountdown();
+    startPending.current = null;
+    setPreparing(false);
+    // 이미 Rust로 넘어간 준비는 정리가 끝날 때까지 취소 중으로 보인다. 창을 닫았다 다시 열어도 같다.
+    if (starting.current) setCanceling(true);
+  }, [cancelCountdown]);
+
   useEffect(() => {
     // 창의 닫기 단추 외에 Alt+F4로 편집 창에 돌아가는 경우도 있다.
-    const un = listen("rec-cancel-countdown", cancelCountdown);
+    const un = listen("rec-cancel-countdown", cancelStart);
     return () => {
-      cancelCountdown();
+      cancelStart();
       void un.then((f) => f());
     };
-  }, [cancelCountdown]);
+  }, [cancelStart]);
   // 시작 카운트다운을 취소하거나 준비에 실패하면 고른 시간을 그대로 둔다.
   useEffect(() => {
     if (recording) {
@@ -392,23 +705,136 @@ export default function Recorder() {
     setTimerDraft(null);
   }, [timerDraft, invalidTimer, selectedSec]);
 
+  /**
+   * 사용자가 고른 녹화 영역을 차례대로 적용한다. 영역을 바꾸는 기능은 모두 이 함수를 거친다.
+   * 적용하면 고르기 전의 해상도 입력을 닫는다. 바꾸지 못했으면 입력을 남기고, 기다리던 녹화와 카운트다운은 취소한다.
+   * task: 고른 대로 맞췄으면 true, 바꿨지만 정확하지 않으면 false. 실패하면 던진다 (까닭을 이미 알렸으면 빈 글자).
+   * typed: 직접 입력한 해상도. 정확히 맞추지 못했으면 고쳐서 다시 시도하게 입력을 남긴다.
+   */
+  const changeArea = useCallback((task: () => Promise<boolean>, typed = false): Promise<boolean> => {
+    const draft = sizeInput.current;
+    return area.run(async () => {
+      try {
+        const exact = await task();
+        if (exact || !typed) closeSize(draft);
+        if (exact) return true;
+        showNotice(typed
+          ? "창 크기가 제한되어 입력한 해상도로 맞추지 못했습니다. 녹화 영역을 확인해 주세요"
+          : "창 크기 또는 위치가 제한되어 정확히 맞추지 못했습니다. 녹화 영역을 확인하세요.");
+      } catch (e) {
+        // 배치 실패는 오류 화면이 따로 보여 준다
+        if (e !== "" && !lostRef.current)
+          showNotice(`${typed ? "해상도를" : "녹화 영역을"} 바꾸지 못했습니다. 확인한 뒤 녹화해 주세요 (${errText(e)})`);
+      }
+      cancelCountdown();
+      return false;
+    });
+  }, [area, closeSize, showNotice, cancelCountdown]);
+
+  /** 입력한 해상도를 틀에 적용한다. 새 영역까지 반영했으면 true. 아니면 까닭을 알리고 false. */
+  const applySize = useCallback(
+    (w: number, h: number) => changeArea(() => resizeFrame(w, h), true),
+    [changeArea, resizeFrame],
+  );
+
+  /**
+   * 고른 영역을 모두 반영하고, Enter나 체크를 누르지 않은 해상도·FPS 입력을 녹화 전에 적용한다. 모두 적용했으면 true.
+   * 잘못된 값이거나 적용하지 못하면 고쳐서 다시 누를 수 있게 입력을 남긴다.
+   */
+  const applyInputs = useCallback(async (live: () => boolean): Promise<boolean> => {
+    while (live()) {
+      if (!(await area.settled())) return false;
+      if (!live()) return false;
+      // 끌어서 바꾼 크기의 알림이 아직 오지 않았을 수 있다. 실제 창을 읽어 그 전의 입력이 새 크기를 덮지 않게 한다.
+      if (!fullRef.current && !(await syncLayout().then(() => true, () => false))) return false;
+      if (area.busy()) continue;
+      const draft = sizeInput.current;
+      if (!draft || !live()) break;
+      if (draft.edited) {
+        const size = readSize(draft);
+        if (!size) {
+          showNotice(SIZE_HINT);
+          return false;
+        }
+        // 전체 화면이나 창 맞추기와 같은 크기를 입력했으면 그 배치를 풀지 않는다
+        const kept = fullRef.current ?? detached.current?.hole;
+        if (kept?.w !== size[0] || kept.h !== size[1]) {
+          // 적용하면 입력이 닫힌다. 그사이 다른 영역을 골랐으면 그 결과를 기다린다.
+          if (!(await applySize(...size)) && !area.busy()) return false;
+          continue;
+        }
+      }
+      closeSize(draft);
+    }
+    while (live() && fpsInput.current !== null) {
+      const draft = fpsInput.current;
+      const fps = readFps(draft);
+      if (fps === null) {
+        showNotice(FPS_HINT);
+        return false;
+      }
+      // 저장하지 못한 까닭은 settingsSync가 알린다
+      if (!(await saveSettings({ fps }))) return false;
+      if (fpsInput.current === draft) fpsInput.current = null;
+      setFpsDraft((cur) => (cur === draft ? null : cur));
+    }
+    return live();
+  }, [area, syncLayout, closeSize, applySize, saveSettings, showNotice]);
+  const applyInputsRef = useRef(applyInputs);
+  applyInputsRef.current = applyInputs;
+
+  /** 저장 중인 설정과 입력 중인 값을 모두 적용한 뒤의 실제 설정. 하나라도 실패했거나 취소했으면 null. */
+  const settleInputs = useCallback(async (live: () => boolean): Promise<Settings | null> => {
+    // 누른 순간 적용하던 영역이 설정을 읽는 사이에 실패해도 놓치지 않게 먼저 기다리기 시작한다.
+    const chosen = area.settled();
+    if (!(await settingsSync.settled()) || !(await chosen)) return null;
+    if (!(await applyInputsRef.current(live))) return null;
+    return settingsSync.settled();
+  }, [settingsSync, area]);
+
   const beginRecord = useCallback(async () => {
-    if (startPending.current) return;
-    startPending.current = true;
+    if (startPending.current || starting.current || !settings) return;
+    const expectedAudio = settings.recDirectSave && settings.recDirectSaveAudio;
+    const request = Symbol();
+    startPending.current = request;
     try {
       setPreparing(true);
-      await api.recStart(selectedSec);
+      const [epoch, actual] = await Promise.all([
+        api.recStartEpoch(),
+        settleInputs(() => startPending.current === request),
+      ]);
+      if (!actual || startPending.current !== request) return;
+      // 버튼을 누를 때 보던 소리 설정이 달라졌다면 새 값을 보여 준 뒤 다시 시작하게 한다.
+      if (expectedAudio !== (actual.recDirectSave && actual.recDirectSaveAudio)) {
+        showNotice("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요");
+        return;
+      }
+      // 그사이 영역이나 창 크기·배율이 또 바뀌었으면 새 영역을 Rust에 알린 뒤 시작한다. 알리지 못하면 relayout이 이 요청을 취소한다.
+      while (area.busy() || (placing.current && !fullRef.current)) {
+        if (!area.busy()) await new Promise<void>((go) => placing.current?.push(go));
+        else if (!(await area.settled())) return;
+      }
+      if (startPending.current !== request) return;
+      starting.current = true;
+      try {
+        await api.recStart(selectedSec, expectedAudio, epoch);
+      } finally {
+        starting.current = false;
+        setCanceling(false);
+      }
     } catch (e) {
-      showNotice(errText(e));
+      if (startPending.current === request) showNotice(errText(e));
     } finally {
-      startPending.current = false;
-      setPreparing(false);
+      if (startPending.current === request) {
+        startPending.current = null;
+        setPreparing(false);
+      }
     }
-  }, [selectedSec, showNotice]);
+  }, [selectedSec, settings, settleInputs, showNotice, area]);
 
   const toggleRecord = useCallback(async () => {
     if (recording || startPending.current) {
-      cancelCountdown();
+      cancelStart();
       try {
         await api.recStop();
       } catch (e) {
@@ -416,16 +842,36 @@ export default function Recorder() {
       }
       return;
     }
+    if (starting.current) return showNotice(CANCELING);
     if (countdownTimer.current !== null) {
       cancelCountdown();
       return;
     }
+    // 설정을 모르면 소리를 넣을지, 배치를 모르면 어디를 녹화할지 알 수 없다.
+    // 다시 읽기만 하고, 녹화는 화면이 나온 뒤 새로 눌러야 시작한다.
+    if (!settings || !layout || lostRef.current) return retryLoad();
     if (invalidTimer) return;
     applyTimer();
-    const sec = Math.max(0, Math.min(5, settings?.recCountdownSec ?? 0));
+    const sec = Math.max(0, Math.min(5, settings.recCountdownSec ?? 0));
     if (sec <= 0) {
       await beginRecord();
       return;
+    }
+    // 고른 영역과 입력 중인 값은 카운트다운 전에 적용해, 세는 동안 실제로 녹화할 틀을 보여 준다. 기다리는 동안 다시 누르면 취소한다.
+    if (sizeInput.current || fpsInput.current !== null || area.busy()) {
+      const request = Symbol();
+      startPending.current = request;
+      setPreparing(true);
+      let ready = false;
+      try {
+        ready = (await settleInputs(() => startPending.current === request)) !== null;
+      } catch (e) {
+        if (startPending.current === request) showNotice(errText(e));
+      }
+      if (startPending.current !== request) return;
+      startPending.current = null;
+      setPreparing(false);
+      if (!ready) return;
     }
     let left = sec;
     setCountdown(left);
@@ -439,7 +885,7 @@ export default function Recorder() {
         setCountdown(left);
       }
     }, 1000);
-  }, [recording, invalidTimer, applyTimer, settings?.recCountdownSec, cancelCountdown, beginRecord, showNotice]);
+  }, [recording, invalidTimer, applyTimer, settings, layout, retryLoad, cancelCountdown, cancelStart, settleInputs, beginRecord, showNotice, area]);
   toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
@@ -451,73 +897,75 @@ export default function Recorder() {
   }, [showNotice]);
 
   const fitMonitor = useCallback(
-    async (div: number) => {
-      await remember();
+    async (div: number): Promise<boolean> => {
+      before.current ??= { bottom: bottomRef.current };
       const mons = await api.monitors();
       const pos = await win.outerPosition();
       const m = mons.find((r) => pos.x >= r.x && pos.x < r.x + r.w && pos.y >= r.y && pos.y < r.y + r.h) ?? mons[0];
-      if (!m) return;
+      if (!m) throw new Error("모니터를 찾을 수 없습니다");
+      const dpr = await win.scaleFactor();
       const w = Math.floor(m.w / div);
-      const h = Math.floor(m.h / div) - (layout ? layout.t + 2 * layout.b : 0);
-      await setHoleSize(w, h);
-      await setHolePos(m.x + Math.floor((m.w - w) / 2), m.y + Math.floor((m.h - h) / 2));
+      const h = Math.floor(m.h / div) - Math.round(TOOLBAR * dpr) - 2 * Math.round(BORDER * dpr);
+      return setHoleSize(w, h, { x: m.x + Math.floor((m.w - w) / 2), y: m.y + Math.floor((m.h - h) / 2) });
     },
-    [layout, setHoleSize, setHolePos, remember],
+    [setHoleSize],
   );
 
-  const fitFullMonitor = useCallback(async () => {
-    try {
-      await remember();
-      const mons = await api.monitors();
-      const pos = await win.innerPosition();
-      const m = mons.find((r) => pos.x >= r.x && pos.x < r.x + r.w && pos.y >= r.y && pos.y < r.y + r.h) ?? mons[0];
-      if (!m) throw new Error("모니터를 찾을 수 없습니다");
-      await disableFull();
-      frameOverride.current = null;
-      // 창으로 모니터를 통째로 덮지 않는다. 모니터만 한 창이 맨 위에 있으면 (구멍을 뚫어 놓아도) 웹 브라우저 같은
-      // 프로그램이 자기가 가려진 줄 알고 화면 그리기를 멈춰, 동영상이 멈추거나 나오지 않는다.
-      // 녹화 영역은 set_full_capture가 정하므로 창은 툴바만 담는 띠로 화면 위 가운데에 둔다.
-      await win.setPosition(new PhysicalPosition(m.x, m.y));
-      const dpr = await win.scaleFactor();
-      const w = Math.min(m.w, Math.round(FLOAT_BAR * dpr));
-      await win.setSize(new PhysicalSize(w, Math.round(FULL_WIN_H * dpr)));
-      await win.setPosition(new PhysicalPosition(m.x + Math.round((m.w - w) / 2), m.y));
-      await api.setFullCapture(m);
-      fullRef.current = m;
-      setFullMonitor(m);
-    } catch (e) { showNotice(errText(e)); }
-  }, [disableFull, showNotice, remember]);
+  const fitFullMonitor = useCallback(async (): Promise<boolean> => {
+    const mons = await api.monitors();
+    const pos = await win.innerPosition();
+    const m = mons.find((r) => pos.x >= r.x && pos.x < r.x + r.w && pos.y >= r.y && pos.y < r.y + r.h) ?? mons[0];
+    if (!m) throw new Error("모니터를 찾을 수 없습니다");
+    // 녹화 영역부터 정한다. 정하지 못하면 앞의 틀과 창이 그대로 남아, 툴바 띠만 한 크기로 녹화하지 않는다.
+    await api.setFullCapture(m);
+    before.current ??= { bottom: bottomRef.current };
+    detached.current = null;
+    frameOverride.current = null;
+    fullRef.current = m;
+    areaSize.current = { w: m.w, h: m.h };
+    setFullMonitor(m);
+    // 창으로 모니터를 통째로 덮지 않는다. 모니터만 한 창이 맨 위에 있으면 (구멍을 뚫어 놓아도) 웹 브라우저 같은
+    // 프로그램이 자기가 가려진 줄 알고 화면 그리기를 멈춰, 동영상이 멈추거나 나오지 않는다.
+    // 녹화 영역은 set_full_capture가 정하므로 창은 툴바만 담는 띠로 화면 위 가운데에 둔다.
+    await win.setPosition(new PhysicalPosition(m.x, m.y));
+    const dpr = await win.scaleFactor();
+    const w = Math.min(m.w, Math.round(FLOAT_BAR * dpr));
+    await win.setSize(new PhysicalSize(w, Math.round(FULL_WIN_H * dpr)));
+    await win.setPosition(new PhysicalPosition(m.x + Math.round((m.w - w) / 2), m.y));
+    return true;
+  }, []);
 
   /**
    * 녹화 틀을 기본 크기로 지금 모니터 가운데에 놓는다 (되돌리기 단추, 영역 목록의 "기본 영역").
    * 예전 자리로 돌아가면 그 자리가 잘못 잡혔을 때 또 곤란해서, 늘 같은 기본 자리로 돌린다.
    */
-  const resetFrame = useCallback(async () => {
-    try {
-      // 툴바가 있는 모니터 (전체 화면이면 그 모니터)
-      const mons = await api.monitors();
-      const pos = await win.innerPosition();
-      const cx = pos.x + (layout ? layout.bar.x + Math.round(layout.bar.w / 2) : 0);
-      const cy = pos.y + (layout ? layout.bar.y : 0);
-      const m = mons.find((r) => cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h) ?? mons[0];
-      if (!m) throw new Error("모니터를 찾을 수 없습니다");
-      await disableFull();
-      frameOverride.current = null;
-      const toolbarBottom = changed?.bottom ?? bottom;
-      if (settings && settings.recToolbarBottom !== toolbarBottom) await saveSettings({ ...settings, recToolbarBottom: toolbarBottom });
-      // 먼저 그 모니터로 옮겨 배율을 얻은 뒤 크기를 정한다
-      await win.setPosition(new PhysicalPosition(m.x, m.y));
-      const dpr = await win.scaleFactor();
-      const w = Math.min(m.w, Math.round(DEFAULT_W * dpr));
-      const h = Math.min(m.h, Math.round(DEFAULT_H * dpr));
-      await win.setSize(new PhysicalSize(w, h));
-      await win.setPosition(new PhysicalPosition(m.x + Math.round((m.w - w) / 2), m.y + Math.round((m.h - h) / 2)));
-      await relayout(toolbarBottom);
-      setChanged(null);
-    } catch (e) {
-      showNotice(errText(e));
-    }
-  }, [layout, changed, bottom, settings, saveSettings, disableFull, relayout, showNotice]);
+  const resetFrame = useCallback(async (): Promise<boolean> => {
+    // 툴바가 있는 모니터 (전체 화면이면 그 모니터)
+    const mons = await api.monitors();
+    const pos = await win.innerPosition();
+    const bar = layoutRef.current?.bar;
+    const cx = pos.x + (bar ? bar.x + Math.round(bar.w / 2) : 0);
+    const cy = pos.y + (bar ? bar.y : 0);
+    const m = mons.find((r) => cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h) ?? mons[0];
+    if (!m) throw new Error("모니터를 찾을 수 없습니다");
+    await disableFull();
+    const now = bottomRef.current;
+    const toolbarBottom = before.current?.bottom ?? now;
+    // 툴바를 옮기지 못했으면 지금 자리에 둔다 (이유는 settingsSync가 알린다)
+    if (toolbarBottom !== now)
+      bottomRef.current = (await saveSettings({ recToolbarBottom: toolbarBottom })) ? toolbarBottom : now;
+    // 먼저 그 모니터로 옮겨 배율을 얻은 뒤 크기를 정한다
+    await win.setPosition(new PhysicalPosition(m.x, m.y));
+    const dpr = await win.scaleFactor();
+    const w = Math.min(m.w, Math.round(DEFAULT_W * dpr));
+    const h = Math.min(m.h, Math.round(DEFAULT_H * dpr));
+    frameOverride.current = null;
+    await win.setSize(new PhysicalSize(w, h));
+    await win.setPosition(new PhysicalPosition(m.x + Math.round((m.w - w) / 2), m.y + Math.round((m.h - h) / 2)));
+    await syncLayout();
+    before.current = null;
+    return true;
+  }, [saveSettings, disableFull, syncLayout]);
 
   const chooseWindow = useCallback(async () => {
     if (recording) return;
@@ -530,112 +978,39 @@ export default function Recorder() {
     }
   }, [recording, showNotice]);
 
-  // 영역을 바꾼 뒤 "맞췄습니다" 같은 알림은 띄우지 않는다. 정확히 못 맞췄을 때 등 확인할 일만 알린다.
-  const fitRect = useCallback(async (r: Rect, activated = true) => {
-    try {
-      await remember();
-      // 지금 툴바가 화면 어디에 있는지 (자리가 없을 때 툴바만 그 자리에 남긴다)
-      const pos0 = await win.innerPosition();
-      const bar0 = layout ? { x: pos0.x + layout.bar.x, y: pos0.y + layout.bar.y, w: layout.bar.w } : null;
-      await disableFull();
-      // 먼저 대상 모니터로 이동하여 그 모니터의 배율을 얻는다.
-      await win.setPosition(new PhysicalPosition(r.x, r.y));
-      const dpr = await win.scaleFactor();
-      const b = Math.round(BORDER * dpr);
-      const t = Math.round(TOOLBAR * dpr);
-      const frameW = r.w + 2 * b;
-      const minTb = Math.round(MIN_TOOLBAR * dpr);
-      // 최대화한 창이나 화면 맨 위 영역은 툴바가 모니터 밖으로 나간다. 그러면 반대쪽에 붙인다.
-      const mons = await api.monitors();
-      const overlap = (m: Rect) =>
-        Math.max(0, Math.min(m.x + m.w, r.x + r.w) - Math.max(m.x, r.x)) *
-        Math.max(0, Math.min(m.y + m.h, r.y + r.h) - Math.max(m.y, r.y));
-      const mon = mons.reduce<Rect | null>((best, m) => (!best || overlap(m) > overlap(best) ? m : best), null);
-      const fitsTop = !mon || r.y - b - t >= mon.y;
-      const fitsBottom = !mon || r.y + r.h + b + t <= mon.y + mon.h;
-      let toolbarBottom = bottom;
-      if (bottom ? !fitsBottom : !fitsTop) {
-        if (bottom ? fitsTop : fitsBottom) {
-          toolbarBottom = !bottom;
-          if (settings) await saveSettings({ ...settings, recToolbarBottom: toolbarBottom });
-        } else if (mon) {
-          // 위아래 모두 자리가 없다(최대화한 창 등): 틀만 창에 맞추고 툴바는 있던 자리에 둔다.
-          const w = clampTo(bar0?.w ?? minTb, minTb, Math.min(mon.w, Math.round(FLOAT_BAR * dpr)));
-          const bx = clampTo(bar0?.x ?? mon.x + Math.round((mon.w - w) / 2), mon.x, mon.x + mon.w - w);
-          const by = clampTo(bar0?.y ?? mon.y, mon.y, mon.y + mon.h - t);
-          const bar = { x: bx, y: by, w, h: t };
-          const frame = { x: r.x - b, y: r.y - b, w: r.w + 2 * b, h: r.h + 2 * b };
-          const ux = Math.min(frame.x, bar.x), uy = Math.min(frame.y, bar.y);
-          const uw = Math.max(frame.x + frame.w, bar.x + bar.w) - ux;
-          const uh = Math.max(frame.y + frame.h, bar.y + bar.h) - uy;
-          const rel = (q: Rect) => ({ ...q, x: q.x - ux, y: q.y - uy });
-          detached.current = { hole: rel(r), frame: rel(frame), bar: rel(bar) };
-          frameOverride.current = null;
-          await win.setSize(new PhysicalSize(uw, uh));
-          await win.setPosition(new PhysicalPosition(ux, uy));
-          await relayout();
-          // 툴바가 녹화할 곳 위에 떠 있으면 같이 찍히지 않게 이 창을 캡처에서 뺀다
-          const onTop = overlaps(bar, r);
-          let excluded = true;
-          await api.setCaptureExcluded(onTop).catch(() => { excluded = false; });
-          const pos = await win.innerPosition();
-          const size = await win.innerSize();
-          if (pos.x !== ux || pos.y !== uy || size.width !== uw || size.height !== uh)
-            showNotice("창 크기 또는 위치가 제한되어 정확히 맞추지 못했습니다. 녹화 영역을 확인하세요.");
-          else if (onTop && !excluded) showNotice("툴바가 녹화 영역 위에 있어 같이 찍힐 수 있습니다. 툴바 자리를 비워 두세요.");
-          return;
-        }
-      }
-      frameOverride.current = frameW < minTb ? frameW : null;
-      await win.setSize(new PhysicalSize(Math.max(frameW, minTb), r.h + t + 2 * b));
-      await win.setPosition(new PhysicalPosition(r.x - b, r.y - (toolbarBottom ? b : t + b)));
-      await relayout(toolbarBottom);
-      const size = await win.innerSize();
-      const pos = await win.innerPosition();
-      const scale = await win.scaleFactor();
-      const actualB = Math.round(BORDER * scale);
-      const actualT = Math.round(TOOLBAR * scale);
-      const actualW = Math.min(size.width, frameOverride.current ?? size.width) - 2 * actualB;
-      const actualH = size.height - actualT - 2 * actualB;
-      if (pos.x + actualB !== r.x || pos.y + (toolbarBottom ? actualB : actualT + actualB) !== r.y || actualW !== r.w || actualH !== r.h)
-        showNotice("창 크기 또는 위치가 제한되어 정확히 맞추지 못했습니다. 녹화 영역을 확인하세요.");
-      else if (!activated) showNotice("창에 맞췄지만 앞으로 가져오지 못했습니다. 가린 창이 없는지 확인하세요.");
-    } catch (e) {
-      showNotice(errText(e));
-    }
-  }, [bottom, settings, layout, saveSettings, relayout, showNotice, disableFull, remember]);
-
-  const fitWindow = useCallback(async (target: CaptureWindow) => {
-    try {
-      const { rect, activated } = await api.captureWindowBounds(target.id, target.pid);
-      await fitRect(rect, activated);
-    } catch (e) { showNotice(errText(e)); }
-  }, [fitRect, showNotice]);
+  const fitWindow = useCallback((target: CaptureWindow) => changeArea(async () => {
+    const { rect, activated } = await api.captureWindowBounds(target.id, target.pid);
+    return fitRect(rect, activated);
+  }), [changeArea, fitRect]);
 
   const chooseArea = useCallback(async () => {
     if (recording) return;
-    cancelCountdown();
+    cancelStart();
     try { await api.beginAreaSelection(); }
     catch (e) { showNotice(errText(e)); }
-  }, [recording, cancelCountdown, showNotice]);
+  }, [recording, cancelStart, showNotice]);
 
   useEffect(() => {
-    const un = listen<Rect>("area-selected", (e) => { void fitRect(e.payload); });
+    const un = listen<Rect>("area-selected", (e) => { void changeArea(() => fitRect(e.payload)); });
     return () => { void un.then((f) => f()); };
-  }, [fitRect]);
+  }, [changeArea, fitRect]);
 
   // 키보드: 방향키 이동, Ctrl+1~4 위치 불러오기, Ctrl+Shift+1~4 위치 저장
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
       if (!settings || !layout) return;
       if (startPending.current) return;
-      // 입력칸·목록에서 누른 키는 그 칸의 것이다 (목록에서 방향키로 고르는데 창이 움직이지 않게)
       if (e.key === "Escape" && countdownTimer.current !== null) {
         e.preventDefault();
         cancelCountdown();
         return;
       }
-      if (["INPUT", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) return;
+      // 입력칸·목록에서 누른 키는 그 칸의 것이다 (목록에서 방향키로 고르는데 창이 움직이지 않게).
+      // 다만 목록과 체크박스는 고른 뒤에도 초점이 남고 Ctrl+숫자를 쓰지 않으므로, 위치 단축키는 거기서도 받는다.
+      const target = e.target as HTMLInputElement;
+      const picker = target.tagName === "SELECT" || (target.tagName === "INPUT" && target.type === "checkbox");
+      const slot = recording ? null : positionKey(e);
+      if (picker ? slot === null : ["INPUT", "TEXTAREA"].includes(target.tagName)) return;
       if (!recording && e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         if (!e.repeat) await chooseWindow();
@@ -669,22 +1044,25 @@ export default function Recorder() {
         await win.setPosition(new PhysicalPosition(pos.x + dir[0] * step, pos.y + dir[1] * step));
         return;
       }
-      const n = Number(e.key) - 1;
-      if (e.ctrlKey && n >= 0 && n < 4 && !recording) {
+      if (slot !== null) {
         e.preventDefault();
+        // 누르고 있는 동안 같은 위치를 거듭 저장하지 않는다
+        if (e.shiftKey && e.repeat) return;
+        const n = slot - 1;
         const positions = [...settings.savedPositions];
         while (positions.length < 4) positions.push(null);
         if (e.shiftKey) {
+          // 막 고른 영역을 적용하는 중이면 끝난 뒤의 자리를 저장한다. 적용하지 못한 까닭은 changeArea가 알린다.
+          if (!(await area.settled())) return;
           // 전체 화면에서는 창이 툴바 띠일 뿐이라 저장할 틀 위치가 없다
-          if (fullMonitor) return showNotice("전체 화면에서는 위치를 저장할 수 없습니다");
+          if (fullRef.current) return showNotice("전체 화면에서는 위치를 저장할 수 없습니다");
+          const { hole } = layoutRef.current ?? layout;
           const pos = await win.outerPosition();
-          positions[n] = [pos.x + layout.hole.x, pos.y + layout.hole.y, layout.hole.w, layout.hole.h];
-          await saveSettings({ ...settings, savedPositions: positions });
-          showNotice(`위치 ${n + 1}에 저장했습니다`);
+          positions[n] = [pos.x + hole.x, pos.y + hole.y, hole.w, hole.h];
+          if (await saveSettings({ savedPositions: positions })) showNotice(`위치 ${n + 1}에 저장했습니다`);
         } else if (positions[n]) {
           const [x, y, w, h] = positions[n]!;
-          await setHoleSize(w, h);
-          await setHolePos(x, y);
+          await changeArea(() => setHoleSize(w, h, { x, y }));
         } else {
           showNotice(`저장된 위치 ${n + 1}이 없습니다 (Ctrl+Shift+${n + 1}로 저장)`);
         }
@@ -692,11 +1070,11 @@ export default function Recorder() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [settings, layout, recording, saveSettings, setHoleSize, setHolePos, showNotice, saveRecordingImage, chooseWindow, chooseArea, fullMonitor]);
+  }, [settings, layout, recording, saveSettings, area, changeArea, setHoleSize, showNotice, saveRecordingImage, chooseWindow, chooseArea, fullMonitor]);
 
   /** 편집 창에서 파일 열기. 녹화 틀은 숨었다가, 취소하면 다시 나온다. */
   const openFiles = async () => {
-    cancelCountdown();
+    cancelStart();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -706,7 +1084,7 @@ export default function Recorder() {
 
   /** ☰ 메뉴: 편집 창에서 대화상자를 연다. 녹화 틀은 숨었다가, 취소하면 다시 나온다. */
   const openMenu = async (name: string) => {
-    cancelCountdown();
+    cancelStart();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -715,7 +1093,7 @@ export default function Recorder() {
   };
 
   const openSettings = async () => {
-    cancelCountdown();
+    cancelStart();
     await win.hide();
     const main = await WebviewWindow.getByLabel("main");
     await main?.show();
@@ -723,7 +1101,24 @@ export default function Recorder() {
     await emitTo("main", "open-settings");
   };
 
-  if (!layout || !settings) return null;
+  // 하나가 아직 읽는 중이어도 이미 실패한 쪽의 오류와 다시 시도를 먼저 보여 준다.
+  const loadState =
+    !settings && loadError !== null ? { what: "설정", error: loadError }
+    : (!layout || layoutLost) && layoutError !== null ? { what: "녹화 틀", error: layoutError }
+    : { what: settings ? "녹화 틀" : "설정", error: null };
+  // 녹화 중에는 배치에 실패해도 정지 단추를 그대로 둔다.
+  if (!layout || !settings || (layoutLost && !recording))
+    return (
+      <LoadPanel
+        layout={layoutLost ? null : layout}
+        {...loadState}
+        onRetry={retryLoad}
+        onClose={() => {
+          cancelStart();
+          void win.close().catch((e) => (settings ? setLayoutError : setLoadError)(errText(e)));
+        }}
+      />
+    );
   const { dpr, hole, t, b, mode } = layout;
   const css = (v: number) => v / dpr;
   const frameStyle = layout.frame
@@ -740,7 +1135,7 @@ export default function Recorder() {
   const grip = (dir: ResizeDir) => (e: React.MouseEvent) => {
     if (e.button !== 0 || recording || preparing || mode !== "normal") return;
     e.preventDefault();
-    setChanged(null);
+    before.current = null;
     if (settings.useSemiTransparency) setResizing(true);
     if (settings.useMagnifier) void api.startMagnifier(layout.dpr).catch((error) => showNotice(errText(error)));
     void win.startResizeDragging(dir).catch((error) => { setResizing(false); showNotice(errText(error)); });
@@ -764,10 +1159,12 @@ export default function Recorder() {
   const elapsed = status?.elapsedMs ?? 0;
   const duration = timerLabel(recording ? (timerMs === null ? null : timerMs / 1000) : selectedSec);
   const timerTitle = invalidTimer ? "1초 이상 입력해 주세요. 분과 초는 각각 59까지입니다." : `녹화 타이머 · ${duration} (이번 녹화만)`;
-  const setDirect = (on: boolean) => saveSettings({ ...settings, recDirectSave: on, recDirectSaveAudio: on && soundOn });
+  // MP4를 켤 때는 소리 값을 보내지 않는다. 다른 창이 바꾼 소리를 아직 못 읽은 화면 값으로 덮지 않는다.
+  const setDirect = (on: boolean) =>
+    saveSettings(on ? { recDirectSave: true } : { recDirectSave: false, recDirectSaveAudio: false });
   const setSound = (on: boolean) =>
-    saveSettings(on ? { ...settings, recDirectSave: true, recDirectSaveAudio: true } : { ...settings, recDirectSaveAudio: false });
-  const setCursor = (on: boolean) => saveSettings({ ...settings, captureCursor: on });
+    saveSettings(on ? { recDirectSave: true, recDirectSaveAudio: true } : { recDirectSaveAudio: false });
+  const setCursor = (on: boolean) => saveSettings({ captureCursor: on });
   // 틀에서 떼어 둔 툴바는 끌어도 창 전체가 움직이므로 끌기를 막는다
   const drag = mode === "normal" ? "" : undefined;
 
@@ -781,19 +1178,19 @@ export default function Recorder() {
         const v = e.target.value;
         if (v === "window") chooseWindow();
         else if (v === "area") chooseArea();
-        else if (v === "full") fitFullMonitor();
-        else if (v === "half") fitMonitor(2);
-        else if (v === "quarter") fitMonitor(4);
-        else if (v === "default") resetFrame();
-        else if (v === "custom") setSizeDraft({ w: String(captureSize.w), h: String(captureSize.h) });
+        else if (v === "full") void changeArea(fitFullMonitor);
+        else if (v === "half") void changeArea(() => fitMonitor(2));
+        else if (v === "quarter") void changeArea(() => fitMonitor(4));
+        else if (v === "default") void changeArea(resetFrame);
+        else if (v === "custom") setSizeDraft({ w: String(captureSize.w), h: String(captureSize.h), edited: false });
         else if (v === "add") {
           if (!settings.sizePresets.some(([w, h]) => w === captureSize.w && h === captureSize.h))
-            saveSettings({ ...settings, sizePresets: [...settings.sizePresets, [captureSize.w, captureSize.h]] });
+            saveSettings({ sizePresets: [...settings.sizePresets, [captureSize.w, captureSize.h]] });
         } else if (v === "remove" && presetValue >= 0) {
-          saveSettings({ ...settings, sizePresets: settings.sizePresets.filter((_, i) => i !== presetValue) });
+          saveSettings({ sizePresets: settings.sizePresets.filter((_, i) => i !== presetValue) });
         } else if (v.startsWith("size:")) {
           const [w, h] = settings.sizePresets[Number(v.slice(5))];
-          setHoleSize(w, h);
+          void changeArea(() => resizeFrame(w, h));
         }
       }}
     >
@@ -821,10 +1218,10 @@ export default function Recorder() {
   const fpsSelect = (
     <select
       className="fps-narrow"
-      value={FPS_LIST.includes(settings.fps) ? settings.fps : "custom"}
+      value={settings.fps}
       onChange={(e) => {
         if (e.target.value === "custom") return setFpsDraft(String(settings.fps));
-        saveSettings({ ...settings, fps: Math.round(Number(e.target.value)) });
+        saveSettings({ fps: Math.round(Number(e.target.value)) });
       }}
     >
       {FPS_LIST.map((f) => (
@@ -832,7 +1229,8 @@ export default function Recorder() {
           {f} FPS
         </option>
       ))}
-      <option value="custom">{FPS_LIST.includes(settings.fps) ? "직접 입력" : `${settings.fps} FPS`}</option>
+      {!FPS_LIST.includes(settings.fps) && <option value={settings.fps}>{settings.fps} FPS</option>}
+      <option value="custom">직접 입력…</option>
     </select>
   );
   const pick = (icon: React.ReactNode, title: string, iconOnly: boolean, select: React.ReactNode, showIcon = true) =>
@@ -899,13 +1297,22 @@ export default function Recorder() {
     </label>
   );
 
+  const editSize = (part: { w?: string; h?: string }) => {
+    if (sizeDraft) setSizeDraft({ ...sizeDraft, ...part, edited: true });
+  };
   const commitSize = () => {
     if (!sizeDraft) return;
-    const w = parseInt(sizeDraft.w, 10);
-    const h = parseInt(sizeDraft.h, 10);
-    setSizeDraft(null);
-    if (w >= 16 && h >= 16) setHoleSize(w, h);
-    else showNotice("가로·세로는 16 이상의 숫자로 입력해 주세요");
+    const size = readSize(sizeDraft);
+    closeSize(sizeDraft);
+    if (size) void applySize(...size);
+    else showNotice(SIZE_HINT);
+  };
+  const commitFps = () => {
+    if (fpsDraft === null) return;
+    const fps = readFps(fpsDraft);
+    setFpsDraft(null);
+    if (fps !== null) void saveSettings({ fps });
+    else showNotice(FPS_HINT);
   };
 
   return (
@@ -923,7 +1330,7 @@ export default function Recorder() {
         }}
         onMouseDownCapture={(e) => {
           if (e.button !== 0 || mode !== "normal" || !(e.target as HTMLElement).hasAttribute("data-tauri-drag-region")) return;
-          setChanged(null);
+          before.current = null;
           if (settings.useSemiTransparency) setResizing(true);
         }}
         onMouseEnter={() => {
@@ -943,14 +1350,16 @@ export default function Recorder() {
         )}
         <button
           className={`rec-btn record ${recording ? "on" : ""}`}
-          disabled={!recording && !preparing && invalidTimer}
+          disabled={!recording && !preparing && !canceling && invalidTimer}
+          aria-busy={canceling && !recording}
           onClick={toggleRecord}
-          title={`${recording ? "정지" : preparing ? "녹화 준비 취소" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord}) · ${timerTitle}${warning ? " · " + warning.message : ""}`}
+          title={`${recording ? "정지" : preparing ? "녹화 준비 취소" : canceling ? "녹화 준비를 취소하는 중" : countdown !== null ? "카운트다운 취소" : "녹화"} (${settings.hotkeyRecord}) · ${timerTitle}${warning ? " · " + warning.message : ""}`}
         >
           {warning ? <IconAlertTriangleFilled size={16} color="#fde68a" aria-label={warning.message} /> :
-            recording || preparing || countdown !== null ? <IconPlayerStopFilled size={14} /> : <span className="dot" />}
-          {recording ? "정지" : preparing ? "준비 취소" : countdown !== null ? `${countdown}초…` : "녹화"}
-          {withHotkey && countdown === null && <small>{settings.hotkeyRecord}</small>}
+            recording || preparing || countdown !== null ? <IconPlayerStopFilled size={14} /> :
+              canceling ? <IconClock size={14} /> : <span className="dot" />}
+          {recording ? "정지" : preparing ? "준비 취소" : canceling ? "취소 중…" : countdown !== null ? `${countdown}초…` : "녹화"}
+          {withHotkey && countdown === null && (recording || !canceling) && <small>{settings.hotkeyRecord}</small>}
         </button>
         <button
           ref={pauseBtn}
@@ -967,7 +1376,7 @@ export default function Recorder() {
           </button>
         )}
         {!recording && (small || (!choosingAreaOrFps && !timerDraft)) && (
-          <button className={`rec-btn restore ${restoreText ? "" : "icon"}`} disabled={preparing} onClick={resetFrame} title="녹화 틀을 기본 크기로 화면 가운데에 되돌리기">
+          <button className={`rec-btn restore ${restoreText ? "" : "icon"}`} disabled={preparing} onClick={() => void changeArea(resetFrame)} title="녹화 틀을 기본 크기로 화면 가운데에 되돌리기">
             <IconArrowBackUp size={16} />
             {restoreText && "되돌리기"}
           </button>
@@ -1031,7 +1440,7 @@ export default function Recorder() {
                   <input
                     autoFocus
                     value={sizeDraft.w}
-                    onChange={(e) => setSizeDraft({ ...sizeDraft, w: e.target.value })}
+                    onChange={(e) => editSize({ w: e.target.value })}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") commitSize();
                       else if (e.key === "Escape") setSizeDraft(null);
@@ -1040,7 +1449,7 @@ export default function Recorder() {
                   ×
                   <input
                     value={sizeDraft.h}
-                    onChange={(e) => setSizeDraft({ ...sizeDraft, h: e.target.value })}
+                    onChange={(e) => editSize({ h: e.target.value })}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") commitSize();
                       else if (e.key === "Escape") setSizeDraft(null);
@@ -1062,25 +1471,12 @@ export default function Recorder() {
                       value={fpsDraft}
                       onChange={(e) => setFpsDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Escape") setFpsDraft(null);
-                        if (e.key !== "Enter") return;
-                        const fps = Math.round(Number(fpsDraft));
-                        setFpsDraft(null);
-                        if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
-                        else showNotice("FPS는 1~100 사이로 입력해 주세요");
+                        if (e.key === "Enter") commitFps();
+                        else if (e.key === "Escape") setFpsDraft(null);
                       }}
                     />
                     FPS
-                    <button
-                      className="rec-btn icon small"
-                      onClick={() => {
-                        const fps = Math.round(Number(fpsDraft));
-                        setFpsDraft(null);
-                        if (fps >= 1 && fps <= 100) saveSettings({ ...settings, fps });
-                        else showNotice("FPS는 1~100 사이로 입력해 주세요");
-                      }}
-                      title="적용"
-                    >
+                    <button className="rec-btn icon small" onClick={commitFps} title="적용">
                       <IconCheck size={14} />
                     </button>
                     <button className="rec-btn icon small" onClick={() => setFpsDraft(null)} title="취소 (Esc)">
@@ -1141,8 +1537,8 @@ export default function Recorder() {
               if (v === "open") openFiles();
               else if (v === "window") chooseWindow();
               else if (v === "area") chooseArea();
-              else if (v === "full") fitFullMonitor();
-              else if (v === "default") resetFrame();
+              else if (v === "full") void changeArea(fitFullMonitor);
+              else if (v === "default") void changeArea(resetFrame);
               else if (v === "settings") openSettings();
               else if (v === "mp4") setDirect(!settings.recDirectSave);
               else if (v === "sound") setSound(!soundOn);
@@ -1165,10 +1561,10 @@ export default function Recorder() {
             <option value="settings">설정…</option>
           </select>
         </label>
-        <button className="rec-btn icon ghost" onClick={() => win.minimize()} title="최소화">
+        <button className="rec-btn icon ghost" disabled={recording} onClick={() => win.minimize()} title={recording ? "녹화 중에는 최소화할 수 없습니다" : "최소화"}>
           <IconMinus size={18} />
         </button>
-        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelCountdown(); void win.close(); }} title="닫기 (편집 창으로 돌아갑니다)">
+        <button className="rec-btn icon ghost close" disabled={recording} onClick={() => { cancelStart(); void win.close(); }} title={recording ? "녹화 중에는 닫을 수 없습니다" : "닫기 (편집 창으로 돌아갑니다)"}>
           <IconX size={18} />
         </button>
         {/* 틀이 좁으면 툴바 가운데에 자리가 없어서, 알림은 녹화·일시정지 버튼 오른쪽을 덮어 띄운다. 누르면 닫힌다. */}

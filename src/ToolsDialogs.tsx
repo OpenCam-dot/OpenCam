@@ -322,11 +322,15 @@ export function ManageDialog({
   onClose,
   onEdit,
   onDeleteConfirmed,
+  onDeleteFinished,
+  onRenameFailed,
 }: {
   settings: Settings;
   onClose: () => void;
   onEdit: (path: string) => void;
-  onDeleteConfirmed: () => void;
+  onDeleteConfirmed: (inProject: boolean) => void;
+  onDeleteFinished: () => Promise<void>;
+  onRenameFailed: () => Promise<void>;
 }) {
   const [deleting, setDeleting] = useState(false);
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -432,7 +436,11 @@ export function ManageDialog({
               if (!cur) return;
               const name = await promptAsk("새 파일 이름", cur.name.replace(/\.[^.]+$/, ""));
               if (!name) return;
-              const np = await api.renameFile(cur.path, name, cur.version);
+              const np = await api.renameFile(cur.path, name, cur.version).catch(async (error) => {
+                await onRenameFailed();
+                await reload();
+                throw error;
+              });
               await reload();
               setSel(np);
             })
@@ -449,13 +457,14 @@ export function ManageDialog({
                 !(await confirmAsk(`${cur.name} 파일을 삭제할까요?${settings.deleteToRecycleBin ? " (휴지통으로)" : ""}`, "삭제"))
               )
                 return;
-              if (cur.inProject) onDeleteConfirmed();
+              onDeleteConfirmed(cur.inProject);
               setDeleting(true);
               try {
                 await api.deleteFile(cur.path, cur.version);
                 setSel(null);
                 await reload();
               } finally {
+                await onDeleteFinished();
                 setDeleting(false);
               }
             })
@@ -464,7 +473,7 @@ export function ManageDialog({
           파일 삭제하기
         </button>
         <span className="grow" />
-        <button onClick={() => act(async () => api.revealFile(cur ? cur.path : settings.outputDir))}>현재 폴더 열기</button>
+        <button disabled={deleting} onClick={() => act(async () => api.revealFile(cur ? cur.path : settings.outputDir))}>현재 폴더 열기</button>
         <button disabled={deleting} onClick={() => act(reload)}>새로 고침</button>
       </div>
       {error && <p className="error">{error}</p>}

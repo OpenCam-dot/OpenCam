@@ -267,6 +267,8 @@ pub fn from_json(text: &str) -> serde_json::Result<Settings> {
     let value: serde_json::Value = serde_json::from_str(text)?;
     let legacy = value.get("autoEditMemory").is_none();
     let mut s: Settings = serde_json::from_value(value)?;
+    // 예전 설정을 읽은 뒤 MP4만 켰을 때 소리까지 켜지지 않도록 한다.
+    s.rec_direct_save_audio &= s.rec_direct_save;
     // 이전 기본값은 자동으로 전환하고, 기본값과 다르게 저장한 한도는 직접 입력으로 유지한다.
     if legacy {
         s.auto_edit_memory = s.max_edit_memory_mb == OLD_EDIT_MEMORY_MB;

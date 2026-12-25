@@ -1,6 +1,6 @@
 # Windows x64 녹화 설정과 성능
 
-[OpenCam 1.2.10](../README.md#다운로드) 기준이다. 녹화 타이머와 내장 코덱은 1.2.9부터 사용할 수 있다.
+[OpenCam 1.2.11](../README.md#다운로드) 기준이다. 녹화 타이머와 내장 코덱은 1.2.9부터 사용할 수 있다.
 
 ## OpenCam 녹화 설정
 
@@ -60,7 +60,7 @@ MP4를 저장할 드라이브의 남은 공간을 확인한다. 녹화 중에는
 
 ## 다시 빌드하고 확인하기
 
-Windows용 Rust 도구 모음과 Node.js 24를 쓴다. 어셈블리 재조립은 [조립 안내](assembly.md)의 LLVM-MinGW 설정을 따른다.
+Windows용 Rust 도구 모음과 Node.js 24를 쓴다. 일반 변경은 [기본 Rust 검사](#기본-rust-검사)만 골라 실행할 수 있다. 실제 PC 소리 검사와 장시간 녹화는 사용자가 별도로 요청한 경우에만 진행한다. 어셈블리 재조립은 [조립 안내](assembly.md)의 LLVM-MinGW 설정을 따른다.
 
 ```sh
 npm ci
@@ -78,17 +78,34 @@ npm run perf:mp4
 
 `npm run perf:mp4`는 촬영과 소리 없이 1280×720 합성 화면 120장을 60 FPS로 저장하고 크기와 길이를 다시 읽어 확인한다. 예열 한 번을 빼고 순서를 바꿔 다섯 번 잰 중앙값을 출력한다. 편집용 압축을 포함하는 RGBA와 MP4만 내보내는 RGBA·RGB24를 비교한다. 입력 그림은 측정 전에 준비한다. GPU를 사용할 수 있으면 GPU에서도 두 입력 형식을 비교한다. 이 도구도 Windows x64에서 실행한다.
 
+### 기본 Rust 검사
+
+저장소 루트에서 다음 명령을 실행한다. PC 소리 장치를 사용하는 검사 3개를 제외한다.
+
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1
+```
+
+조립한 검사 파일은 출력 폴더에서 `.\OpenCam-tests.exe --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1`로 같은 검사를 제외한다.
+
+### 그래픽과 녹화 시간 추가 검사
+
+해당 기능이 필요할 때 명령을 개별 선택한다. 마지막 검사는 합성 화면을 약 62초 녹화한다.
+
+```sh
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored d3d_crop --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored bench_static_frame_sharing --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored bench_capture_comparison --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib --release -- --ignored default_mp4_keeps_recording_past_one_minute --nocapture
 ```
 
-첫 번째 명령은 PC 소리 장치를 사용하는 검사 3개를 제외한다. 조립한 검사 파일도 출력 폴더에서 `.\OpenCam-tests.exe --skip direct_recording_with_sound --skip real_device_gives --skip a_capture_that_never_finished --test-threads=1`로 실행하면 같은 검사를 뺀다.
+D3D11 검사는 합성 텍스처를 쓴다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
 
-D3D11 검사는 합성 텍스처를 쓴다. 기본 시간 검사는 합성 화면을 약 62초간 실시간으로 녹화한다. 녹화와 GIF의 Windows x64 측정 결과는 [작업 기록](TODO.md)에, 실제 기기에서 확인할 항목은 [앱 점검표](real-app-checklist.md)에 적었다.
+### 개발 중 확인할 문제
+
+- 1420번 포트가 남아 있으면 해당 프로젝트의 Vite인지 먼저 확인한다. 편집 창에 직전 코드가 보이면 저장 상태를 확인하고 F5로 새로 고친다. 실행 중에는 전역 단축키 F2·F3가 다른 앱보다 먼저 동작할 수 있다.
+- `cargo build`와 `tauri dev`가 겹치면 링크 오류가 날 수 있다. 빌드를 하나씩 실행한다. 병렬 실행으로 생긴 오류를 확인하기 전에 캐시를 일괄 정리하지 않는다.
+- 대형 녹화의 픽셀 편집은 최대 50단계의 되돌리기 기록과 원본 크기 PNG 미리보기가 메모리와 응답 시간에 미치는 영향을 함께 살핀다.
 
 ### 개발용 네이티브 녹화기 실험
 

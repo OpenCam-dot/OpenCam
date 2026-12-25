@@ -8,7 +8,6 @@ import {
   errText,
   ExportOptions,
   ExportResult,
-  extOf,
   Format,
   FORMAT_EXT,
   formatBytes,
@@ -17,6 +16,7 @@ import {
   hexToRgb,
   Overwrites,
   Settings,
+  withExt,
 } from "./api";
 import { IconArrowBack, IconCheck, IconCircleDot, IconCopy, IconFolderOpen, IconTrash, IconX } from "@tabler/icons-react";
 import { Check, Modal } from "./dialogs";
@@ -73,14 +73,17 @@ interface Props {
   settings: Settings;
   frames: FrameInfo[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaveFinished: () => Promise<void>;
   /** 삭제에 동의한 뒤에는 첫 파일부터 없어졌거나 교체됐을 수도 있다. */
-  onDeleteConfirmed: () => void;
+  onDeleteConfirmed: (inProject: boolean) => void;
+  onDeleteFinished: () => Promise<void>;
   onNewRecording: () => void;
   onSavingChange?: (saving: boolean) => void;
 }
 
-export default function SaveDialog({ settings, frames, onClose, onSaved, onDeleteConfirmed, onNewRecording, onSavingChange }: Props) {
+export default function SaveDialog({
+  settings, frames, onClose, onSaveFinished, onDeleteConfirmed, onDeleteFinished, onNewRecording, onSavingChange,
+}: Props) {
   const [format, setFormat] = useState<Format>("webp");
   const [quality, setQuality] = useState(settings.webpQuality);
   const [fitBySize, setFitBySize] = useState(settings.fitBySize);
@@ -129,7 +132,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
     setQuality(defaultQuality(settings, format));
     const ext = FORMAT_EXT[format];
     if (path) {
-      setPath((p) => p.replace(/\.[^.\\/]+$/, "") + "." + ext);
+      setPath((p) => withExt(p, ext));
       return;
     }
     let current = true;
@@ -220,8 +223,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
   const save = async () => {
     if (!path || saveJob.current) return;
     // 파일 이름의 확장자가 형식과 다르면(GIF인데 .png로 적은 경우 등) 형식에 맞게 바꾼다
-    const ext = FORMAT_EXT[format];
-    const target = extOf(path) === ext ? path : path.replace(/\.[^.\\/]+$/, "") + "." + ext;
+    const target = withExt(path, FORMAT_EXT[format]);
     if (target !== path) setPath(target);
     const job = { id: nextJobId++, cancelled: false, running: false };
     saveJob.current = job;
@@ -268,12 +270,12 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
       const pct = (v: number, def: number) => Math.max(1, Math.min(100, Math.round(v) || def));
       const mins = { minQuality: pct(minQuality, 25), minFps: pct(minFps, 10), minResize: pct(minResize, 25) };
       job.running = true;
-      const result = fitting
-        ? await api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed, job.id)
-        : await api.exportProject(o, target, fmt, confirmed, job.id);
+      const result = await (fitting
+        ? api.exportProjectFit(o, { targetBytes: safeTarget * 1_000_000, allowQuality, allowFps, allowResize, ...mins }, target, fmt, confirmed, job.id)
+        : api.exportProject(o, target, fmt, confirmed, job.id)
+      ).finally(onSaveFinished);
       job.running = false;
       setDone(result);
-      onSaved();
       // 이번에 고른 옵션을 다음 저장의 기본값으로
       const q: Partial<Settings> =
         format === "gif"
@@ -288,11 +290,9 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
                   ? { avifQuality: o.quality }
                   : {};
       // 단축키 등록만 실패해도 오류가 오지만 설정은 저장된다. 저장을 마친 화면에 그 오류를 띄우지 않는다.
-      // 긴 저장 중에 다른 창에서 바꾼 설정을 덮어쓰지 않게 최신 설정 위에 저장 옵션만 얹는다.
-      const latest = await api.getSettings().catch(() => settings);
+      // 저장이 끝나면 바로 새 녹화로 넘어갈 수 있다. 그사이 다른 창에서 바꾼 설정을 되돌리지 않게 저장 옵션만 보낸다.
       await api
-        .setSettings({
-        ...latest,
+        .updateSettings({
         ...fmt,
         ...q,
         fitBySize,
@@ -304,11 +304,12 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
         fitMinFps: mins.minFps,
         fitMinResize: mins.minResize,
         limitFps,
-        limitFpsValue: o.limitFps ?? latest.limitFpsValue,
         skipSimilar,
-        skipSimilarPercent: o.skipSimilar ?? latest.skipSimilarPercent,
         skipSimilarTimeLimit: skipTime,
-        skipSimilarTimeLimitMs: o.skipSimilarTimeLimitMs ?? latest.skipSimilarTimeLimitMs,
+        // 꺼서 쓰지 않은 값은 보내지 않고 저장돼 있던 값을 남긴다.
+        ...(o.limitFps !== null && { limitFpsValue: o.limitFps }),
+        ...(o.skipSimilar !== null && { skipSimilarPercent: o.skipSimilar }),
+        ...(o.skipSimilarTimeLimitMs !== null && { skipSimilarTimeLimitMs: o.skipSimilarTimeLimitMs }),
         resizePercent: o.resizePercent,
         embedProgress: progressBar,
         })
@@ -342,7 +343,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
           </p>
         )}
         <div className="col">
-          <button className="primary" onClick={() => api.revealFile(done.paths[0]).catch((e) => setError(errText(e)))}>
+          <button className="primary" disabled={deleting} onClick={() => api.revealFile(done.paths[0]).catch((e) => setError(errText(e)))}>
             <IconFolderOpen size={18} />
             폴더 열기
           </button>
@@ -370,7 +371,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
             disabled={deleting}
             onClick={async () => {
               if (!(await confirmAsk("방금 저장한 파일을 지울까요?", "지우기"))) return;
-              onDeleteConfirmed();
+              onDeleteConfirmed(true);
               setDeleting(true);
               let deleted = 0;
               try {
@@ -378,15 +379,17 @@ export default function SaveDialog({ settings, frames, onClose, onSaved, onDelet
                   await api.deleteFile(path, done.versions[path]);
                   deleted++;
                 }
-                onClose();
               } catch (e) {
                 if (deleted) {
                   setDone({ ...done, paths: done.paths.slice(deleted), size: 0 });
                 }
                 setError(errText(e));
+                return;
               } finally {
+                await onDeleteFinished();
                 setDeleting(false);
               }
+              onClose();
             }}
           >
             <IconTrash size={18} />

@@ -58,6 +58,173 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+#[test]
+fn deleting_a_six_frame_animation_after_a_timestamp_change_blocks_stale_discard() -> anyhow::Result<()> {
+    for format in [Format::Webp, Format::Apng] {
+        let dir = TempDir::new();
+        let path = dir.path(&format!("원본.{}", format.ext()));
+        let frames: Vec<_> = [RED, GREEN, BLUE, GREEN, RED, BLUE]
+            .iter()
+            .map(|c| Frame::from_rgba(4, 4, &c.repeat(16), 100))
+            .collect();
+        let project = crate::Mutex::new(Project::default());
+        project.lock().load(frames.clone());
+        let revision = project.lock().revision;
+        let before = crate::OpenTarget { revision, dirty: false };
+        let save = || -> anyhow::Result<()> {
+            let confirmed = export::Overwrites::new();
+            let saved = export::export_checked(
+                &frames, &path, &options(format), &Settings::default(), Some(&confirmed), &quiet,
+            )?;
+            project.lock().mark_saved(revision, saved.versions.into_values());
+            Ok(())
+        };
+        save()?;
+        let old = export::media_version_at(&path)?;
+        let later = std::fs::metadata(&path)?.modified()? + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(&path)?.set_modified(later)?;
+        let files = crate::read_media_files(path_text(&dir.0)).unwrap();
+        let listed = files[0].version.as_deref().unwrap();
+        assert_ne!(listed, old);
+        assert!(project.lock().is_saved_file(listed));
+        assert!(before.check(&project.lock()).is_ok());
+        crate::delete_project_file(&project, &files[0].path, listed, false, |_| unreachable!()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(project.lock().frames.len(), 6);
+        assert!(before.check(&project.lock()).is_err());
+        save()?;
+        assert!(before.check(&project.lock()).is_ok());
+        assert_eq!(import::load_files(&[path_text(&path)], 100, Fit::Contain, MAX_BYTES, &quiet)?.frames.len(), 6);
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_animation_needs_a_full_save_after_exporting_one_frame_over_it() -> anyhow::Result<()> {
+    let dir = TempDir::new();
+    let frames: Vec<_> =
+        [RED, GREEN, BLUE, GREEN, RED, BLUE].iter().map(|c| Frame::from_rgba(4, 4, &c.repeat(16), 100)).collect();
+    let settings = Settings { webp_lossless: true, ..Settings::default() };
+    for format in [Format::Webp, Format::Apng] {
+        let path = dir.path(&format!("원본.{}", format.ext()));
+        let other = dir.path(&format!("한 장.{}", format.ext()));
+        let project = crate::Mutex::new(Project::default());
+        project.lock().load(frames.clone());
+        let revision = project.lock().revision;
+        let save_all = || -> anyhow::Result<()> {
+            let confirmed = export::existing_files(std::slice::from_ref(&path), || Ok(()))?;
+            let saved = crate::write_protected(&project, &confirmed, || {
+                export::export_checked(&frames, &path, &options(format), &settings, Some(&confirmed), &quiet)
+            })?;
+            project.lock().mark_saved(revision, saved.versions.into_values());
+            Ok(())
+        };
+        let count = |p: &Path| -> anyhow::Result<usize> {
+            Ok(import::load_files(&[path_text(p)], 100, Fit::Contain, MAX_BYTES, &quiet)?.frames.len())
+        };
+        let image = |tmp: &Path| crate::write_image(tmp, 4, 4, &frames[0].rgba(), 90);
+        save_all()?;
+        crate::write_chosen(&project, other.clone(), None, image)?;
+        assert_eq!((count(&path)?, count(&other)?), (6, 1));
+        assert!(!project.lock().dirty);
+        let before = export::file_version(&path)?;
+        crate::write_chosen(&project, path.clone(), before.clone(), image)?;
+        assert_ne!(before, export::file_version(&path)?);
+        assert_eq!(count(&path)?, 1);
+        assert_eq!(project.lock().frames.len(), 6);
+        assert!(project.lock().dirty, "{format:?}");
+        save_all()?;
+        assert_eq!(count(&path)?, 6);
+        assert!(!project.lock().dirty);
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_image_in_a_numbered_export_is_protected_on_success_or_loss_during_failure() -> anyhow::Result<()> {
+    for outcome in ["성공", "쓰기 실패", "원본 복원", "원본 사라짐", "외부 수정"] {
+        let dir = TempDir::new();
+        let paths = export::png_sequence_paths(&dir.path("선택.png"), 3);
+        let path = &paths[1];
+        std::fs::write(path, b"original")?;
+        let confirmed = export::existing_files(&paths, || Ok(()))?;
+        let project = crate::Mutex::new(Project::default());
+        project.lock().mark_saved(0, confirmed.values().cloned());
+        let result = crate::write_protected(&project, &confirmed, || {
+            export::write_files(
+                &paths,
+                Some(&confirmed),
+                || {
+                    // 둘째 파일이 바뀐 직후 셋째 파일을 저장하지 못한다.
+                    if outcome != "성공" && export::media_version_at(path)? != confirmed[path] {
+                        if outcome == "원본 사라짐" {
+                            std::fs::remove_file(path)?;
+                        } else if outcome == "외부 수정" {
+                            std::fs::write(path, b"edited elsewhere")?;
+                        }
+                        anyhow::bail!("저장 실패");
+                    }
+                    Ok(())
+                },
+                |i, temp| {
+                    if i == 1 && outcome == "쓰기 실패" {
+                        anyhow::bail!("쓰기 실패");
+                    }
+                    Ok(std::fs::write(temp, b"new")?)
+                },
+            )
+        });
+        assert_eq!(result.is_ok(), outcome == "성공");
+        let intact = matches!(outcome, "쓰기 실패" | "원본 복원");
+        assert_eq!(project.lock().dirty, !intact, "{outcome}");
+        if intact {
+            assert_eq!(std::fs::read(path)?, b"original");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overwriting_an_old_save_preserves_a_later_edit_or_save() -> anyhow::Result<()> {
+    let dir = TempDir::new();
+    let path = dir.path("이전.png");
+    let latest = dir.path("새 저장본.png");
+    let project = crate::Mutex::new(Project::default());
+    project.lock().load(vec![Frame::from_rgba(1, 1, &RED, 100)]);
+    for edit in [true, false] {
+        std::fs::write(&path, b"old")?;
+        let version = export::media_version_at(&path)?;
+        let revision = project.lock().revision;
+        project.lock().mark_saved(revision, [version.clone()]);
+        crate::write_chosen(&project, path.clone(), Some(version), |tmp| {
+            if edit {
+                project.lock().set_delay(&[0], 150);
+            } else {
+                std::fs::write(&latest, b"new")?;
+                project.lock().mark_saved(revision, [export::media_version_at(&latest)?]);
+            }
+            Ok(std::fs::write(tmp, b"image")?)
+        })?;
+        assert_eq!(project.lock().dirty, edit);
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_and_readme_cannot_replace_a_saved_image() -> anyhow::Result<()> {
+    let dir = TempDir::new();
+    let path = dir.path("원본.png");
+    std::fs::write(&path, b"original")?;
+    let project = crate::Mutex::new(Project::default());
+    let version = export::media_version_at(&path)?;
+    project.lock().mark_saved(0, [version.clone()]);
+    assert!(crate::write_settings(&project, path_text(&path), Some(version), Settings::default()).is_err());
+    assert!(crate::write_readme(&project, Some(path.clone())).is_err());
+    assert_eq!(std::fs::read(path)?, b"original");
+    assert!(!project.lock().dirty);
+    Ok(())
+}
+
 fn ffmpeg_output(args: &[&str]) -> Output {
     opencam_media::command().unwrap().args(args).stdin(Stdio::null()).output().expect("ffmpeg 실행 실패")
 }

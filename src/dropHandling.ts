@@ -9,6 +9,14 @@ export function extOf(path: string): string {
   return m ? m[1].toLowerCase() : "";
 }
 
+/** 저장 이름의 확장자를 ext로 맞춘다. 아는 그림·동영상 확장자만 바꾸고, "발표 v1.2"의 ".2" 같은 이름의 일부는 남긴 채 뒤에 붙인다. */
+export function withExt(path: string, ext: string): string {
+  const old = extOf(path);
+  if (old === ext) return path;
+  const known = [...VIDEO_EXTS, ...ANIMATED_EXTS, "jpg", "jpeg", "bmp"].includes(old);
+  return `${known ? path.slice(0, -old.length - 1) : path}.${ext}`;
+}
+
 export type OpenPathsDecision =
   | { kind: "reject"; message: string }
   | { kind: "video"; path: string }

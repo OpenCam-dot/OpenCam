@@ -34,7 +34,7 @@ use recorder::{RecStatus, RecordOptions, Recorder};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -48,6 +48,8 @@ struct AppState {
     /// 끝난 녹화를 마무리하는 중 (파일 정리부터 편집 창으로 넘어갈 때까지). 그동안은 새 녹화를 시작하지 않는다.
     finishing: AtomicBool,
     preparing: Mutex<Preparation>,
+    // 녹화 틀을 닫거나 준비를 취소하기 전에 보낸 시작 명령을 구별한다.
+    start_epoch: AtomicU32,
     /// 녹화 틀 창 안에서 뚫린 구멍의 위치 (물리 픽셀, 창 왼쪽 위 기준)
     hole: Mutex<Rect>,
     full_capture: Mutex<Option<Rect>>,
@@ -61,6 +63,30 @@ struct AppState {
     recovery_io: Mutex<bool>,
     /// 쓰고 있는 자동 저장을 그만두라는 신호. 끝내기·녹화 틀로 돌아가기가 큰 저장을 끝까지 기다리지 않게 한다.
     recovery_stop: std::sync::atomic::AtomicBool,
+}
+
+impl AppState {
+    fn new(settings: Settings) -> Self {
+        let mut project = Project::default();
+        project.undo_enabled = settings.enable_undo;
+        Self {
+            project: Mutex::new(project),
+            append_busy: AtomicBool::new(false),
+            settings: Mutex::new(settings),
+            recorder: Mutex::new(None),
+            finishing: AtomicBool::new(false),
+            preparing: Mutex::default(),
+            start_epoch: AtomicU32::new(0),
+            hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
+            full_capture: Mutex::new(None),
+            hotkeys: Mutex::new((None, None)),
+            ctrl_prtsc_hotkey: Mutex::new(None),
+            startup_notice: Mutex::new(None),
+            snapshot_hotkey: Mutex::new(false),
+            recovery_io: Mutex::new(false),
+            recovery_stop: AtomicBool::new(false),
+        }
+    }
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -113,6 +139,29 @@ fn capture_rect(app: &AppHandle) -> CmdResult<Rect> {
         return Err("녹화 영역 크기가 0입니다".into());
     }
     Ok(Rect { x: pos.x + hole.x, y: pos.y + hole.y, ..hole })
+}
+
+/// 최소화한 녹화 틀을 원래 자리로 되살린다. 최소화한 동안에는 녹화할 자리를 알 수 없고 안내도 보이지 않는다.
+/// 녹화하려는 창의 초점은 빼앗지 않고, 숨겨 둔 틀은 띄우지 않는다.
+fn restore_recorder(app: &AppHandle) -> CmdResult<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    let w = recorder_window(app)?;
+    if w.is_visible().map_err(err)? && w.is_minimized().map_err(err)? {
+        let hwnd = HWND(w.hwnd().map_err(err)?.0);
+        // 반환값은 성공 여부가 아니라 앞서 보였는지다.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
+    Ok(())
+}
+
+/// 녹화 틀을 최소화하거나 되살릴 때의 움직임을 끈다. 틀이 녹화 영역 위를 지나가며 영상에 찍힌다.
+fn disable_transitions(w: &WebviewWindow) -> CmdResult<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    let hwnd = HWND(w.hwnd().map_err(err)?.0);
+    let on = 1i32; // Win32 BOOL
+    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const on).cast(), 4) }.map_err(err)
 }
 
 /// 창에 구멍을 뚫는다. 구멍 부분은 마우스 클릭도 아래 창으로 그대로 넘어간다.
@@ -386,6 +435,37 @@ impl Preparation {
     }
 }
 
+impl AppState {
+    fn cancel_start(&self) {
+        let mut preparing = self.preparing.lock();
+        self.start_epoch.fetch_add(1, Ordering::SeqCst);
+        preparing.cancel();
+    }
+
+    /// 이미 취소된 요청이면 None. 앞선 준비를 아직 정리하는 중이면 조용히 넘기지 않고 까닭을 돌려준다.
+    fn begin_start(&self, epoch: u32) -> CmdResult<Option<StartPermit<'_>>> {
+        let current = || epoch == self.start_epoch.load(Ordering::SeqCst);
+        match StartPermit::acquire(&self.preparing) {
+            Some(permit) => Ok(current().then_some(permit)),
+            None if current() => Err(START_CLEANUP.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// 녹화 단축키를 누른 순간의 준비 상태를 돌려준다. 준비 중이었으면 취소한다.
+    fn press_record_key(&self) -> Preparation {
+        let mut phase = self.preparing.lock();
+        let before = std::mem::take(&mut *phase);
+        if before != Preparation::Idle {
+            *phase = Preparation::Cancelled;
+        }
+        before
+    }
+}
+
+/// 취소한 준비가 장치를 정리하는 동안 다시 시작하려 할 때의 안내 (Recorder.tsx의 CANCELING과 같게)
+const START_CLEANUP: &str = "앞선 녹화 준비를 정리하는 중이라 시작하지 않았습니다. 잠시 뒤 다시 눌러 주세요";
+
 struct StartPermit<'a>(&'a Mutex<Preparation>);
 
 impl<'a> StartPermit<'a> {
@@ -445,11 +525,22 @@ fn prepare_video(
     Ok(PreparedVideo { settings: s, encoder, capturer, direct, audio, audio_warning })
 }
 
+// 녹화 버튼을 누를 때 보인 소리 설정을 장치 준비 전과 실제 시작 직전에 모두 확인한다.
+fn check_recording_audio(s: &Settings, expected_audio: bool) -> CmdResult<()> {
+    if (s.rec_direct_save && s.rec_direct_save_audio) != expected_audio {
+        return Err("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요".into());
+    }
+    Ok(())
+}
+
 fn start_recording(
     app: &AppHandle,
     prepared: Option<PreparedVideo>,
     timer_ms: Option<u64>,
+    expected_audio: bool,
 ) -> CmdResult<()> {
+    // 준비하는 동안 최소화했을 수 있다. 되살리면 창 이동 알림이 녹화 잠금을 기다리므로 잠그기 전에 한다.
+    restore_recorder(app)?;
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     if slot.is_some() || *state.preparing.lock() != Preparation::Checking {
@@ -475,6 +566,7 @@ fn start_recording(
         }
     }
     let s = state.settings.lock().clone();
+    check_recording_audio(&s, expected_audio)?;
     let ready = if let Some(ready) = prepared {
         let before = &ready.settings;
         if ready.capturer.region() != region
@@ -551,7 +643,7 @@ fn request_finish(app: &AppHandle) {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
     let Some(rec) = slot.take() else {
-        state.preparing.lock().cancel();
+        state.cancel_start();
         return;
     };
     // 마무리가 끝날 때까지(이 함수가 어떻게 끝나든) 새 녹화를 막는다. 잠금을 쥔 채 켜서 시작 쪽과 엇갈리지 않게 한다.
@@ -675,16 +767,24 @@ fn show_editor(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
+fn rec_start_epoch(state: State<AppState>) -> u32 {
+    state.start_epoch.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+async fn rec_start(app: AppHandle, timer_sec: Option<u32>, expected_audio: bool, epoch: u32) -> CmdResult<()> {
     let timer_ms = recorder::timer_ms(timer_sec).map_err(err)?;
     let state = app.state::<AppState>();
-    let Some(_preparing) = StartPermit::acquire(&state.preparing) else { return Ok(()) };
+    let Some(_preparing) = state.begin_start(epoch)? else { return Ok(()) };
     if state.recorder.lock().is_some() || state.finishing.load(Ordering::SeqCst)
         || !recorder_window(&app)?.is_visible().map_err(err)?
     {
         return Ok(());
     }
     let s = state.settings.lock().clone();
+    check_recording_audio(&s, expected_audio)?;
+    // 카운트다운 중에 최소화했을 수 있다.
+    restore_recorder(&app)?;
     let prepared = if s.rec_direct_save && s.mp4_gpu {
         // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
         let r = capture_rect(&app)?;
@@ -706,6 +806,7 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
         if *state.preparing.lock() != Preparation::Checking {
             return Ok(());
         }
+        check_recording_audio(&state.settings.lock(), expected_audio)?;
         let capturer = capturer.map_err(err)?;
         let ready = tauri::async_runtime::spawn_blocking(move || prepare_video(capturer, s, enc))
             .await
@@ -721,7 +822,7 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
     let handle = app.clone();
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     app.run_on_main_thread(move || {
-        let _ = tx.try_send(start_recording(&handle, prepared, timer_ms));
+        let _ = tx.try_send(start_recording(&handle, prepared, timer_ms, expected_audio));
     })
     .map_err(err)?;
     rx.recv().await.ok_or_else(|| "녹화 시작 결과를 받지 못했습니다".to_string())?
@@ -791,12 +892,19 @@ fn write_new_recording_png(path: &Path, width: u32, height: u32, rgba: &[u8]) ->
     .map_err(|e| format!("{e:#}"))
 }
 
+fn prepare_quit(state: &AppState, expected: OpenTarget) -> CmdResult<()> {
+    let p = state.project.lock();
+    expected.check(&p)?;
+    state.recovery_stop.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 /// 프로그램 끝내기 (편집 창을 닫을 때)
 #[tauri::command]
-fn quit_app(app: AppHandle, state: State<AppState>) {
+fn quit_app(app: AppHandle, state: State<AppState>, expected: OpenTarget) -> CmdResult<()> {
+    prepare_quit(&state, expected)?;
     // 정상 종료: 자동 저장해 둔 작업은 지운다 (남아 있으면 다음에 켤 때 비정상 종료로 본다)
     {
-        state.recovery_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut stopped = state.recovery_io.lock();
         *stopped = true;
         if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
@@ -804,14 +912,38 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
         }
     }
     app.exit(0);
+    Ok(())
+}
+
+/// 창을 띄우는 동안 잠금을 잡지 않는다. 그사이 작업이 바뀌면 편집본과 복구본을 그대로 둔다.
+fn switch_to_recorder(
+    state: &AppState,
+    expected: OpenTarget,
+    show: impl FnOnce() -> CmdResult<()>,
+    hide: impl FnOnce(),
+) -> CmdResult<u64> {
+    expected.check(&state.project.lock())?;
+    show()?;
+    let mut p = state.project.lock();
+    if let Err(e) = expected.check(&p) {
+        drop(p);
+        hide();
+        return Err(e);
+    }
+    state.recovery_stop.store(true, Ordering::SeqCst);
+    p.load(vec![]);
+    Ok(p.revision)
 }
 
 /// 편집 창을 닫고 녹화 틀로 돌아간다 (편집 중인 프레임은 버린다)
 #[tauri::command]
-fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
-    use std::sync::atomic::Ordering;
-    state.recovery_stop.store(true, Ordering::SeqCst);
-    state.project.lock().load(vec![]);
+fn show_recorder(app: AppHandle, state: State<AppState>, expected: OpenTarget) -> CmdResult<u64> {
+    let r = recorder_window(&app)?;
+    let revision = switch_to_recorder(&state, expected, || r.show().map_err(err), || {
+        let _ = r.hide();
+    })?;
+    // 최소화한 채 녹화를 끝냈으면 다시 띄워도 최소화된 그대로다.
+    let _ = restore_recorder(&app);
     {
         let _io = state.recovery_io.lock();
         if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
@@ -822,10 +954,8 @@ fn show_recorder(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     if let Some(m) = app.get_webview_window("main") {
         let _ = m.hide();
     }
-    let r = recorder_window(&app)?;
-    r.show().map_err(err)?;
     let _ = r.set_focus();
-    Ok(())
+    Ok(revision)
 }
 
 // ---------- 설정 ----------
@@ -840,30 +970,75 @@ fn auto_edit_memory_mb() -> u32 {
     edit_memory::automatic_mb()
 }
 
-#[tauri::command]
-fn set_settings(app: AppHandle, state: State<AppState>, mut settings: Settings) -> CmdResult<()> {
-    // 소리는 바로 저장하는 MP4에만 들어간다. MP4 저장을 끄면 소리 넣기도 같이 꺼 둔다
-    // (나중에 MP4 저장만 켰는데 소리가 말없이 들어가는 일이 없게).
-    settings.rec_direct_save_audio &= settings.rec_direct_save;
-    let on_top = settings.always_on_top;
-    let enable_undo = settings.enable_undo;
-    {
-        let mut guard = state.settings.lock();
-        // 최근 파일 목록은 저장·열기 때 이쪽에서만 바꾼다. 창이 들고 있던 옛 목록으로 덮으면
-        // 설정 스위치 하나만 눌러도 방금 저장한 파일이 목록에서 사라졌다.
-        settings.recent_files = guard.recent_files.clone();
-        settings::save(&settings).map_err(err)?;
-        *guard = settings;
+/// 화면에서 바꾼 항목만 담은 설정
+type SettingsPatch = serde_json::Map<String, serde_json::Value>;
+
+fn merge_settings(current: &Settings, patch: SettingsPatch) -> CmdResult<Settings> {
+    let mut merged = serde_json::to_value(current).map_err(err)?;
+    for (key, value) in patch {
+        // 이름이 틀린 항목을 조용히 버리면 저장된 것으로 보인다.
+        let slot = merged.get_mut(&key).ok_or_else(|| format!("알 수 없는 설정입니다: {key}"))?;
+        *slot = value;
     }
-    state.project.lock().set_undo_enabled(enable_undo);
-    if let Ok(r) = recorder_window(&app) {
+    serde_json::from_value(merged).map_err(err)
+}
+
+fn commit_settings(
+    current: &Mutex<Settings>,
+    next: Settings,
+    save: impl FnOnce(&Settings) -> anyhow::Result<()>,
+) -> CmdResult<()> {
+    change_settings(current, |_| Ok(next), save)
+}
+
+/// 지금 설정을 읽고 바꿔 저장할 때까지 잠금을 놓지 않는다. 그사이 다른 창이 바꾼 값을 되돌리지 않는다.
+fn change_settings(
+    current: &Mutex<Settings>,
+    change: impl FnOnce(&Settings) -> CmdResult<Settings>,
+    save: impl FnOnce(&Settings) -> anyhow::Result<()>,
+) -> CmdResult<()> {
+    let mut guard = current.lock();
+    let mut next = change(&guard)?;
+    // 나중에 MP4 저장만 켰는데 소리까지 들어가는 일이 없도록 한다.
+    next.rec_direct_save_audio &= next.rec_direct_save;
+    // 목록은 저장·열기 때만 바꾼다. 가져온 설정이나 다른 창의 옛 목록으로 덮지 않는다.
+    next.recent_files = guard.recent_files.clone();
+    save(&next).map_err(err)?;
+    *guard = next;
+    Ok(())
+}
+
+/// 반환값은 update_settings와 같다.
+#[tauri::command]
+fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<Option<String>> {
+    commit_settings(&state.settings, settings, settings::save)?;
+    Ok(apply_settings(&app, &state))
+}
+
+/// 화면에서 바꾼 항목만 지금 설정에 합친다. 그 화면이 아직 못 읽은 다른 창의 변경은 그대로 둔다.
+/// Err는 아무것도 저장하지 않았다는 뜻이다. 저장했지만 단축키를 등록하지 못했으면 Ok(Some(까닭))을 돌려준다.
+#[tauri::command]
+fn update_settings(app: AppHandle, state: State<AppState>, patch: SettingsPatch) -> CmdResult<Option<String>> {
+    change_settings(&state.settings, |now| merge_settings(now, patch), settings::save)?;
+    Ok(apply_settings(&app, &state))
+}
+
+/// 저장한 설정을 편집 기록·창·단축키에 적용하고 다른 창에 알린다. 단축키를 등록하지 못하면 까닭을 돌려준다.
+fn apply_settings(app: &AppHandle, state: &AppState) -> Option<String> {
+    let (on_top, enable_undo) = {
+        let s = state.settings.lock();
+        (s.always_on_top, s.enable_undo)
+    };
+    let undo_changed = state.project.lock().set_undo_enabled(enable_undo);
+    if let Ok(r) = recorder_window(app) {
         let _ = r.set_always_on_top(on_top);
     }
     // 단축키 등록이 실패해도 설정은 이미 바뀌었으므로 다른 창에 먼저 알린다.
     // 알리지 않으면 다른 창이 옛 설정을 들고 있다가 통째로 저장해 방금 바꾼 값을 되돌렸다.
-    let hotkeys = register_hotkeys(&app);
-    let _ = app.emit("settings-changed", ());
-    hotkeys
+    let hotkey_error = register_hotkeys(app).err();
+    // 편집 창은 되돌리기 사용 여부가 바뀐 때만 기록 상태를 다시 읽는다.
+    let _ = app.emit("settings-changed", undo_changed);
+    hotkey_error
 }
 
 fn register_hotkeys(app: &AppHandle) -> CmdResult<()> {
@@ -970,11 +1145,16 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         if recording {
             request_finish(app);
         } else if visible && !state.finishing.load(Ordering::SeqCst) {
-            if state.preparing.lock().cancel() {
-                return;
-            }
-            // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
-            let _ = app.emit("rec-start-request", ());
+            // 카운트다운이나 시작하지 못한 까닭이 최소화한 틀 안에만 뜨지 않게 한다.
+            let _ = restore_recorder(app);
+            let _ = match state.press_record_key() {
+                // 단축키로 시작해도 녹화창에서 고른 타이머와 시작 카운트다운을 함께 적용한다.
+                Preparation::Idle => app.emit("rec-start-request", ()),
+                // 녹화 창도 "취소 중"으로 바꾼다.
+                Preparation::Checking => app.emit("rec-cancel-countdown", ()),
+                // 정리가 막 끝났어도 이 키로 시작하지 않도록 시작 요청 대신 안내만 보낸다.
+                Preparation::Cancelled => app.emit("notice", START_CLEANUP),
+            };
         }
     } else if Some(*sc) == pause
         && let Some(r) = state.recorder.lock().as_ref()
@@ -988,9 +1168,13 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectView {
+    revision: u64,
     frames: Vec<FrameInfo>,
     can_undo: bool,
     can_redo: bool,
+    /// 되돌리기·다시 실행을 누르면 타임라인이 비는가 (열린 도구를 닫기 전에 묻는다)
+    undo_clears: bool,
+    redo_clears: bool,
     dirty: bool,
     /// 편집 뒤 바뀐 선택 (앞뒤 이동 등)
     selection: Option<Vec<usize>>,
@@ -1001,9 +1185,12 @@ struct ProjectView {
 
 fn view(p: &Project, selection: Option<Vec<usize>>, message: Option<String>) -> ProjectView {
     ProjectView {
+        revision: p.revision,
         frames: p.infos(),
         can_undo: p.can_undo(),
         can_redo: p.can_redo(),
+        undo_clears: p.undo_clears(),
+        redo_clears: p.redo_clears(),
         dirty: p.dirty,
         selection,
         message,
@@ -1014,7 +1201,8 @@ fn view(p: &Project, selection: Option<Vec<usize>>, message: Option<String>) -> 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum EditOp {
-    Delete { sel: Vec<usize> },
+    /// permanent: 되돌릴 수 없는 전체 삭제에 사용자가 동의했다
+    Delete { sel: Vec<usize>, #[serde(default)] permanent: bool },
     DeleteUnselected { sel: Vec<usize> },
     CutRange { begin: usize, end: usize },
     Reverse { sel: Vec<usize> },
@@ -1025,7 +1213,7 @@ enum EditOp {
     Move { sel: Vec<usize>, dir: i32 },
     MoveToEnd { sel: Vec<usize>, to_front: bool, copy: bool },
     Copy { sel: Vec<usize> },
-    Cut { sel: Vec<usize> },
+    Cut { sel: Vec<usize>, #[serde(default)] permanent: bool },
     Paste { at: usize },
     Reduce { sel: Vec<usize>, mode: ReduceMode, n: usize, keep_speed: bool },
     ReduceSimilar { sel: Vec<usize>, similarity: u32, tolerance: u32, time_limit_ms: Option<u32>, keep_speed: bool },
@@ -1050,6 +1238,27 @@ fn project_view(state: State<AppState>) -> ProjectView {
 }
 
 #[tauri::command]
+fn project_dirty(state: State<AppState>) -> bool {
+    state.project.lock().dirty
+}
+
+/// 지금 편집에 실제로 적용된 되돌리기 사용 여부. 화면이 가진 설정은 늦거나 아직 못 읽었을 수 있다.
+#[tauri::command]
+fn undo_enabled(state: State<AppState>) -> bool {
+    state.project.lock().undo_enabled
+}
+
+/// 화면에서 확인한 뒤 되돌리기 설정이 바뀌었어도 동의 없이 되돌릴 수 없는 전체 삭제를 하지 않는다.
+fn check_edit(p: &Project, op: &EditOp) -> CmdResult<()> {
+    if let EditOp::Delete { sel, permanent: false } | EditOp::Cut { sel, permanent: false } = op
+        && p.clears_without_undo(sel)
+    {
+        return Err("되돌리기가 꺼져 있어 전체 삭제를 멈췄습니다. 다시 시도하면 삭제할지 묻습니다".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
     // 화면에서 확인한 크기를 실제로 메모리를 잡기 전에도 검사한다.
     if let EditOp::Resize { w, h, .. } | EditOp::ResizeRotate { w: Some(w), h: Some(h), .. } = &op
@@ -1061,10 +1270,11 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut p = state.project.lock();
+        check_edit(&p, &op)?;
         let mut selection = None;
         let mut message = None;
         match op {
-            EditOp::Delete { sel } => p.delete(&sel),
+            EditOp::Delete { sel, .. } => p.delete(&sel),
             EditOp::DeleteUnselected { sel } => p.delete_unselected(&sel),
             EditOp::CutRange { begin, end } => p.cut_range(begin, end),
             EditOp::Reverse { sel } => p.reverse(&sel),
@@ -1075,7 +1285,7 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             EditOp::Move { sel, dir } => selection = Some(p.move_by(&sel, dir)),
             EditOp::MoveToEnd { sel, to_front, copy } => p.move_to_end(&sel, to_front, copy),
             EditOp::Copy { sel } => p.copy(&sel),
-            EditOp::Cut { sel } => p.cut(&sel),
+            EditOp::Cut { sel, .. } => p.cut(&sel),
             EditOp::Paste { at } => {
                 if !p.paste(at) {
                     message = Some("붙여넣을 프레임이 없거나 크기가 다릅니다".into());
@@ -1108,15 +1318,14 @@ async fn edit(app: AppHandle, op: EditOp) -> CmdResult<ProjectView> {
             EditOp::Summarize { options } => p.summarize(options),
             EditOp::Upscale { factor } => {
                 let max = edit_memory::limit_bytes(&state.settings.lock());
-                if let Err(e) = p.upscale(factor, max) {
-                    message = Some(e);
-                }
+                // 실패를 정상 적용과 구분해야 편집 창이 배율 입력을 보존한다.
+                p.upscale(factor, max)?;
             }
         }
-        view(&p, selection, message)
+        Ok(view(&p, selection, message))
     })
     .await
-    .map_err(err)
+    .map_err(err)?
 }
 
 /// 바깥쪽 투명 테두리를 걷어낸 영역 (자르기의 "자동 맞춤")
@@ -1138,8 +1347,8 @@ fn default_save_path(state: State<AppState>, ext: String) -> String {
 }
 
 #[tauri::command(async)]
-fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<(String, Option<String>)> {
-    pick_save_file(app, current, vec![(ext.to_uppercase(), vec![ext])])
+fn pick_save_path(app: AppHandle, window: WebviewWindow, current: String, ext: String) -> Option<SaveChoice> {
+    pick_save_file(app, window, current, vec![(ext.to_uppercase(), vec![ext])])
 }
 
 #[tauri::command(async)]
@@ -1194,9 +1403,31 @@ fn with_overrides(s: Settings, fmt: SettingOverrides) -> Settings {
     serde_json::from_value(serde_json::Value::Object(all)).unwrap_or(s)
 }
 
-/// 저장이 끝난 뒤 "저장 안 한 변경 없음"으로 표시한다. 저장하는 동안 편집했으면 그대로 둔다.
-fn mark_saved(app: &AppHandle, revision: u64, versions: &export::Overwrites) {
-    app.state::<AppState>().project.lock().mark_saved(revision, versions.values().cloned());
+/// 교체 뒤에는 파일 번호가 달라진다. 쓰기 전에 확인한 원본 중 지금도 이 작업의 저장본인 것만 보호한다.
+fn write_protected<T>(
+    project: &Mutex<Project>,
+    confirmed: &export::Overwrites,
+    write: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let (revision, originals) = {
+        let p = project.lock();
+        let originals: Vec<_> = confirmed.iter().filter(|(_, version)| p.is_saved_file(version)).collect();
+        (p.revision, originals)
+    };
+    let result = write();
+    if result.as_ref().is_err_and(|e| e.is::<export::UnverifiedMove>()) {
+        let mut p = project.lock();
+        if p.revision == revision && !p.frames.is_empty() {
+            p.dirty = true;
+        }
+    }
+    for (path, version) in originals {
+        // 실패해도 원본을 되돌리지 못했을 수 있다. 그대로 남아 있으면 상태를 바꾸지 않는다.
+        if result.is_ok() || export::media_version_at(path).as_ref().ok() != Some(version) {
+            project.lock().deleting_file(version);
+        }
+    }
+    result
 }
 
 /// 진행 중인 저장을 멈춘다 (저장 창의 "취소")
@@ -1239,9 +1470,14 @@ async fn export_project(
     let h = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
-        export::export_checked(&frames, Path::new(&path), &opts, &s, Some(&confirmed), &|progress, msg| {
-            let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
-        })
+        let state = h.state::<AppState>();
+        let saved = write_protected(&state.project, &confirmed, || {
+            export::export_checked(&frames, Path::new(&path), &opts, &s, Some(&confirmed), &|progress, msg| {
+                let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
+            })
+        })?;
+        state.project.lock().mark_saved(revision, saved.versions.values().cloned());
+        Ok::<_, anyhow::Error>(saved)
     })
     .await;
     let export::SavedFiles { paths, versions } = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
@@ -1249,7 +1485,6 @@ async fn export_project(
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
-    mark_saved(&app, revision, &versions);
     Ok(ExportResult { paths, versions, size, fit: None })
 }
 
@@ -1268,9 +1503,14 @@ async fn export_project_fit(
     let h = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
-        export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, Some(&confirmed), &|progress, msg| {
-            let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
-        })
+        let state = h.state::<AppState>();
+        let (saved, fit) = write_protected(&state.project, &confirmed, || {
+            export::export_fit(&frames, Path::new(&path), &opts, &fit, &s, Some(&confirmed), &|progress, msg| {
+                let _ = h.emit("export-progress", ExportProgress { progress, message: msg.into() });
+            })
+        })?;
+        state.project.lock().mark_saved(revision, saved.versions.values().cloned());
+        Ok::<_, anyhow::Error>((saved, fit))
     })
     .await;
     let (export::SavedFiles { paths, versions }, fit) = result.map_err(err)?.map_err(|e| format!("{e:#}"))?;
@@ -1278,7 +1518,6 @@ async fn export_project_fit(
     if let Some(first) = paths.first() {
         record_recent(&app, first);
     }
-    mark_saved(&app, revision, &versions);
     Ok(ExportResult { paths, versions, size, fit: Some(fit) })
 }
 
@@ -1317,36 +1556,68 @@ fn managed_file(path: &str) -> CmdResult<PathBuf> {
     Ok(p)
 }
 
-/// 저장한 파일 지우기 (설정에 따라 휴지통으로)
-#[tauri::command]
-fn delete_file(state: State<AppState>, path: String, version: String) -> CmdResult<()> {
-    state.project.lock().deleting_file(&version);
-    let file = managed_file(&path)?;
+/// 저장한 파일 지우기 (설정에 따라 휴지통으로).
+/// 영구 삭제 경고 창이 떠 있는 동안 편집 창이 멈추지 않게 창 스레드 밖에서 실행한다.
+#[tauri::command(async)]
+fn delete_file(app: AppHandle, state: State<AppState>, path: String, version: String) -> CmdResult<()> {
     let to_bin = state.settings.lock().delete_to_recycle_bin;
-    file_actions::delete(&file, &version, to_bin, recycle)
+    // 경고가 편집 창 뒤에 숨지 않게 한다
+    let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+    delete_project_file(&state.project, &path, &version, to_bin, |path| recycle(path, owner))
 }
 
+fn delete_project_file(
+    project: &Mutex<Project>,
+    path: &str,
+    version: &str,
+    to_bin: bool,
+    recycle: impl FnOnce(&str) -> CmdResult<()>,
+) -> CmdResult<()> {
+    let result = managed_file(path).and_then(|file| file_actions::delete(&file, version, to_bin, recycle));
+    // Windows에서 취소하고 같은 파일이 그대로 남은 경우만 건너뛴다.
+    // 앞선 파일을 지웠거나 이미 편집 중이었다면 기존 보호를 풀지 않는다.
+    let unchanged = matches!(&result, Err(e) if e.is_empty())
+        && export::media_version_at(Path::new(path)).as_deref().ok() == Some(version);
+    if !unchanged {
+        project.lock().deleting_file(version);
+    }
+    result
+}
+
+/// 평소에는 묻지 않고 휴지통으로 보낸다. 휴지통을 쓸 수 없는 드라이브나 너무 큰 파일이라 영구 삭제될 때만
+/// Windows가 경고한다. 이 값이 없으면 경고 없이 지워진다.
 #[cfg(windows)]
-fn recycle(path: &str) -> CmdResult<()> {
-    use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
-    };
+const RECYCLE_FLAGS: u16 = {
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING};
+    (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_WANTNUKEWARNING.0) as u16
+};
+
+#[cfg(windows)]
+fn recycle(path: &str, owner: Option<isize>) -> CmdResult<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW};
     use windows::core::PCWSTR;
     // 경로 목록은 \0\0으로 끝나야 한다
     let wide: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
     let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND(owner.unwrap_or_default() as *mut _),
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        fFlags: RECYCLE_FLAGS,
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };
-    if op.fAnyOperationsAborted.as_bool() {
-        Err("휴지통으로 옮기지 못했습니다".into())
-    } else if r != 0 {
-        Err(format!("휴지통으로 옮기지 못했습니다 (코드 {r})"))
-    } else {
-        Ok(())
+    recycle_result(r, op.fAnyOperationsAborted.as_bool())
+}
+
+/// 경고에서 취소하면 빈 오류를 돌려준다. 화면은 지운 뒤의 처리를 멈추지만 오류 글은 띄우지 않는다.
+fn recycle_result(code: i32, aborted: bool) -> CmdResult<()> {
+    const ERROR_CANCELLED: i32 = 0x4C7;
+    const DE_OPCANCELLED: i32 = 0x75;
+    match (code, aborted) {
+        (0, false) => Ok(()),
+        (0 | ERROR_CANCELLED | DE_OPCANCELLED, true) => Err(String::new()),
+        _ => Err(format!("휴지통으로 옮기지 못했습니다 (코드 {code})")),
     }
 }
 
@@ -1665,11 +1936,12 @@ async fn filter_preview(
 // ---------- 열기 ----------
 
 #[tauri::command(async)]
-fn pick_open_files(app: AppHandle) -> Option<Vec<String>> {
+fn pick_open_files(app: AppHandle, window: WebviewWindow) -> Option<Vec<String>> {
     let all: Vec<&str> = import::IMAGE_EXTS.iter().chain(import::VIDEO_EXTS).copied().collect();
     let picked = app
         .dialog()
         .file()
+        .set_parent(&window)
         .add_filter("지원하는 파일", &all)
         .add_filter("움직이는 그림·이미지", import::IMAGE_EXTS)
         .add_filter("동영상", import::VIDEO_EXTS)
@@ -1695,6 +1967,7 @@ fn memory_limit(app: &AppHandle) -> usize {
 #[tauri::command]
 fn new_blank(
     app: AppHandle,
+    expected: OpenTarget,
     width: u32,
     height: u32,
     fps: f32,
@@ -1702,9 +1975,11 @@ fn new_blank(
     color: [u8; 3],
     transparent: bool,
 ) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    begin_open(&state, expected, false)?;
     let [r, g, b] = color;
     let frames = collage::blank(width, height, fps, sec, [r, g, b, if transparent { 0 } else { 255 }]).map_err(err)?;
-    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, None))
+    start_editing(&state, expected, frames, None, OpenKind::New)
 }
 
 /// 콜라주 재료 하나 불러오기. 동영상은 앞 10초를 15FPS, 가로 640 이하로.
@@ -1722,18 +1997,16 @@ fn load_clip(path: &str, max: usize) -> anyhow::Result<Vec<frame::Frame>> {
 #[tauri::command]
 async fn make_collage(
     app: AppHandle,
+    expected: OpenTarget,
     paths: Vec<String>,
     use_current: bool,
     background_image: Option<String>,
     options: collage::CollageOptions,
 ) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    let current = begin_open(&state, expected, use_current)?;
     let max = memory_limit(&app);
-    let (current, revision) = {
-        let state = app.state::<AppState>();
-        let p = state.project.lock();
-        (if use_current { p.frames.clone() } else { vec![] }, p.revision)
-    };
-    let progress = import_progress(&app);
+    let progress = import_progress(&app, Some(expected.revision));
     let frames = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<frame::Frame>> {
         let mut clips = vec![];
         if !current.is_empty() {
@@ -1760,18 +2033,8 @@ async fn make_collage(
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
-    if use_current {
-        // 지금 편집 중인 영상을 넣었으면 새로 여는 것이 아니라 편집 한 번으로 친다.
-        // 새로 열면 되돌리기 기록이 지워져 원래 영상으로 돌아갈 수 없었다.
-        let state = app.state::<AppState>();
-        let mut p = state.project.lock();
-        if p.revision != revision {
-            return Err("콜라주를 만드는 동안 편집 내용이 바뀌어 적용하지 않았습니다. 다시 만들어 주세요".into());
-        }
-        p.replace(frames);
-        return Ok(view(&p, Some(vec![]), None));
-    }
-    Ok(start_editing(&app, import::Loaded { frames, warning: None, memory_limited: false }, None))
+    let kind = if use_current { OpenKind::Edit } else { OpenKind::New };
+    start_editing(&state, expected, frames, None, kind)
 }
 
 // ---------- 파일 관리 ----------
@@ -1836,7 +2099,11 @@ fn read_media_files(dir: String) -> CmdResult<Vec<FileEntry>> {
 /// 같은 폴더 안에서 이름만 바꾼다. 움짤·동영상·이미지 확장자로 끝나지 않으면 원래 확장자를 붙인다
 /// ("2026.10.29"의 ".29"는 확장자가 아니다).
 #[tauri::command]
-fn rename_file(path: String, new_name: String, version: String) -> CmdResult<String> {
+fn rename_file(state: State<AppState>, path: String, new_name: String, version: String) -> CmdResult<String> {
+    rename_project_file(&state.project, path, new_name, version)
+}
+
+fn rename_project_file(project: &Mutex<Project>, path: String, new_name: String, version: String) -> CmdResult<String> {
     let new_name = new_name.trim();
     const BAD: &str = "\\/:*?\"<>|";
     if new_name.is_empty() || new_name.chars().any(|c| BAD.contains(c) || c.is_control()) {
@@ -1851,8 +2118,18 @@ fn rename_file(path: String, new_name: String, version: String) -> CmdResult<Str
         name = format!("{name}.{}", ext.to_string_lossy());
     }
     let new = old.with_file_name(name);
-    file_actions::rename(&old, &new, &version)?;
+    let renamed = file_actions::rename(&old, &new, &version)?;
+    track_renamed_file(&mut project.lock(), &version, renamed.as_deref())?;
     Ok(new.to_string_lossy().into_owned())
+}
+
+fn track_renamed_file(p: &mut Project, old: &str, renamed: Option<&str>) -> CmdResult<()> {
+    let Some(version) = renamed else {
+        p.deleting_file(old);
+        return Err("이름은 바뀌었지만 파일 정보를 확인할 수 없습니다. 목록을 새로 고쳐 주세요".into());
+    };
+    p.renamed_file(old, version);
+    Ok(())
 }
 
 /// 관리 화면 미리보기용 파일 내용 (100MB 이하)
@@ -1921,11 +2198,26 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
     Ok(())
 }
 
+// 경로나 덮어쓰기를 고르는 동안 작업이 바뀌었으면 같은 번호의 다른 프레임을 저장하지 않는다.
+fn frames_for_export(p: &Project, revision: u64, indices: &[usize]) -> CmdResult<Vec<frame::Frame>> {
+    if p.revision != revision {
+        return Err("편집 내용이 바뀌었습니다. 저장할 프레임을 다시 골라 주세요".into());
+    }
+    indices.iter().map(|&i| p.frames.get(i).cloned().ok_or_else(|| "프레임이 없습니다".into())).collect()
+}
+
 #[tauri::command]
-fn save_frame_image(state: State<AppState>, index: usize, path: String, version: Option<String>) -> CmdResult<()> {
-    let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
+fn save_frame_image(
+    state: State<AppState>,
+    index: usize,
+    path: String,
+    version: Option<String>,
+    revision: u64,
+) -> CmdResult<()> {
+    let frames = frames_for_export(&state.project.lock(), revision, &[index])?;
+    let f = &frames[0];
     let q = state.settings.lock().jpg_export_quality;
-    write_chosen(path.into(), version, |p| write_image(p, f.width, f.height, &f.rgba(), q))
+    write_chosen(&state.project, path.into(), version, |p| write_image(p, f.width, f.height, &f.rgba(), q))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -1933,7 +2225,12 @@ fn save_frame_image(state: State<AppState>, index: usize, path: String, version:
 #[serde(untagged)]
 enum FrameExport {
     Saved(usize),
-    Confirm { prefix: String, conflicts: export::Overwrites },
+    #[serde(rename_all = "camelCase")]
+    Confirm {
+        prefix: String,
+        conflicts: export::Overwrites,
+        in_project: bool,
+    },
 }
 
 /// 고른 프레임들을 이미지로 저장한다. 같은 이름이 있으면 실제 이름과 겹치는 파일 수를 먼저 알린다.
@@ -1944,13 +2241,12 @@ async fn export_frames(
     dir: String,
     prefix: String,
     format: String,
+    revision: u64,
     confirmed: Option<export::Overwrites>,
 ) -> CmdResult<FrameExport> {
     let (frames, q) = {
         let state = app.state::<AppState>();
-        let p = state.project.lock();
-        let frames =
-            indices.iter().map(|&i| p.frames.get(i).cloned()).collect::<Option<Vec<_>>>().ok_or("프레임이 없습니다")?;
+        let frames = frames_for_export(&state.project.lock(), revision, &indices)?;
         let q = state.settings.lock().jpg_export_quality;
         (frames, q)
     };
@@ -1964,22 +2260,27 @@ async fn export_frames(
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<FrameExport> {
         let dir = PathBuf::from(dir);
         let paths: Vec<_> = (1..=frames.len()).map(|n| dir.join(format!("{prefix}_{n:04}.{ext}"))).collect();
+        let state = app.state::<AppState>();
         if confirmed.is_none() {
             let conflicts = export::existing_files(&paths, || Ok(()))?;
             if !conflicts.is_empty() {
-                return Ok(FrameExport::Confirm { prefix, conflicts });
+                let p = state.project.lock();
+                let in_project = conflicts.values().any(|v| p.is_saved_file(v));
+                return Ok(FrameExport::Confirm { prefix, conflicts, in_project });
             }
         }
         let confirmed = confirmed.unwrap_or_default();
-        export::write_files(
-            &paths,
-            Some(&confirmed),
-            || Ok(()),
-            |i, path| {
-                let f = &frames[i];
-                write_image(path, f.width, f.height, &f.rgba(), q)
-            },
-        )?;
+        write_protected(&state.project, &confirmed, || {
+            export::write_files(
+                &paths,
+                Some(&confirmed),
+                || Ok(()),
+                |i, path| {
+                    let f = &frames[i];
+                    write_image(path, f.width, f.height, &f.rgba(), q)
+                },
+            )
+        })?;
         Ok(FrameExport::Saved(frames.len()))
     })
     .await
@@ -1987,11 +2288,18 @@ async fn export_frames(
     .map_err(|e| format!("{e:#}"))
 }
 
-/// 저장 대화상자 (형식 목록을 받아서)
+type SaveChoice = (String, Option<String>, bool);
+
+/// 저장 대화상자에서 고른 경로, 파일 정보, 현재 작업의 저장본인지 여부.
 #[tauri::command(async)]
-fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<String>)>) -> Option<(String, Option<String>)> {
+fn pick_save_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    current: String,
+    filters: Vec<(String, Vec<String>)>,
+) -> Option<SaveChoice> {
     let cur = PathBuf::from(&current);
-    let mut d = app.dialog().file();
+    let mut d = app.dialog().file().set_parent(&window);
     for (name, exts) in &filters {
         let e: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
         d = d.add_filter(name, &e);
@@ -2004,16 +2312,40 @@ fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<Str
     }
     let path = d.blocking_save_file()?.into_path().ok()?;
     // 파일 정보를 읽을 수 없으면 기존 파일의 덮어쓰기를 허용하지 않는다.
-    Some((path.to_string_lossy().into_owned(), export::file_version(&path).ok().flatten()))
+    let version = export::file_version(&path).ok().flatten();
+    let in_project = version.as_deref().is_some_and(|v| app.state::<AppState>().project.lock().is_saved_file(v));
+    Some((path.to_string_lossy().into_owned(), version, in_project))
 }
 
 /// 저장 창에서 고른 파일이 그 사이에 바뀌지 않았을 때만 교체한다.
-fn write_chosen(path: PathBuf, version: Option<String>, write: impl Fn(&Path) -> anyhow::Result<()> + Sync) -> anyhow::Result<()> {
+fn write_chosen(
+    project: &Mutex<Project>,
+    path: PathBuf,
+    version: Option<String>,
+    write: impl Fn(&Path) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<()> {
     let mut confirmed = export::Overwrites::new();
     if let Some(v) = version {
         confirmed.insert(path.clone(), v);
     }
-    export::write_files(&[path], Some(&confirmed), || Ok(()), |_, tmp| write(tmp))
+    write_protected(project, &confirmed, || {
+        export::write_files(&[path], Some(&confirmed), || Ok(()), |_, tmp| write(tmp))
+    })
+}
+
+/// 설정과 안내 문서는 편집본을 담지 않는다. 저장이 어떻게 끝나도 편집본의 저장 상태는 바꾸지 않는다.
+fn write_document(project: &Mutex<Project>, path: PathBuf, version: Option<String>, text: &str) -> anyhow::Result<()> {
+    // 쓰는 사이에 현재 작업의 저장본이 됐을 수도 있어 교체 직전에도 확인한다.
+    let not_saved_work = || {
+        if version.as_deref().is_some_and(|v| project.lock().is_saved_file(v)) {
+            anyhow::bail!("현재 작업의 저장본입니다. 다른 이름으로 저장해 주세요");
+        }
+        Ok(())
+    };
+    let confirmed: export::Overwrites = version.iter().map(|v| (path.clone(), v.clone())).collect();
+    export::write_files(std::slice::from_ref(&path), Some(&confirmed), not_saved_work, |_, tmp| {
+        Ok(std::fs::write(tmp, text)?)
+    })
 }
 
 /// 파일 하나 고르기
@@ -2039,12 +2371,11 @@ fn readme_text() -> CmdResult<String> {
     Ok(text)
 }
 
-fn write_readme(path: Option<PathBuf>) -> CmdResult<bool> {
+fn write_readme(project: &Mutex<Project>, path: Option<PathBuf>) -> CmdResult<bool> {
     let Some(path) = path else { return Ok(false) };
     let version = export::file_version(&path).map_err(err)?;
     let text = readme_text()?;
-    write_chosen(path, version, |tmp| Ok(std::fs::write(tmp, &text)?))
-        .map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
+    write_document(project, path, version, &text).map_err(|e| format!("문서를 저장하지 못했습니다. {e:#}"))?;
     Ok(true)
 }
 
@@ -2056,28 +2387,46 @@ fn save_readme(app: AppHandle) -> CmdResult<bool> {
         .blocking_save_file()
         .map(|p| p.into_path().map_err(err))
         .transpose()?;
-    write_readme(path)
+    write_readme(&app.state::<AppState>().project, path)
 }
 
 // ---------- 설정 내보내기·가져오기 ----------
 
 /// 설정 창에서 고치고 있는 값(settings)을 파일로 쓴다. 지금 쓰는 설정은 바꾸지 않는다.
 #[tauri::command]
-fn export_settings(path: String, version: Option<String>, mut settings: Settings) -> CmdResult<()> {
+fn export_settings(state: State<AppState>, path: String, version: Option<String>, settings: Settings) -> CmdResult<()> {
+    write_settings(&state.project, path, version, settings)
+}
+
+fn write_settings(
+    project: &Mutex<Project>,
+    path: String,
+    version: Option<String>,
+    mut settings: Settings,
+) -> CmdResult<()> {
     // 최근 파일 경로는 내 PC에만 의미가 있고 남에게 줄 파일에 들어가면 안 된다
     settings.recent_files.clear();
     let text = serde_json::to_string_pretty(&settings).map_err(err)?;
-    write_chosen(path.into(), version, |tmp| Ok(std::fs::write(tmp, &text)?))
-        .map_err(|e| format!("설정 정보를 내보내지 못했습니다. {e:#}"))
+    write_document(project, path.into(), version, &text).map_err(|e| format!("설정 정보를 내보내지 못했습니다. {e:#}"))
 }
 
-/// 설정 파일을 읽어 지금 설정으로 쓴다. 없는 항목은 기본값.
+/// 가져와서 이미 쓰고 있는 설정
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedSettings {
+    settings: Settings,
+    /// 설정은 적용했지만 단축키를 등록하지 못한 까닭
+    hotkey_error: Option<String>,
+}
+
+/// 설정 파일을 읽어 지금 설정으로 쓴다. 없는 항목은 기본값. Err면 지금 설정을 바꾸지 않았다.
 #[tauri::command]
-fn import_settings(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<Settings> {
+fn import_settings(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<ImportedSettings> {
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let s = settings::from_json(&text).map_err(|e| format!("OpenCam 설정 파일이 아닙니다: {e}"))?;
-    set_settings(app, state, s.clone())?;
-    Ok(s)
+    let hotkey_error = set_settings(app, state.clone(), s)?;
+    // 소리 설정과 최근 파일 목록은 적용 과정에서 달라질 수 있다.
+    Ok(ImportedSettings { settings: get_settings(state), hotkey_error })
 }
 
 /// 동영상 구간 고르기용 장면 미리보기
@@ -2090,24 +2439,111 @@ async fn video_frame(path: String, at_ms: u64) -> CmdResult<tauri::ipc::Response
         .map_err(|e| format!("{e:#}"))
 }
 
-/// 불러온 프레임으로 편집을 새로 시작하고 편집 창을 띄운다.
-/// 빈 영상과 콜라주는 원본 파일이 없으므로 버릴 때 묻는다.
-fn start_editing(app: &AppHandle, loaded: import::Loaded, sources: Option<Vec<String>>) -> ProjectView {
-    let state = app.state::<AppState>();
-    let v = {
-        let mut p = state.project.lock();
-        p.set_undo_enabled(state.settings.lock().enable_undo);
-        p.load(loaded.frames);
-        if let Some(versions) = sources {
-            let revision = p.revision;
-            p.mark_saved(revision, versions);
-        } else {
-            p.dirty = true;
+/// 편집 창에서 버릴지 확인한 작업. 저장본을 지우면 프레임 판은 그대로여도 다시 보호해야 한다.
+#[derive(Clone, Copy, Deserialize)]
+struct OpenTarget {
+    revision: u64,
+    dirty: bool,
+}
+
+impl OpenTarget {
+    fn check(self, p: &Project) -> CmdResult<()> {
+        if self.revision != p.revision || (p.dirty && !self.dirty) {
+            return Err("편집 내용이 바뀌어 작업을 전환하지 않았습니다. 다시 시도해 주세요".into());
         }
-        view(&p, Some(vec![]), loaded.warning)
-    };
-    show_editor(app);
-    v
+        Ok(())
+    }
+}
+
+/// 녹화 시작·정지와 같은 순서로 잠근다. 확인과 프레임 교체 사이에 녹화나 편집이 끼어들 수 없다.
+fn with_idle_project<T>(state: &AppState, expected: OpenTarget, f: impl FnOnce(&mut Project) -> T) -> CmdResult<T> {
+    let recorder = state.recorder.lock();
+    let preparing = state.preparing.lock();
+    // 취소된 준비는 정리가 끝나기 전에도 녹화를 시작할 수 없으므로 열기를 허용한다.
+    if recorder.is_some() || *preparing == Preparation::Checking || state.finishing.load(Ordering::SeqCst) {
+        return Err("녹화가 끝난 뒤 다시 열어 주세요".into());
+    }
+    let mut p = state.project.lock();
+    if state.recovery_stop.load(Ordering::SeqCst) || state.append_busy.load(Ordering::SeqCst) {
+        return Err("진행 중인 작업이 끝난 뒤 다시 열어 주세요".into());
+    }
+    expected.check(&p)?;
+    Ok(f(&mut p))
+}
+
+/// 명령이 늦게 도착했을 때도 먼저 확인한다. 파일을 읽는 동안에는 잠그지 않는다.
+fn begin_open(state: &AppState, expected: OpenTarget, use_current: bool) -> CmdResult<Vec<frame::Frame>> {
+    with_idle_project(state, expected, |p| if use_current { p.frames.clone() } else { vec![] })
+}
+
+/// 불러온 원본들. 번호를 읽지 못한 파일은 조용히 빼지 않고 이름을 남긴다.
+/// 그 파일은 지우거나 덮어써도 현재 작업의 원본인지 알 수 없다.
+#[derive(Default)]
+struct Originals {
+    versions: Vec<String>,
+    unverified: Vec<String>,
+}
+
+impl Originals {
+    fn read(paths: &[String]) -> Self {
+        let mut out = Self::default();
+        for path in paths {
+            match export::media_version_at(Path::new(path)) {
+                Ok(version) => out.versions.push(version),
+                Err(_) => out.unverified.push(file_name(path)),
+            }
+        }
+        out
+    }
+
+    /// 확인하지 못한 원본이 있을 때의 안내
+    fn notice(&self) -> Option<String> {
+        let first = self.unverified.first()?;
+        let more = match self.unverified.len() - 1 {
+            0 => String::new(),
+            n => format!(" 외 {n}개"),
+        };
+        Some(format!(
+            "원본 파일을 확인하지 못했습니다 ({first}{more}). 원본이 지워지거나 바뀌어도 알 수 없어 저장하지 않은 작업으로 보호합니다"
+        ))
+    }
+}
+
+enum OpenKind {
+    Files(Originals),
+    New,
+    Edit,
+}
+
+/// 열기는 이미 보이는 편집 창에서만 요청한다. 늦은 결과로 창을 다시 띄우거나 녹화 틀을 숨기지 않는다.
+fn start_editing(
+    state: &AppState,
+    expected: OpenTarget,
+    frames: Vec<frame::Frame>,
+    warning: Option<String>,
+    kind: OpenKind,
+) -> CmdResult<ProjectView> {
+    with_idle_project(state, expected, |p| {
+        let mut messages: Vec<String> = warning.into_iter().collect();
+        match kind {
+            // 지금 영상을 넣은 콜라주는 한 번에 되돌릴 수 있게 한다.
+            OpenKind::Edit => p.replace(frames),
+            OpenKind::New | OpenKind::Files(_) => {
+                p.set_undo_enabled(state.settings.lock().enable_undo);
+                p.load(frames);
+                if let OpenKind::Files(originals) = kind {
+                    let notice = originals.notice();
+                    // 번호를 읽은 원본은 계속 추적하고, 하나라도 읽지 못했으면 전체를 저장할 때까지 보호한다.
+                    p.mark_saved(p.revision, originals.versions);
+                    p.dirty = notice.is_some();
+                    messages.extend(notice);
+                } else {
+                    p.dirty = true;
+                }
+            }
+        }
+        view(p, Some(vec![]), (!messages.is_empty()).then(|| messages.join("\n")))
+    })
 }
 
 // ---------- 작업 자동 저장·복구 ----------
@@ -2290,30 +2726,45 @@ fn recovery_discard(state: State<AppState>, id: String) -> CmdResult<()> {
     recovery::discard(&recovery::root(), &id).map_err(|e| format!("지우지 못했습니다: {e:#}"))
 }
 
-fn import_progress(app: &AppHandle) -> impl Fn(f32, &str) + Sync + use<> {
+fn import_progress(app: &AppHandle, revision: Option<u64>) -> impl Fn(f32, &str) + Sync + use<> {
+    #[derive(Clone, Serialize)]
+    struct ImportProgress {
+        revision: Option<u64>,
+        progress: f32,
+        message: String,
+    }
     let h = app.clone();
     move |progress, msg| {
-        let _ = h.emit("import-progress", ExportProgress { progress, message: msg.into() });
+        let _ = h.emit("import-progress", ImportProgress { revision, progress, message: msg.into() });
     }
 }
 
 /// GIF·WebP·APNG·이미지 여러 장 열기. 크기가 다르면 첫 그림에 맞춘다.
 #[tauri::command]
-async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: import::Fit) -> CmdResult<ProjectView> {
+async fn import_files(
+    app: AppHandle,
+    expected: OpenTarget,
+    paths: Vec<String>,
+    still_ms: u32,
+    fit: import::Fit,
+) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    begin_open(&state, expected, false)?;
     let only_path = (paths.len() == 1).then(|| paths[0].clone());
     let max = memory_limit(&app);
-    let progress = import_progress(&app);
-    let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
-        let versions = paths.iter().filter_map(|path| export::media_version_at(Path::new(path)).ok()).collect();
-        import::load_files(&paths, still_ms, fit, max, &progress).map(|loaded| (loaded, versions))
+    let progress = import_progress(&app, Some(expected.revision));
+    let (loaded, originals) = tauri::async_runtime::spawn_blocking(move || {
+        let originals = Originals::read(&paths);
+        import::load_files(&paths, still_ms, fit, max, &progress).map(|loaded| (loaded, originals))
     })
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
+    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(originals))?;
     if let Some(p) = only_path {
         record_recent(&app, Path::new(&p));
     }
-    Ok(start_editing(&app, loaded, Some(versions)))
+    Ok(v)
 }
 
 /// 동영상의 구간을 프레임으로 불러온다
@@ -2321,6 +2772,7 @@ async fn import_files(app: AppHandle, paths: Vec<String>, still_ms: u32, fit: im
 #[allow(clippy::too_many_arguments)]
 async fn import_video(
     app: AppHandle,
+    expected: OpenTarget,
     path: String,
     start_ms: u64,
     end_ms: u64,
@@ -2328,18 +2780,22 @@ async fn import_video(
     width: u32,
     height: u32,
 ) -> CmdResult<ProjectView> {
+    let state = app.state::<AppState>();
+    begin_open(&state, expected, false)?;
     let recent_path = path.clone();
     let max = memory_limit(&app);
-    let progress = import_progress(&app);
-    let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
-        let versions = export::media_version_at(Path::new(&path)).into_iter().collect();
-        import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress).map(|loaded| (loaded, versions))
+    let progress = import_progress(&app, Some(expected.revision));
+    let (loaded, originals) = tauri::async_runtime::spawn_blocking(move || {
+        let originals = Originals::read(std::slice::from_ref(&path));
+        import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress)
+            .map(|loaded| (loaded, originals))
     })
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
+    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(originals))?;
     record_recent(&app, Path::new(&recent_path));
-    Ok(start_editing(&app, loaded, Some(versions)))
+    Ok(v)
 }
 
 /// 붙이지 못하고 건너뛴 파일
@@ -2441,7 +2897,7 @@ async fn append_files(app: AppHandle, paths: Vec<String>) -> CmdResult<AppendRes
     let fps = app.state::<AppState>().settings.lock().fps as f32;
     // 편집 메모리 한도에서 이미 쓰는 만큼을 뺀 만큼만 더 불러온다 (대략)
     let max = memory_limit(&app).saturating_sub(used);
-    let progress = import_progress(&app);
+    let progress = import_progress(&app, None);
     let (frames, skipped, warning, memory_limited) = tauri::async_runtime::spawn_blocking(move || {
         let n = paths.len().max(1);
         let mut memory_limited = false;
@@ -2464,7 +2920,7 @@ async fn append_files(app: AppHandle, paths: Vec<String>) -> CmdResult<AppendRes
         Some(p.append(frames).ok_or("편집 중인 프레임의 크기가 바뀌어 붙이지 못했습니다")?)
     };
     if selection.is_some() && skipped.is_empty() && warning.is_none() && !memory_limited {
-        import_progress(&app)(1.0, "파일 붙이기 완료");
+        import_progress(&app, None)(1.0, "파일 붙이기 완료");
     }
     Ok(AppendResult { view: view(&p, selection, warning), skipped })
 }
@@ -2608,6 +3064,11 @@ async fn apply_overlay(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdR
     .map_err(err)?
 }
 
+/// 영역 선택 중에는 녹화 틀이 숨으므로 선택 창을 먼저 찾는다. 보이는 창이 없으면 편집 창을 띄운다.
+fn instance_target<W>(get: impl Fn(&'static str) -> Option<W>, visible: impl Fn(&W) -> bool) -> Option<W> {
+    ["selector", "recorder", "main"].into_iter().find_map(|label| get(label).filter(&visible)).or_else(|| get("main"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     opencam_media::run_if_worker();
@@ -2622,16 +3083,10 @@ pub fn run() {
         legacy_notices::after_install();
         return;
     }
-    let settings = settings::load();
-    let mut project = Project::default();
-    project.undo_enabled = settings.enable_undo;
     tauri::Builder::default()
         // 이미 켜져 있으면 새로 띄우지 않고 지금 보이는 창을 앞으로 가져온다 (가장 먼저 등록해야 한다)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let target = app
-                .get_webview_window("recorder")
-                .filter(|r| r.is_visible().unwrap_or(false))
-                .or_else(|| app.get_webview_window("main"));
+            let target = instance_target(|label| app.get_webview_window(label), |w| w.is_visible().unwrap_or(false));
             if let Some(w) = target {
                 let _ = w.show();
                 let _ = w.unminimize();
@@ -2649,22 +3104,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .manage(AppState {
-            project: Mutex::new(project),
-            append_busy: AtomicBool::new(false),
-            settings: Mutex::new(settings),
-            recorder: Mutex::new(None),
-            finishing: AtomicBool::new(false),
-            preparing: Mutex::default(),
-            hole: Mutex::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
-            full_capture: Mutex::new(None),
-            hotkeys: Mutex::new((None, None)),
-            ctrl_prtsc_hotkey: Mutex::new(None),
-            startup_notice: Mutex::new(None),
-            snapshot_hotkey: Mutex::new(false),
-            recovery_io: Mutex::new(false),
-            recovery_stop: std::sync::atomic::AtomicBool::new(false),
-        })
+        .manage(AppState::new(settings::load()))
         .register_asynchronous_uri_scheme_protocol("frame", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
             let path = req.uri().path().to_string();
@@ -2691,6 +3131,8 @@ pub fn run() {
             let on_top = h.state::<AppState>().settings.lock().always_on_top;
             if let Ok(r) = recorder_window(&h) {
                 let _ = r.set_always_on_top(on_top);
+                // 끄지 못해도 움직임이 잠깐 찍힐 뿐 녹화는 된다.
+                let _ = disable_transitions(&r);
             }
             let root = recovery::root();
             let notice = match recovery::adopt_leftover(&root) {
@@ -2713,8 +3155,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             let app = window.app_handle();
             match (window.label(), event) {
-                // 녹화 중에 틀을 옮기면 녹화 영역도 따라간다
-                ("recorder", tauri::WindowEvent::Moved(_)) => {
+                // 녹화 중에 틀을 옮기면 녹화 영역도 따라간다. 최소화하면 창이 화면 밖(-32000)으로 옮겨지므로 있던 자리를 계속 녹화한다.
+                ("recorder", tauri::WindowEvent::Moved(_)) if !window.is_minimized().unwrap_or(false) => {
                     let state = app.state::<AppState>();
                     if let Some(r) = state.recorder.lock().as_ref()
                         && let Ok(rect) = capture_rect(app)
@@ -2727,7 +3169,7 @@ pub fn run() {
                     api.prevent_close();
                     let state = app.state::<AppState>();
                     if state.recorder.lock().is_none() && !state.finishing.load(Ordering::SeqCst) {
-                        state.preparing.lock().cancel();
+                        state.cancel_start();
                         let _ = window.emit("rec-cancel-countdown", ());
                         show_editor(app);
                     }
@@ -2761,6 +3203,7 @@ pub fn run() {
             capture_window_bounds,
             begin_area_selection,
             finish_area_selection,
+            rec_start_epoch,
             rec_start,
             rec_stop,
             rec_pause,
@@ -2773,7 +3216,10 @@ pub fn run() {
             get_settings,
             auto_edit_memory_mb,
             set_settings,
+            update_settings,
             project_view,
+            project_dirty,
+            undo_enabled,
             edit,
             trim_bounds,
             default_save_path,
@@ -2824,6 +3270,514 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    fn open_frames(v: u8) -> Vec<frame::Frame> {
+        vec![frame::Frame::from_rgba(1, 1, &[v, 0, 0, 255], 100)]
+    }
+
+    fn open_target(state: &AppState) -> OpenTarget {
+        let p = state.project.lock();
+        OpenTarget { revision: p.revision, dirty: p.dirty }
+    }
+
+    /// 번호를 모두 읽은 원본
+    fn opened_files(versions: &[&str]) -> OpenKind {
+        OpenKind::Files(Originals { versions: versions.iter().map(|v| v.to_string()).collect(), unverified: vec![] })
+    }
+
+    #[test]
+    fn quit_requires_the_same_project_and_discard_decision() {
+        let state = AppState::new(Settings::default());
+        let empty = open_target(&state);
+        state.project.lock().load(open_frames(1));
+        let clean = open_target(&state);
+        state.project.lock().dirty = true;
+        for stale in [empty, clean] {
+            assert!(prepare_quit(&state, stale).is_err());
+            assert!(!state.recovery_stop.load(Ordering::SeqCst));
+            assert_eq!(state.project.lock().frames_for_autosave().len(), 1);
+        }
+        prepare_quit(&state, open_target(&state)).unwrap();
+        assert!(state.recovery_stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn export_rejects_matching_indices_after_switching_projects() {
+        let mut p = Project::default();
+        p.load(open_frames(1));
+        let before = p.revision;
+        p.load(open_frames(2));
+        for indices in [&[0][..], &[0, 0]] {
+            assert!(frames_for_export(&p, before, indices).is_err());
+            assert_eq!(frames_for_export(&p, p.revision, indices).unwrap()[0].rgba()[0], 2);
+        }
+        assert!(frames_for_export(&p, p.revision, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn imported_settings_preserve_recent_files_and_only_commit_after_saving() {
+        let current = Mutex::new(Settings { recent_files: vec!["최근.gif".into()], ..Settings::default() });
+        let imported = settings::from_json(
+            r#"{"fps":24,"recentFiles":["옛 파일.gif"],"recDirectSave":false,"recDirectSaveAudio":true}"#,
+        )
+        .unwrap();
+        let old_fps = current.lock().fps;
+        assert!(commit_settings(&current, imported.clone(), |_| anyhow::bail!("저장 실패")).is_err());
+        assert_eq!(current.lock().fps, old_fps);
+        commit_settings(&current, imported, |saved| {
+            assert_eq!(saved.recent_files, ["최근.gif"]);
+            assert!(!saved.rec_direct_save_audio);
+            Ok(())
+        })
+        .unwrap();
+        let actual = current.lock();
+        assert_eq!(actual.fps, 24);
+        assert_eq!(actual.recent_files, ["최근.gif"]);
+        assert!(!actual.rec_direct_save_audio);
+    }
+
+    #[test]
+    fn imported_settings_report_the_hotkey_problem_beside_the_applied_values() {
+        let result = ImportedSettings {
+            settings: Settings { fps: 24, ..Settings::default() },
+            hotkey_error: Some("단축키를 등록하지 못했습니다".into()),
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["settings"]["fps"], 24);
+        assert_eq!(json["hotkeyError"], "단축키를 등록하지 못했습니다");
+        let json = serde_json::to_value(ImportedSettings { hotkey_error: None, ..result }).unwrap();
+        assert!(json["hotkeyError"].is_null());
+    }
+
+    #[test]
+    fn recorder_changes_only_its_own_fields_on_the_latest_settings() {
+        let patch = |json: &str| serde_json::from_str::<SettingsPatch>(json).unwrap();
+        let current = Mutex::new(Settings {
+            fps: 30,
+            rec_direct_save: true,
+            rec_direct_save_audio: true,
+            recent_files: vec!["최근.gif".into()],
+            ..Settings::default()
+        });
+        // 설정 창이 소리를 끈 뒤, 이를 아직 모르는 녹화 창이 커서와 FPS를 바꾼다.
+        current.lock().rec_direct_save_audio = false;
+        for change in [r#"{"captureCursor":true}"#, r#"{"fps":24,"recentFiles":[]}"#] {
+            change_settings(&current, |now| merge_settings(now, patch(change)), |_| Ok(())).unwrap();
+        }
+        let expected = Settings {
+            fps: 24,
+            capture_cursor: true,
+            rec_direct_save: true,
+            recent_files: vec!["최근.gif".into()],
+            ..Settings::default()
+        };
+        let json = |s: &Settings| serde_json::to_value(s).unwrap();
+        assert_eq!(json(&current.lock()), json(&expected));
+        assert!(check_recording_audio(&current.lock(), true).is_err());
+
+        // 이름·값이 틀리거나 파일에 쓰지 못하면 아무것도 바꾸지 않는다.
+        for bad in [r#"{"captureCursor":false,"없는설정":1}"#, r#"{"captureCursor":false,"fps":"빠르게"}"#] {
+            let result = change_settings(&current, |now| merge_settings(now, patch(bad)), |_| unreachable!());
+            assert!(result.is_err());
+        }
+        let failed = change_settings(
+            &current,
+            |now| merge_settings(now, patch(r#"{"recDirectSaveAudio":true}"#)),
+            |_| anyhow::bail!("저장 실패"),
+        );
+        assert!(failed.is_err());
+        assert_eq!(json(&current.lock()), json(&expected));
+
+        // MP4 저장을 끄면 소리도 꺼지고, 다시 MP4만 켜도 소리는 돌아오지 않는다.
+        for change in [r#"{"recDirectSaveAudio":true}"#, r#"{"recDirectSave":false}"#, r#"{"recDirectSave":true}"#] {
+            change_settings(&current, |now| merge_settings(now, patch(change)), |_| Ok(())).unwrap();
+        }
+        let actual = current.lock();
+        assert!(actual.rec_direct_save && !actual.rec_direct_save_audio);
+    }
+
+    #[test]
+    fn recording_audio_must_match_the_display_even_after_import() {
+        let mut s = settings::from_json(r#"{"recDirectSave":false,"recDirectSaveAudio":true}"#).unwrap();
+        assert!(!s.rec_direct_save_audio);
+        s.rec_direct_save = true;
+        assert!(check_recording_audio(&s, false).is_ok());
+        assert!(check_recording_audio(&s, true).is_err());
+        s.rec_direct_save_audio = true;
+        assert!(check_recording_audio(&s, false).is_err());
+        assert!(check_recording_audio(&s, true).is_ok());
+    }
+
+    #[test]
+    fn unreadable_saved_id_protects_the_exported_revision_only() {
+        for changed in [true, false] {
+            let project = Mutex::new(Project::default());
+            project.lock().load(open_frames(1));
+            let result = write_protected(&project, &export::Overwrites::new(), || {
+                if changed {
+                    project.lock().load(open_frames(2));
+                }
+                Err::<(), _>(anyhow::anyhow!("파일 번호 읽기 실패").context(export::UnverifiedMove("저장.png".into())))
+            });
+            assert!(result.is_err());
+            assert_eq!(project.lock().dirty, !changed);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unverified_document_keeps_the_project_state_but_an_unverified_image_protects_it() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("opencam_unverified_document_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (n, kind) in ["설정", "안내 문서", "그림"].into_iter().enumerate() {
+            for existing in [true, false] {
+                let state = AppState::new(Settings::default());
+                let work = dir.join(format!("작업_{n}_{existing}.png"));
+                fs::write(&work, b"work").unwrap();
+                {
+                    let mut p = state.project.lock();
+                    p.load(open_frames(1));
+                    let revision = p.revision;
+                    p.mark_saved(revision, [export::media_version_at(&work).unwrap()]);
+                }
+                let shown = open_target(&state);
+                let folder = dir.join(format!("{n}_{existing}"));
+                fs::create_dir(&folder).unwrap();
+                let path = folder.join("파일.png");
+                if existing {
+                    fs::write(&path, b"old").unwrap();
+                }
+                let version = export::file_version(&path).unwrap();
+                let name = path.to_string_lossy().into_owned();
+                // 실제 저장 경로를 그대로 쓰고, 옮긴 파일의 번호를 읽는 단계만 실패시킨다.
+                export::FAIL_AFTER_MOVE.set(true);
+                let error = match kind {
+                    "설정" => write_settings(&state.project, name, version, Settings::default()).unwrap_err(),
+                    "안내 문서" => write_readme(&state.project, Some(path.clone())).unwrap_err(),
+                    _ => write_chosen(&state.project, path.clone(), version, |tmp| write_image(tmp, 1, 1, &[1, 2, 3, 255], 90))
+                        .map_err(|e| format!("{e:#}"))
+                        .unwrap_err(),
+                };
+                export::FAIL_AFTER_MOVE.set(false);
+                assert!(error.contains("확인할 수 없습니다"), "{error}");
+                let backup = fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir());
+                assert_eq!(backup.is_some(), existing, "{kind}");
+                if let Some(backup) = backup {
+                    assert!(error.contains(backup.to_str().unwrap()), "{error}");
+                    assert_eq!(fs::read(backup.join("파일.png")).unwrap(), b"old");
+                }
+                // 화면은 저장된 상태로 알고 있다. 문서 때문에 새 녹화와 종료가 막히면 안 된다.
+                let image = kind == "그림";
+                assert_eq!(state.project.lock().dirty, image, "{kind}");
+                assert_eq!(switch_to_recorder(&state, shown, || Err("창 표시 중단".into()), || {}).unwrap_err() == "창 표시 중단", !image);
+                assert_eq!(prepare_quit(&state, shown).is_ok(), !image, "{kind}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn permanent_clear_needs_consent_only_when_undo_is_really_off() {
+        let op = |json: &str| serde_json::from_str::<EditOp>(json).unwrap();
+        let mut p = Project::default();
+        p.load([open_frames(1), open_frames(2)].concat());
+        for name in ["delete", "cut"] {
+            let all = op(&format!(r#"{{"op":"{name}","sel":[0,1]}}"#));
+            let one = op(&format!(r#"{{"op":"{name}","sel":[1]}}"#));
+            let agreed = op(&format!(r#"{{"op":"{name}","sel":[0,1],"permanent":true}}"#));
+            p.set_undo_enabled(false);
+            assert!(check_edit(&p, &all).is_err());
+            assert!(check_edit(&p, &one).is_ok() && check_edit(&p, &agreed).is_ok());
+            p.set_undo_enabled(true);
+            assert!(check_edit(&p, &all).is_ok());
+        }
+    }
+
+    #[test]
+    fn view_reports_history_that_would_clear_the_timeline() {
+        let mut p = Project::default();
+        p.set_undo_enabled(true);
+        p.load(open_frames(1));
+        p.cut(&[0]);
+        p.set_undo_enabled(false);
+        let shown = view(&p, None, None);
+        assert!(shown.can_undo && !shown.undo_clears && !shown.can_redo && !shown.redo_clears);
+        assert!(p.undo());
+        let shown = view(&p, None, None);
+        assert!(!shown.can_undo && shown.can_redo && shown.redo_clears);
+        assert!(p.redo() && p.paste(0));
+        let shown = view(&p, None, None);
+        assert!(shown.can_undo && shown.undo_clears && !shown.can_redo);
+    }
+
+    #[test]
+    fn unverified_rename_protects_only_the_current_save() {
+        let mut p = Project::default();
+        p.mark_saved(p.revision, ["old".into()]);
+        assert!(track_renamed_file(&mut p, "other", None).is_err());
+        assert!(!p.dirty);
+        assert!(track_renamed_file(&mut p, "old", None).is_err());
+        assert!(p.dirty);
+    }
+
+    #[test]
+    fn cancelled_recycle_keeps_original_state_only_for_unchanged_files() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("opencam_cancel_recycle_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let files = ["1.png", "2.png"].map(|name| dir.join(name));
+        let versions = files.each_ref().map(|path| {
+            fs::write(path, b"original").unwrap();
+            export::media_version_at(path).unwrap()
+        });
+        let project = Mutex::new(Project::default());
+        project.lock().mark_saved(0, versions.clone());
+        let cancel = || {
+            delete_project_file(&project, files[1].to_str().unwrap(), &versions[1], true, |_| recycle_result(0, true))
+        };
+        assert_eq!(cancel(), Err(String::new()));
+        assert!(!project.lock().dirty);
+        delete_project_file(&project, files[0].to_str().unwrap(), &versions[0], false, |_| unreachable!()).unwrap();
+        assert_eq!(cancel(), Err(String::new()));
+        assert!(project.lock().dirty);
+        project.lock().mark_saved(0, versions.clone());
+        let changed = delete_project_file(&project, files[1].to_str().unwrap(), &versions[1], true, |path| {
+            fs::rename(path, dir.join("moved.png")).unwrap();
+            fs::write(path, b"changed").unwrap();
+            recycle_result(0, true)
+        });
+        assert_eq!(changed, Err(String::new()));
+        assert!(project.lock().dirty);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn switch_second_launch_only_focuses_a_visible_window() {
+        let target = |shown: &[&str]| instance_target(Some, |label| shown.contains(label));
+        assert_eq!(target(&["selector"]), Some("selector"));
+        assert_eq!(target(&["selector", "recorder"]), Some("selector"));
+        assert_eq!(target(&["recorder"]), Some("recorder"));
+        assert_eq!(target(&["main"]), Some("main"));
+        // 창을 띄우지 못해 모두 숨었어도 다시 실행하면 편집 창으로 돌아올 수 있다.
+        assert_eq!(target(&[]), Some("main"));
+    }
+
+    #[test]
+    fn closing_recorder_invalidates_waiting_and_in_flight_starts() {
+        let state = AppState::new(Settings::default());
+        let first = state.start_epoch.load(Ordering::SeqCst);
+        state.cancel_start();
+        assert!(state.begin_start(first).unwrap().is_none());
+        let second = state.start_epoch.load(Ordering::SeqCst);
+        let permit = state.begin_start(second).unwrap().unwrap();
+        state.cancel_start();
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        // 창을 닫았다 다시 열어 새로 누른 시작은 까닭을 알리고, 취소된 옛 요청은 조용히 끝낸다.
+        let third = state.start_epoch.load(Ordering::SeqCst);
+        assert_eq!(state.begin_start(third).err().as_deref(), Some(START_CLEANUP));
+        assert!(state.begin_start(second).unwrap().is_none());
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        drop(permit);
+        assert!(state.begin_start(second).unwrap().is_none());
+        assert!(state.begin_start(third).unwrap().is_some());
+    }
+
+    #[test]
+    fn record_key_cancels_once_and_never_requests_a_start_during_cleanup() {
+        let state = AppState::new(Settings::default());
+        assert!(state.press_record_key() == Preparation::Idle);
+        assert!(*state.preparing.lock() == Preparation::Idle);
+        let permit = state.begin_start(0).unwrap().unwrap();
+        assert!(state.press_record_key() == Preparation::Checking);
+        for _ in 0..2 {
+            assert!(state.press_record_key() == Preparation::Cancelled);
+            assert!(*state.preparing.lock() == Preparation::Cancelled);
+        }
+        drop(permit);
+        assert!(state.press_record_key() == Preparation::Idle);
+        assert!(state.begin_start(0).unwrap().is_some());
+    }
+
+    #[test]
+    fn switch_open_after_cancelling_preparation_does_not_wait_for_cleanup() {
+        let state = AppState::new(Settings::default());
+        let target = open_target(&state);
+        let _permit = StartPermit::acquire(&state.preparing).unwrap();
+        assert!(*state.preparing.lock() == Preparation::Checking);
+        assert!(begin_open(&state, target, false).is_err());
+        assert!(start_editing(&state, target, open_frames(1), None, OpenKind::New).is_err());
+        assert!(state.preparing.lock().cancel());
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        begin_open(&state, target, false).unwrap();
+        let opened = start_editing(&state, target, open_frames(2), None, OpenKind::New).unwrap();
+        assert!(opened.dirty);
+        assert_eq!(state.project.lock().frames[0].rgba()[0], 2);
+        assert!(*state.preparing.lock() == Preparation::Cancelled);
+        assert!(StartPermit::acquire(&state.preparing).is_none());
+    }
+
+    #[test]
+    fn switch_to_recorder_rechecks_edits_after_showing_the_window() {
+        let state = AppState::new(Settings::default());
+        state.project.lock().load(open_frames(1));
+        let expected = open_target(&state);
+        let mut hidden = false;
+        let result = switch_to_recorder(&state, expected, || {
+            // 창을 띄우는 동안 다른 편집이 먼저 끝난다.
+            state.project.try_lock().unwrap().set_delay(&[0], 250);
+            Ok(())
+        }, || hidden = true);
+        assert!(result.is_err() && hidden);
+        assert!(!state.recovery_stop.load(Ordering::SeqCst));
+        let p = state.project.lock();
+        assert!(p.dirty && p.can_undo());
+        assert_eq!(p.frames_for_autosave()[0].delay_ms, 250);
+    }
+
+    #[test]
+    fn late_open_cannot_replace_recording_undo_or_autosave() {
+        let state = AppState::new(Settings::default());
+        let before = open_target(&state);
+        let (reading, wait) = std::sync::mpsc::channel();
+        let (finish, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let s = &state;
+            let job = scope.spawn(move || {
+                begin_open(s, before, false).unwrap();
+                reading.send(()).unwrap();
+                resume.recv().unwrap();
+                start_editing(s, before, open_frames(1), None, opened_files(&["old"]))
+            });
+            wait.recv().unwrap();
+            {
+                let mut p = state.project.lock();
+                p.load(vec![]); // 녹화 틀로 복귀
+                p.load(open_frames(2));
+                let revision = p.revision;
+                p.mark_saved(revision, ["new".into()]);
+                p.set_delay(&[0], 200);
+            }
+            let now = open_target(&state);
+            finish.send(()).unwrap();
+            assert!(job.join().unwrap().is_err());
+            assert!(begin_open(&state, before, false).is_err());
+            let mut p = state.project.lock();
+            assert_eq!(p.revision, now.revision);
+            assert!(p.dirty && p.is_saved_file("new") && !p.is_saved_file("old"));
+            assert_eq!(p.frames_for_autosave()[0].rgba()[0], 2);
+            assert_eq!(p.frames_for_autosave()[0].delay_ms, 200);
+            assert!(p.undo());
+            assert_eq!(p.frames[0].delay_ms, 100);
+        });
+    }
+
+    #[test]
+    fn open_rechecks_recording_and_recovery_before_commit() {
+        let state = AppState::new(Settings::default());
+        let before = open_target(&state);
+        begin_open(&state, before, false).unwrap();
+        let blocked = || {
+            assert!(begin_open(&state, before, false).is_err());
+            assert!(start_editing(&state, before, open_frames(1), None, OpenKind::New).is_err());
+            assert!(state.project.lock().frames.is_empty());
+        };
+        let preparing = StartPermit::acquire(&state.preparing).unwrap();
+        blocked();
+        drop(preparing);
+        // 4×4 합성 화면만 쓰고 장치와 파일은 열지 않는다.
+        *state.recorder.lock() = Some(recorder::tests::start_static(true, None, Some(180)));
+        blocked();
+        let rec = state.recorder.lock().take().unwrap();
+        rec.stop();
+        for flag in [&state.finishing, &state.recovery_stop, &state.append_busy] {
+            flag.store(true, Ordering::SeqCst);
+            blocked();
+            flag.store(false, Ordering::SeqCst);
+        }
+        accept_recovery(&mut state.project.lock(), before.revision, open_frames(3), true).unwrap();
+        assert!(start_editing(&state, before, open_frames(1), None, OpenKind::New).is_err());
+        let p = state.project.lock();
+        assert!(p.dirty && p.frames_for_autosave().is_empty());
+        assert_eq!(p.frames[0].rgba()[0], 3);
+    }
+
+    #[test]
+    fn open_respects_saved_file_protection_and_collage_undo() {
+        let state = AppState::new(Settings::default());
+        let first = open_target(&state);
+        let opened = start_editing(&state, first, open_frames(1), None, opened_files(&["a"])).unwrap();
+        assert!(!opened.dirty && !opened.can_undo);
+        let saved = open_target(&state);
+        assert_eq!(begin_open(&state, saved, true).unwrap()[0].rgba()[0], 1);
+        state.project.lock().deleting_file("a");
+        assert!(start_editing(&state, saved, open_frames(2), None, OpenKind::Edit).is_err());
+        let target = open_target(&state);
+        let collage = start_editing(&state, target, open_frames(2), None, OpenKind::Edit).unwrap();
+        assert!(collage.dirty && collage.can_undo);
+        assert!(start_editing(&state, target, open_frames(3), None, OpenKind::New).is_err());
+        assert_eq!(state.project.lock().frames[0].rgba()[0], 2);
+        assert!(state.project.lock().undo());
+        assert_eq!(state.project.lock().frames[0].rgba()[0], 1);
+        let blank = start_editing(&state, open_target(&state), open_frames(4), None, OpenKind::New).unwrap();
+        assert!(blank.dirty && !blank.can_undo && !blank.can_redo);
+    }
+
+    #[test]
+    fn unverified_originals_protect_the_opened_work_until_a_full_save() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("opencam_unverified_original_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        // 만들지 않은 파일은 번호를 읽을 수 없다. 프레임은 정상으로 읽힌 것으로 한다.
+        let cases: [(&[&str], &[&str]); 6] = [
+            (&["그림.webp"], &["그림.webp"]),
+            (&["1.png", "2.png", "3.png"], &["2.png"]),
+            (&["1.png", "2.png", "3.png"], &["1.png", "2.png", "3.png"]),
+            (&["영상.mp4"], &["영상.mp4"]),
+            (&["1.png", "2.png"], &[]),
+            (&["영상.mp4"], &[]),
+        ];
+        for (names, missing) in cases {
+            let paths: Vec<_> = names.iter().map(|n| path(n)).collect();
+            for name in names.iter().filter(|n| !missing.contains(n)) {
+                fs::write(dir.join(name), name.as_bytes()).unwrap();
+            }
+            for warning in [None, Some("앞쪽만 불러왔습니다".to_string())] {
+                let state = AppState::new(Settings::default());
+                let originals = Originals::read(&paths);
+                assert_eq!(originals.unverified, missing);
+                let kind = OpenKind::Files(originals);
+                let opened = start_editing(&state, open_target(&state), open_frames(1), warning.clone(), kind).unwrap();
+                assert_eq!(opened.dirty, !missing.is_empty());
+                let message = opened.message.unwrap_or_default();
+                assert!(message.starts_with(warning.as_deref().unwrap_or_default()));
+                match missing {
+                    [] => assert_eq!(message, warning.unwrap_or_default()),
+                    [first, ..] => assert!(message.contains(first) && message.contains("보호합니다"), "{message}"),
+                }
+                assert_eq!(message.contains("외 2개"), missing.len() == 3);
+
+                // 화면이 저장된 작업으로 잘못 알고 있어도 버리지 못한다.
+                let clean = OpenTarget { revision: opened.revision, dirty: false };
+                assert_eq!(begin_open(&state, clean, false).is_ok(), missing.is_empty());
+                // 번호를 읽은 다른 원본은 그대로 찾고, 지우면 보호한다.
+                for name in names.iter().filter(|n| !missing.contains(n)) {
+                    let version = export::media_version_at(&dir.join(name)).unwrap();
+                    assert!(state.project.lock().is_saved_file(&version));
+                    state.project.lock().deleting_file(&version);
+                    assert!(state.project.lock().dirty);
+                }
+                // 전체를 저장하면 풀린다.
+                state.project.lock().mark_saved(opened.revision, ["saved".into()]);
+                begin_open(&state, clean, false).unwrap();
+            }
+            for name in names.iter().filter(|n| !missing.contains(n)) {
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn afterimage_preview_matches_the_selected_frames_and_filter_order() {
         let trail = Filter::Afterimage { strength: 50.0 };
@@ -2853,9 +3807,10 @@ mod tests {
     fn embedded_readme_matches_distribution_and_saved_copy() {
         let bundled = include_str!("../target/distribution/README.txt");
         assert_eq!(readme_text().unwrap().as_bytes(), bundled.as_bytes());
-        assert!(!write_readme(None).unwrap());
+        let project = Mutex::default();
+        assert!(!write_readme(&project, None).unwrap());
         let path = std::env::temp_dir().join(format!("OpenCam 안내 {}.txt", std::process::id()));
-        assert!(write_readme(Some(path.clone())).unwrap());
+        assert!(write_readme(&project, Some(path.clone())).unwrap());
         let saved = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(saved, bundled.as_bytes());
@@ -3291,9 +4246,10 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         let before = export::file_version(&path).unwrap();
         std::fs::write(&path, b"other change").unwrap();
-        assert!(export_settings(path.to_string_lossy().into_owned(), before, s.clone()).is_err());
+        let project = Mutex::default();
+        assert!(write_settings(&project, path.to_string_lossy().into_owned(), before, s.clone()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"other change");
-        export_settings(path.to_string_lossy().into_owned(), export::file_version(&path).unwrap(), s).unwrap();
+        write_settings(&project, path.to_string_lossy().into_owned(), export::file_version(&path).unwrap(), s).unwrap();
         let back: Settings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(back.fps, 23);
@@ -3305,7 +4261,7 @@ mod tests {
     fn rename_keeps_extension_and_refuses_bad_names() {
         let rename_file = |path: String, name: String| {
             let version = export::media_version_at(Path::new(&path)).unwrap();
-            super::rename_file(path, name, version)
+            rename_project_file(&Mutex::default(), path, name, version)
         };
         let dir = std::env::temp_dir().join(format!("opencam_rename_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3343,5 +4299,20 @@ mod tests {
         // 없는 폴더는 빈 목록
         assert!(read_media_files(dir.join("없음").to_string_lossy().into_owned()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recycling_warns_before_permanent_deletion_and_cancel_is_not_a_failure() {
+        use windows::Win32::UI::Shell::FOF_WANTNUKEWARNING;
+        // 실제 경고 창은 자동 검사에서 띄우지 않는다. 확인한 답은 취소 0x4C7·중단, 잠긴 파일 0x20이다.
+        assert_ne!(RECYCLE_FLAGS & FOF_WANTNUKEWARNING.0 as u16, 0);
+        assert_eq!(recycle_result(0, false), Ok(()));
+        for code in [0, 0x4C7, 0x75] {
+            assert_eq!(recycle_result(code, true), Err(String::new()));
+        }
+        for (code, aborted) in [(0x20, false), (0x20, true), (0x4C7, false)] {
+            assert!(recycle_result(code, aborted).unwrap_err().contains("옮기지 못했습니다"));
+        }
     }
 }

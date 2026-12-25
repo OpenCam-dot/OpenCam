@@ -43,7 +43,7 @@ pub fn delete(path: &Path, version: &str, to_bin: bool, recycle: impl FnOnce(&st
     .map_err(err)
 }
 
-pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<()> {
+pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<Option<String>> {
     let file = checked(old, version, false)?;
     // 새 이름 뒤까지 들어갈 정렬된 공간을 마련한다. 기존 파일을 교체하는 옵션은 켜지 않는다.
     let name: Vec<u16> = new.as_os_str().encode_wide().collect();
@@ -56,14 +56,65 @@ pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<()> {
         std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
         SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size as u32)
     }
-    .map_err(|e| if new.exists() { "같은 이름의 파일이 이미 있습니다".into() } else { err(e) })
+    .map_err(|e| if new.exists() { "같은 이름의 파일이 이미 있습니다".into() } else { err(e) })?;
+    // 긴 이름으로 바꿨을 때 파일 번호도 달라질 수 있다. 확인한 파일을 계속 사용한다.
+    Ok(export::media_version(&file).ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{read_media_files, rename_file};
+    use crate::{Mutex, read_media_files, rename_project_file};
     use std::fs;
+
+    #[test]
+    fn saved_file_key_keeps_the_drive_and_falls_back_to_the_full_version() {
+        let mut p = crate::project::Project::default();
+        p.mark_saved(0, ["1-2-3|123:Some(456)".into(), "123:None:Some(456)".into()]);
+        assert!(p.is_saved_file("1-2-3|1000:Some(456)"));
+        assert!(!p.is_saved_file("2-2-3|123:Some(456)"));
+        assert!(!p.is_saved_file("1-3-3|123:Some(456)"));
+        assert!(!p.is_saved_file("1-2-4|123:Some(456)"));
+        assert!(p.is_saved_file("123:None:Some(456)"));
+        assert!(!p.is_saved_file("123:None:Some(457)"));
+        assert!(!p.is_saved_file(""));
+        p.renamed_file("1-2-3|123:Some(456)", "1-2-4|123:Some(456)");
+        assert!(!p.is_saved_file("1-2-3|123:Some(456)"));
+        assert!(p.is_saved_file("1-2-4|123:Some(456)"));
+        assert!(!p.dirty);
+    }
+
+    #[test]
+    fn saved_file_is_protected_after_a_timestamp_change_but_a_stale_list_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("opencam_수정시각_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("작업.png");
+        let other = dir.join("다른 작업.png");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&other, b"original").unwrap();
+        let mut p = crate::project::Project::default();
+        p.mark_saved(p.revision, [export::media_version_at(&path).unwrap()]);
+        let later = fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        let touch = |file: &Path| File::options().write(true).open(file).unwrap().set_modified(later).unwrap();
+        touch(&other);
+        let unrelated = export::media_version_at(&other).unwrap();
+        p.deleting_file(&unrelated);
+        delete(&other, &unrelated, false, |_| unreachable!()).unwrap();
+        assert!(!p.dirty);
+
+        let listed = || read_media_files(dir.to_string_lossy().into()).unwrap().pop().unwrap().version.unwrap();
+        let old = listed();
+        touch(&path);
+        assert!(delete(&path, &old, false, |_| unreachable!()).is_err());
+        assert!(rename(&path, &other, &old).is_err());
+        let current = listed();
+        assert_ne!(old, current);
+        let recognized = p.is_saved_file(&current);
+        p.deleting_file(&current);
+        delete(&path, &current, false, |_| unreachable!()).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(recognized && p.dirty);
+    }
 
     #[test]
     fn deleting_a_renamed_part_of_the_current_save_marks_the_project_unsaved() {
@@ -82,7 +133,8 @@ mod tests {
         assert!(!p.dirty);
         let src = dir.join("둘째 장.png");
         let dest = dir.join("새 이름.png");
-        rename(&src, &dest, &versions[1]).unwrap();
+        let renamed = rename(&src, &dest, &versions[1]).unwrap().unwrap();
+        p.renamed_file(&versions[1], &renamed);
         let files = read_media_files(dir.to_string_lossy().into()).unwrap();
         let token = files.iter().find(|e| e.name == "새 이름.png").unwrap().version.as_deref().unwrap();
         assert!(p.is_saved_file(token));
@@ -110,7 +162,8 @@ mod tests {
             File::create_new(&dest).unwrap();
             fs::write(&dest, b"second").unwrap();
             let token = export::media_version_at(&old).unwrap();
-            assert!(rename_file(old.to_string_lossy().into(), second.into(), token).is_err());
+            let result = rename_project_file(&Mutex::default(), old.to_string_lossy().into(), second.into(), token);
+            assert!(result.is_err());
             assert_eq!(fs::read(old).unwrap(), b"first");
             assert_eq!(fs::read(dest).unwrap(), b"second");
         }
@@ -149,7 +202,7 @@ mod tests {
         for to_bin in [true, false] {
             assert!(delete(&path, &token, to_bin, |_| panic!("다른 파일을 휴지통으로 보냄")).is_err());
         }
-        assert!(rename_file(entry.path, "새 이름".into(), token).is_err());
+        assert!(rename_project_file(&Mutex::default(), entry.path, "새 이름".into(), token).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"bbb");
         assert_eq!(fs::read(&old).unwrap(), b"aaa");
         let updated = export::media_version_at(&path).unwrap();
