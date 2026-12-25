@@ -252,6 +252,8 @@ export default function Editor() {
     setDialog(null);
     setSaveUncertain(false);
     setSel([]);
+    // 이전 작업에서 누른 프레임이 새 작업의 Shift 범위 선택 기준으로 남지 않게 한다.
+    setAnchor(0);
     setCurrent(0);
     setPlaying(false);
     setModeRaw(null);

@@ -63,6 +63,85 @@ test("재생 위치 막대의 방향키·Home·End·Page 키는 막대가 그대
   }
 });
 
+const shiftRight = (h) => key(h, "ArrowRight", false, true);
+/** 300장 중 마지막 장을 고른 작업 */
+function lastSelected() {
+  const h = harness();
+  h.draw().setView(project(1, 300));
+  h.draw().selectFrame(299, {});
+  return h;
+}
+
+test("마지막 장을 고른 뒤 새 작업으로 바뀌면 Shift 범위 선택은 새 작업의 첫 장부터 시작한다", async () => {
+  const opened = {
+    "파일 열기": async (h) => { h.files.resolve(project(2, 300)); await h.draw().openPaths(["a.gif"]); },
+    "빈 영상": async (h) => { h.files.resolve(project(2, 300)); await h.draw().newBlank(10, 10, 10, 1, "#000000", false); },
+    "콜라주": async (h) => { h.files.resolve(project(2, 300)); await h.draw().collage([], false); },
+    "녹화": async (h) => { h.api.projectView = async () => project(2, 300); await h.draw().load(); },
+    "복구": async (h) => {
+      h.draw().setView(project(2, 0));
+      h.draw();
+      h.api.recoveryOpen = async () => project(3, 300);
+      await h.draw().recover("지난 작업");
+    },
+    "녹화 틀을 거친 녹화": async (h) => {
+      await h.draw().backToRecorder();
+      h.api.projectView = async () => project(3, 300);
+      await h.draw().load();
+    },
+  };
+  for (const [name, change] of Object.entries(opened)) {
+    for (const way of ["Shift+→", "Shift+클릭"]) {
+      const h = lastSelected();
+      await change(h);
+      assert.deepEqual([h.draw().view.frames.length, h.draw().current, h.draw().sel], [300, 0, []], name);
+      if (way === "Shift+→") shiftRight(h);
+      else h.draw().selectFrame(1, { shiftKey: true });
+      assert.deepEqual(h.draw().sel, [0, 1], `${name} ${way}`);
+      h.api.edit = async (op) => { h.actions.push(op); return project(4, 298); };
+      key(h, "Delete", false);
+      await tick();
+      assert.deepEqual(h.actions.at(-1), { op: "delete", sel: [0, 1] }, name);
+    }
+  }
+});
+
+test("열기를 취소하거나 실패하면 고른 프레임과 Shift 범위 선택의 기준을 그대로 둔다", async () => {
+  for (const failed of [false, true]) {
+    const h = lastSelected();
+    const pending = h.draw().openPaths(failed ? ["a.gif"] : undefined);
+    await tick();
+    if (failed) h.files.reject("읽기 실패");
+    else h.picked.resolve(null);
+    await pending;
+    assert.deepEqual([h.draw().current, h.draw().sel], [299, [299]]);
+    h.draw().selectFrame(297, { shiftKey: true });
+    assert.deepEqual(h.draw().sel, [297, 298, 299]);
+  }
+});
+
+test("전체 삭제를 Ctrl+Z로 되돌린 뒤에는 첫 장부터, 같은 작업 안에서는 누른 장부터 범위를 고른다", async () => {
+  const h = lastSelected();
+  h.api.edit = async (op) => (op.op === "undo"
+    ? { ...project(3, 300), dirty: true, canRedo: true }
+    : { ...project(2, 0), dirty: true, canUndo: true });
+  key(h, "a");
+  key(h, "Delete", false);
+  await tick();
+  assert.equal(h.draw().view.frames.length, 0);
+  key(h, "z");
+  await tick();
+  assert.equal(h.draw().view.frames.length, 300);
+  shiftRight(h);
+  assert.deepEqual(h.draw().sel, [0, 1]);
+  h.draw().selectFrame(4, {});
+  shiftRight(h);
+  shiftRight(h);
+  assert.deepEqual(h.draw().sel, [4, 5, 6]);
+  h.draw().selectFrame(2, { shiftKey: true });
+  assert.deepEqual(h.draw().sel, [2, 3, 4]);
+});
+
 test("다른 입력칸과 처리 중·도구·패널·메뉴·확인 창에서는 막대의 편집 단축키도 막고 Ctrl+S는 유지한다", async () => {
   const other = { tagName: "INPUT", classList: { contains: () => false } };
   for (const target of [other, { tagName: "SELECT" }, { tagName: "TEXTAREA" }]) {

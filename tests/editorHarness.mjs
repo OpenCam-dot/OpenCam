@@ -3,6 +3,7 @@ import ts from "typescript";
 import { blocksProjectChange, createAppendGuard, invalidateAppend } from "../src/appendGuard.ts";
 import { appendBlockMessage, appendShortcutAction, isProjectDialog } from "../src/appendLock.ts";
 import { classifyOpenPaths } from "../src/dropHandling.ts";
+import { range } from "../src/timeline.ts";
 
 const editor = readFileSync(new URL("../src/Editor.tsx", import.meta.url), "utf8");
 const dialogs = readFileSync(new URL("../src/dialogs.tsx", import.meta.url), "utf8");
@@ -58,7 +59,7 @@ export function harness() {
     quitApp: () => { steps.push("종료"); actions.push("끝내기"); },
   };
   const scope = {
-    api, blocksProjectChange, createAppendGuard, invalidateAppend, appendBlockMessage, appendShortcutAction, isProjectDialog, classifyOpenPaths,
+    api, blocksProjectChange, createAppendGuard, invalidateAppend, appendBlockMessage, appendShortcutAction, isProjectDialog, classifyOpenPaths, range,
     useRef, useMemo: (fn) => fn(), useLayoutEffect: (fn) => fn(),
     useCallback(fn, deps) {
       const slot = useRef({ fn, deps });
