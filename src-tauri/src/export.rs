@@ -2274,11 +2274,37 @@ pub(crate) fn write_files(
     publish_files(paths, confirmed, check, write).map(|_| ())
 }
 
+#[derive(Debug)]
+pub(crate) struct UnverifiedMove(pub(crate) PathBuf);
+
+impl std::fmt::Display for UnverifiedMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}에 파일을 옮겼지만 저장본을 확인할 수 없습니다. 다시 저장해 주세요", self.0.display())
+    }
+}
+
 fn publish_files(
     paths: &[PathBuf],
     confirmed: Option<&Overwrites>,
     check: impl Fn() -> Result<()> + Sync,
     write: impl Fn(usize, &Path) -> Result<()> + Sync,
+) -> Result<Overwrites> {
+    publish_with_check(
+        paths,
+        confirmed,
+        check,
+        write,
+        #[cfg(windows)]
+        FileState::after_move,
+    )
+}
+
+fn publish_with_check(
+    paths: &[PathBuf],
+    confirmed: Option<&Overwrites>,
+    check: impl Fn() -> Result<()> + Sync,
+    write: impl Fn(usize, &Path) -> Result<()> + Sync,
+    #[cfg(windows)] verify_move: impl Fn(FileState, &std::fs::File) -> Result<FileState>,
 ) -> Result<Overwrites> {
     use std::fs;
     let Some(first) = paths.first() else { return Ok(Overwrites::new()) };
@@ -2325,7 +2351,20 @@ fn publish_files(
             let backup = replace_file(src, dst, &stage, more, originals[index])
                 .with_context(|| format!("{}에 저장할 수 없습니다", dst.display()))?;
             #[cfg(windows)]
-            let written = written.map(|(state, file)| state.after_move(&file));
+            let written = written
+                .map(|(state, file)| {
+                    verify_move(state, &file).with_context(|| UnverifiedMove(dst.clone())).map_err(|error| {
+                        // 옮긴 파일의 번호를 모르면 그 경로를 지우거나 덮어쓸 수 없다.
+                        // 이 파일의 원본이 있으면 보관하고 그 앞의 파일들만 복원한다.
+                        if backup.is_some() {
+                            keep = true;
+                            error.context(format!("복구용 원본을 보관한 폴더 {}", stage.display()))
+                        } else {
+                            error
+                        }
+                    })
+                })
+                .transpose()?;
             if let Some(state) = written
                 && confirmed.is_some()
             {
@@ -2378,8 +2417,8 @@ struct FileState {
 impl FileState {
     // FAT에서는 폴더를 옮기면 파일 번호가 바뀔 수 있다. 크기와 시각은 옮기기 전 값을 지킨다.
     #[cfg(windows)]
-    fn after_move(self, file: &std::fs::File) -> Self {
-        Self { id: opened_id(file).unwrap_or(self.id), ..self }
+    fn after_move(self, file: &std::fs::File) -> Result<Self> {
+        Ok(Self { id: opened_id(file)?, ..self })
     }
 
     // 웹뷰의 숫자로 왕복하면 나노초 단위의 차이가 사라지므로 문자열로 보낸다.
@@ -4243,6 +4282,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn unreadable_moved_id_keeps_backup_and_restores_earlier_files() -> Result<()> {
+        use std::fs;
+        let dir = image_test_dir("unverified_move");
+        let paths = ["1.png", "2.png", "3.png"].map(|name| dir.join(name));
+        for path in &paths {
+            fs::write(path, b"old")?;
+        }
+        let confirmed = existing_files(&paths, || Ok(()))?;
+        let count = std::cell::Cell::new(0);
+        let error = publish_with_check(
+            &paths,
+            Some(&confirmed),
+            || Ok(()),
+            |_, path| Ok(fs::write(path, b"new")?),
+            |before, file| {
+                count.set(count.get() + 1);
+                if count.get() == 2 {
+                    bail!("파일 번호 읽기 실패");
+                }
+                before.after_move(file)
+            },
+        )
+        .unwrap_err();
+        assert!(error.is::<UnverifiedMove>());
+        assert_eq!(fs::read(&paths[0])?, b"old");
+        assert_eq!(fs::read(&paths[1])?, b"new");
+        assert_eq!(fs::read(&paths[2])?, b"old");
+        let backup = fs::read_dir(&dir)?.flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        assert!(format!("{error:#}").contains(backup.to_str().unwrap()));
+        assert_eq!(fs::read(backup.join("2.png"))?, b"old");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn after_move_uses_the_open_file_even_when_the_path_was_replaced() -> Result<()> {
         use std::fs;
         let dir = image_test_dir("moved_id");
@@ -4259,7 +4334,7 @@ mod tests {
         fs::write(&saved, b"two")?;
         let original = media_version_at(&moved)?;
         fs::write(&moved, b"changed after moving")?;
-        let recorded = before.after_move(&file).version();
+        let recorded = before.after_move(&file)?.version();
         drop(file);
         assert_eq!(recorded, original);
         assert_ne!(recorded, media_version_at(&saved)?);

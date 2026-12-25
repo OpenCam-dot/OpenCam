@@ -4,28 +4,34 @@ interface Io<T> {
   load: () => Promise<T>;
   store: (settings: T) => Promise<void>;
   show: (settings: T) => void;
-  /** applied: 오류가 났지만 설정은 적용됨 (단축키 등록만 실패한 경우) */
-  fail: (error: unknown, applied: boolean) => void;
+  /** 단축키 등록만 실패했다면 true, 실제 설정을 다시 읽지 못했다면 null이다. */
+  fail: (error: unknown, applied: boolean | null) => void;
 }
 
 export function createSettingsSync<T extends object>(io: Io<T>) {
   let shown: T | null = null;
   let waiting = 0;
   let reads = 0;
-  // 저장에 실패한 뒤 실제 설정을 아직 다시 읽지 못했다
-  let unsure = false;
+  let reading: Promise<T> | null = null;
+  let unsure = true;
   let last: Promise<boolean> | null = null;
 
-  const read = async () => {
+  const read = () => {
     const run = ++reads;
-    const actual = await io.load();
-    // 읽는 사이에 바꾼 값이나 더 새로 읽은 값을 옛 값으로 덮지 않는다
-    if (run === reads && !waiting) {
-      shown = actual;
-      unsure = false;
-      io.show(actual);
-    }
-    return actual;
+    unsure = true;
+    const job = io.load().then((actual) => {
+      // 읽는 사이에 바꾼 값이나 더 새로 읽은 값을 옛 값으로 덮지 않는다.
+      if (run === reads && !waiting) {
+        shown = actual;
+        unsure = false;
+        io.show(actual);
+      }
+      return actual;
+    }).finally(() => {
+      if (reading === job) reading = null;
+    });
+    reading = job;
+    return job;
   };
 
   const store = async (next: T) => {
@@ -36,14 +42,13 @@ export function createSettingsSync<T extends object>(io: Io<T>) {
       return true;
     } catch (e) {
       waiting--;
-      unsure = true;
       const actual = await read().catch(() => null);
       const keys = Object.keys(next) as (keyof T)[];
       // 최근 파일 목록은 Rust가 따로 관리하므로 비교하지 않는다
       const applied = actual !== null &&
         keys.every((k) => k === "recentFiles" || JSON.stringify(next[k]) === JSON.stringify(actual[k]));
       // 뒤에 기다리는 저장에는 이 값도 들어 있다. 적용됐는지는 그 저장이 알린다.
-      if (!waiting) io.fail(e, applied);
+      if (!waiting) io.fail(e, actual === null ? null : applied);
       return applied;
     }
   };
@@ -66,12 +71,14 @@ export function createSettingsSync<T extends object>(io: Io<T>) {
       last = job;
       return job;
     },
-    /** 저장이 모두 끝나 화면과 실제 설정이 같아질 때까지 기다린다. 기다린 변경이 적용되지 않았으면 false. */
-    settled: async () => {
+    /** 다른 창의 변경 알림까지 반영한 실제 설정. 기다리던 저장이 실패하면 이번 녹화는 취소한다. */
+    settled: async (): Promise<T | null> => {
       let applied = true;
-      while (last) applied = await last;
-      if (unsure) await read();
-      return applied;
+      while (last || reading || unsure) {
+        if (last) applied = await last;
+        else await (reading ?? read());
+      }
+      return applied ? shown : null;
     },
   };
 }

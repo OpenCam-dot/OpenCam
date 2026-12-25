@@ -269,6 +269,128 @@ test("녹화 직후 저장은 새 프레임이 도착할 때까지 기다리고 
   assert.equal(h.draw().toast, null);
 });
 
+test("녹화 뒤 작업 조회가 실패하면 닫기와 전환을 막고, 다시 불러온 녹화본을 기준으로 묻는다", async () => {
+  const h = harness(), recording = Promise.withResolvers();
+  h.draw();
+  h.mount();
+  await Promise.resolve();
+  h.answers.push(true);
+  await h.draw().backToRecorder();
+  assert.equal(h.draw().view.frames.length, 0);
+  h.api.projectView = () => recording.promise;
+  h.events["project-changed"]();
+  const autoSave = h.events.recorded();
+  await h.close();
+  recording.reject("작업 읽기 실패");
+  await autoSave;
+  assert.equal(h.draw().loadError, "작업 읽기 실패");
+  await h.close();
+  await h.draw().backToRecorder();
+  await h.draw().openPaths(["새 작업.png"]);
+  assert.deepEqual(h.actions, ["녹화 틀"]);
+  h.api.projectView = async () => project(3, true);
+  assert.equal(await h.draw().load(), true);
+  assert.equal(h.draw().loadError, null);
+  assert.equal(h.draw().busy, false);
+  await h.close();
+  assert.equal(h.steps.at(-1), "버리고 끝내기");
+  assert.deepEqual(h.actions, ["녹화 틀"]);
+  h.api.quitApp = (expected) => {
+    assert.deepEqual(expected, { revision: 3, dirty: true });
+    throw "편집 내용이 바뀌었습니다";
+  };
+  h.answers.push(true);
+  await h.close();
+  assert.equal(h.draw().toast, "편집 내용이 바뀌었습니다");
+});
+
+test("적용이 실패한 다섯 도구는 미적용 내용을 유지하고 다시 적용한 뒤에만 저장 창을 연다", async () => {
+  for (const [mode, name] of [["draw", "DrawView"], ["insert", "InsertView"], ["crop", "CropView"],
+    ["zoom", "ZoomView"], ["filter", "FilterView"]]) {
+    const h = harness(), pending = Promise.withResolvers();
+    h.draw().setView(project(1));
+    h.draw().setModeRaw(mode);
+    h.draw().reportDirty({}, true);
+    let tries = 0;
+    h.api.edit = h.api.applyOverlay = h.api.applyOverlays = () => ++tries === 1 ? pending.promise : Promise.resolve(project(2, true));
+    const tool = h.draw();
+    tool.toolApplyRef.current = () => tool.apply[name]([]);
+    h.answers.push(true, true);
+    const saving = tool.openSave();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(h.draw().busy, true, mode);
+    h.draw().cancelTool();
+    assert.equal(await tool.toolApplyRef.current(), false);
+    pending.reject("적용 실패");
+    await saving;
+    assert.equal(h.draw().mode, mode);
+    assert.equal(h.draw().toolDirty.current.size, 1);
+    assert.equal(h.draw().dialog, null);
+    assert.equal(h.draw().toast, "적용 실패");
+    await h.draw().openSave();
+    assert.equal(tries, 2);
+    assert.equal(h.draw().mode, null);
+    assert.equal(h.draw().dialog, "save");
+    assert.equal(h.draw().view.revision, 2);
+  }
+});
+
+test("입력한 오른쪽 패널을 바꾸기 전에 묻고 취소하면 패널과 변경 표시가 남는다", async () => {
+  for (const dest of ["manage", "delay", "cut", "exportFrames", "settings"]) {
+    const h = harness();
+    h.draw().setDialog("resize");
+    h.draw().reportDirty({}, true);
+    h.draw().setSel([0, 1]);
+    h.answers.push(false, true);
+    const open = async () => {
+      if (dest === "exportFrames") h.draw().frameAction("saveImage");
+      else await h.draw().replacePanel(dest);
+      await Promise.resolve();
+    };
+    await open();
+    assert.equal(h.draw().dialog, "resize");
+    assert.equal(h.draw().toolDirty.current.size, 1);
+    await open();
+    assert.equal(h.draw().dialog, dest);
+    assert.equal(h.draw().toolDirty.current.size, 0);
+    assert.equal(h.questions.length, 2);
+  }
+});
+
+test("저장 경로나 덮어쓰기를 기다리는 동안 다른 작업으로 넘어가면 이전 저장을 실행하지 않는다", async () => {
+  for (const conflict of [false, true]) {
+    const h = harness(), picker = Promise.withResolvers(), answer = Promise.withResolvers();
+    h.draw().setView(project(1));
+    h.api.pickSaveFile = () => picker.promise;
+    h.api.saveFrameImage = async () => h.actions.push("잘못 저장");
+    h.answers.push(answer.promise);
+    const saving = h.draw().saveImage();
+    assert.equal(h.draw().busy, true);
+    await h.draw().openPaths(["B.png"]);
+    h.draw().openNewDialog("newBlank");
+    await h.draw().backToRecorder();
+    assert.equal(h.draw().making, null);
+    if (conflict) {
+      picker.resolve(["A.png", "1", true]);
+      await Promise.resolve();
+      assert.equal(h.questions.length, 1);
+    }
+    h.api.projectView = async () => project(2);
+    await h.draw().load();
+    const edit = h.draw().exec(() => h.files.promise);
+    picker.resolve(["A.png", null, false]);
+    answer.resolve(true);
+    await saving;
+    assert.equal(h.draw().busy, true, "새 작업의 잠금은 풀지 않는다");
+    assert.equal(h.draw().saveUncertain, false);
+    assert.deepEqual(h.actions, []);
+    h.files.resolve(project(3));
+    await edit;
+    assert.equal(h.draw().busy, false);
+  }
+});
+
 test("새 작업을 읽지 못하면 기존 프레임과 저장 보호, 미적용 그림을 지우지 않는다", async () => {
   const h = harness();
   h.draw().setView(project(1));

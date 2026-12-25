@@ -36,15 +36,18 @@ test("현재 저장본에 한 장만 남을 때만 알리고 취소하면 저장
   const [action] = findAll(source, (node) => ts.isArrowFunction(node) && ts.isBlock(node.body) &&
     calls(node, "api.pickSaveFile").length > 0 && node.parameters.length === 0);
   const run = new Function("api", "confirmAsk", "syncDirty", "showToast", "setBusy", "setSaveUncertain",
-    `const current = 2, settings = {}; return (${action.getText(source)})();`);
+    `const current = 2, settings = {}, openId = { current: 1 }, view = { revision: 7 };
+     const latest = { current: { expected: view } }, toolDirty = { current: new Set() }, setPlaying = () => {};
+     const busyRef = { current: false }, deletingRef = { current: false };
+     return (${action.getText(source)})();`);
   for (const inProject of [true, false]) {
     for (const confirm of [false, true]) {
       const steps = [];
       const chosen = ["선택.webp", "파일 정보", inProject];
       const api = {
         async pickSaveFile() { return chosen; },
-        async saveFrameImage(i, p) {
-          assert.deepEqual([i, p], [2, chosen]);
+        async saveFrameImage(i, p, revision) {
+          assert.deepEqual([i, p, revision], [2, chosen, 7]);
           steps.push("저장");
         },
       };
@@ -77,11 +80,13 @@ test("덮어쓴 뒤 새 녹화와 종료 시 버릴지 묻고 전체를 다시 �
 test("여러 장을 내보낼 때 저장본과 겹치면 한 번만 경고하고 저장 실패 후에도 상태를 확인한다", async () => {
   const [attr] = findAll(source, (node) => ts.isJsxAttribute(node) && node.name.getText(source) === "onExport");
   const run = new Function("api", "confirmAsk", "syncDirty", "alertAsk", "setSaveUncertain", `
-    const busy = false, target = [1, 2], setBusy = () => {}, setBusyText = () => {}, errText = String;
+    const target = [1, 2], setBusy = () => {}, setBusyText = () => {}, errText = String;
+    const busyRef = { current: false }, deletingRef = { current: false }, openId = { current: 1 }, view = { revision: 7 };
     return (${attr.initializer.expression.getText(source)})("폴더", "선택", "png", false);`);
   for (const confirm of [false, true]) {
     const steps = [];
-    const api = { async exportFrames(_target, _dir, prefix, _format, conflicts) {
+    const api = { async exportFrames(_target, _dir, prefix, _format, revision, conflicts) {
+      assert.equal(revision, 7);
       if (!conflicts) return { prefix, conflicts: { "선택_0002.png": "원본" }, inProject: true };
       steps.push("저장");
       throw "복원 실패";
@@ -103,7 +108,7 @@ function savedFileDelete() {
   const [remove] = findAll(dialog, (node) => ts.isArrowFunction(node) &&
     findAll(node, (n) => ts.isCallExpression(n) && n.expression.getText(dialog) === "api.deleteFile").length > 0);
   return new Function("api", "done", "confirmAsk", "setDeleting", "onDeleteConfirmed", "onClose", "setDone",
-    "setError", "errText", `return (${remove.getText(dialog)})();`);
+    "setError", "errText", "onDeleteFinished", `return (${remove.getText(dialog)})();`);
 }
 
 test("첫 파일이 교체·삭제돼도 편집본을 지키고 삭제 요청을 취소한 경우는 그대로 둔다", async () => {
@@ -113,8 +118,8 @@ test("첫 파일이 교체·삭제돼도 편집본을 지키고 삭제 요청을
     const steps = [];
     const api = { async deleteFile() { steps.push("삭제"); throw "바뀐 파일"; } };
     await run(api, done, async () => confirm, () => {}, () => steps.push("보호"),
-      () => assert.fail("저장 창이 닫힘"), () => assert.fail("파일 목록 변경"), (msg) => steps.push(msg), String);
-    assert.deepEqual(steps, confirm ? ["보호", "삭제", "바뀐 파일"] : []);
+      () => assert.fail("저장 창이 닫힘"), () => assert.fail("파일 목록 변경"), (msg) => steps.push(msg), String, async () => steps.push("상태 확인"));
+    assert.deepEqual(steps, confirm ? ["보호", "삭제", "바뀐 파일", "상태 확인"] : []);
   }
 });
 
@@ -126,10 +131,10 @@ test("파일 관리에서 현재 작업의 파일 삭제를 확인해야 편집�
   const [remove] = findAll(dialog, (node) => ts.isArrowFunction(node) && ts.isBlock(node.body) &&
     findAll(node, (n) => ts.isCallExpression(n) && n.expression.getText(dialog) === "api.deleteFile").length > 0);
   const run = new Function("api", "cur", "settings", "confirmAsk", "onDeleteConfirmed", "setDeleting", "setSel",
-    "reload", `return (${remove.getText(dialog)})();`);
+    "reload", "onDeleteFinished", `return (${remove.getText(dialog)})();`);
   const [manage] = findAll(source, (node) => ts.isJsxSelfClosingElement(node) && node.tagName.getText(source) === "ManageDialog");
   const guard = manage.attributes.properties.find((attr) => attr.name.getText(source) === "onDeleteConfirmed");
-  const confirmDelete = new Function("setSaveUncertain", `return (${guard.initializer.expression.getText(source)})();`);
+  assert.equal(guard.initializer.expression.getText(source), "startDelete");
   for (const inProject of [true, false]) {
     for (const confirm of [true, false]) {
       const cur = { name: "그림.png", path: "그림.png", version: "현재 상태", inProject };
@@ -139,12 +144,15 @@ test("파일 관리에서 현재 작업의 파일 삭제를 확인해야 편집�
         steps.push("삭제");
         throw new Error("잠김");
       } };
-      const action = run(api, cur, {}, async () => confirm,
-        () => confirmDelete((v) => { assert.equal(v, true); steps.push("보호"); }),
-        (v) => steps.push(v), () => assert.fail("선택 해제"), () => assert.fail("목록 갱신"));
+      const h = harness();
+      const action = run(api, cur, {}, async () => confirm, (current) => {
+        h.draw().startDelete(current);
+        if (h.draw().saveUncertain) steps.push("보호");
+      }, (v) => steps.push(v), () => assert.fail("선택 해제"), () => assert.fail("목록 갱신"),
+      async () => steps.push("상태 확인"));
       if (confirm) await assert.rejects(action, /잠김/);
       else await action;
-      assert.deepEqual(steps, confirm ? [...(inProject ? ["보호"] : []), true, "삭제", false] : []);
+      assert.deepEqual(steps, confirm ? [...(inProject ? ["보호"] : []), true, "삭제", "상태 확인", false] : []);
     }
   }
 });
@@ -160,7 +168,7 @@ test("저장한 PNG 일부만 삭제되면 남은 파일 번호와 버리기 확
   let discarded = false;
   let closed = false;
   const erase = () => run(api, done, async () => true, () => {}, () => { discarded = true; },
-    () => { closed = true; }, (v) => { done = v; }, (e) => assert.equal(e, "바뀐 파일"), String);
+    () => { closed = true; }, (v) => { done = v; }, (e) => assert.equal(e, "바뀐 파일"), String, async () => {});
   await erase();
   assert.equal(discarded, true);
   assert.equal(closed, false);

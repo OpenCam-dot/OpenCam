@@ -8,7 +8,7 @@ const editor = readFileSync(new URL("../src/Editor.tsx", import.meta.url), "utf8
 const dialogs = readFileSync(new URL("../src/dialogs.tsx", import.meta.url), "utf8");
 const modal = dialogs.slice(dialogs.indexOf("const modalStack"), dialogs.indexOf("export function Modal(")).replace("export ", "");
 const panelNames = editor.slice(editor.indexOf("const PANEL_DIALOGS"), editor.indexOf("type ImportRequest"));
-const keyboard = editor.slice(editor.indexOf("const shortcut = useRef"), editor.indexOf("const scale = cur"));
+const keyboard = editor.slice(editor.indexOf("const frameAction ="), editor.indexOf("const scale = cur"));
 const body = editor.slice(editor.indexOf("const EMPTY:"), editor.indexOf("const appendPaths ="))
   .replace("export default ", "").replace("import.meta.env.DEV", "true");
 const source = ts.createSourceFile("Editor.tsx", editor, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -28,6 +28,8 @@ ${keyboard}
   return { load, openPaths, openSave, backToRecorder, fromRecorder, reportDirty, toolDirty, toolApplyRef,
     view, setView, mode, setModeRaw, dialog, setDialog, importReq, busy, busyText, toast, setSettings,
     syncDirty, setSaveUncertain, saveUncertain, cancelImport, exec, shortcut, modalStack, openNewDialog, closeDialog, making,
+    loadError, replacePanel, saveImage, frameAction, setSel, cancelTool, startDelete, finishDelete,
+    apply: { ${["CropView", "DrawView", "FilterView", "ZoomView", "InsertView"].map((name) => name + ": " + handler("onApply", name)).join(", ")} },
     manageOpen: ${handler("onEdit", "ManageDialog")}, recentOpen: ${handler("onOpen", "RecentList")},
     video: ${handler("onImport", "VideoImportDialog")}, images: ${handler("onImport", "ImagesImportDialog")},
     newBlank: ${handler("onCreate")}, collage: ${handler("onMake")} };

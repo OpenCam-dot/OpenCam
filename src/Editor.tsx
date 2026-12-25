@@ -47,6 +47,7 @@ import {
 } from "@tabler/icons-react";
 import {
   isModalOpen,
+  Modal,
   CutRangeDialog,
   DelayDialog,
   ReduceDialog,
@@ -144,6 +145,10 @@ export default function Editor() {
     setBusyState(value);
   }, []);
   const openId = useRef(0);
+  // 새 녹화본을 확인하기 전에는 이전 화면을 근거로 종료하거나 작업을 바꾸지 않는다.
+  const loading = useRef(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const deletingRef = useRef(false);
   /** 파일을 고르거나 버릴지 묻는 중인 열기 번호. 새 작업이 오면 번호가 달라져 저절로 풀린다. */
   const pendingOpen = useRef(0);
   const returningRef = useRef(false);
@@ -210,6 +215,7 @@ export default function Editor() {
 
   const openNewDialog = useCallback((d: Dialog) => {
     if (isProjectDialog(d) && blockWhileAppending()) return;
+    if (deletingRef.current || busyRef.current) return;
     if (d === "newBlank" || d === "collage") setMaking(d);
     else setDialog(d);
   }, [blockWhileAppending]);
@@ -229,6 +235,8 @@ export default function Editor() {
 
   const load = useCallback(async () => {
     const id = ++openId.current;
+    loading.current = true;
+    setLoadError(null);
     appendGuard.current = invalidateAppend(appendGuard.current);
     fromRecorder.current = false;
     importRevision.current = null;
@@ -240,12 +248,15 @@ export default function Editor() {
       if (id !== openId.current) return false;
       resetTools();
       setView(v);
+      loading.current = false;
+      setBusy(blocksProjectChange(appendGuard.current));
       return true;
     } catch (e) {
-      if (id === openId.current) showToast(errText(e));
+      if (id === openId.current) {
+        showToast(errText(e));
+        setLoadError(errText(e));
+      }
       return false;
-    } finally {
-      if (id === openId.current) setBusy(blocksProjectChange(appendGuard.current));
     }
   }, [resetTools, setBusy, setImportReq, showToast]);
 
@@ -262,11 +273,12 @@ export default function Editor() {
       listen("settings-changed", () => api.getSettings().then(setSettings)),
       listen<string>("notice", (e) => showToast(e.payload)),
       listen("open-settings", () => {
+        if (deletingRef.current) return;
         fromRecorder.current = true;
         setDialog("settings");
       }),
       listen<Dialog>("open-dialog", (e) => {
-        if (blockWhileAppending()) return;
+        if (blockWhileAppending() || deletingRef.current) return;
         fromRecorder.current = true;
         openNewDialog(e.payload);
       }),
@@ -329,8 +341,21 @@ export default function Editor() {
     setSaveUncertain(false);
   };
 
+  const startDelete = (inProject: boolean) => {
+    deletingRef.current = true;
+    if (inProject) setSaveUncertain(true);
+  };
+
+  const finishDelete = async () => {
+    try {
+      await syncDirty();
+    } finally {
+      deletingRef.current = false;
+    }
+  };
+
   const showRecorder = useCallback(async (target: OpenTarget) => {
-    if (returningRef.current) return;
+    if (returningRef.current || deletingRef.current || loading.current) return;
     returningRef.current = true;
     const id = openId.current;
     const wasBusy = busyRef.current;
@@ -362,13 +387,31 @@ export default function Editor() {
 
   /** 대화상자 닫기. 녹화 틀에서 열었던 경우(프레임 없음)에는 녹화 틀로 돌아간다. */
   const closeDialog = () => {
+    if (deletingRef.current) return;
     if (making) setMaking(null);
     else setDialog(null);
     returnToRecorderIfCancelled();
   };
 
+  const leaveTool = async () => {
+    if (toolDirty.current.size === 0) return true;
+    const id = openId.current;
+    if (!(await confirmAsk("적용하지 않은 변경이 있습니다. 버리고 다른 도구로 바꿀까요?", "버리고 바꾸기"))) return false;
+    if (id !== openId.current || busyRef.current) return false;
+    toolDirty.current.clear();
+    return true;
+  };
+
+  // 다른 창으로 대체되는 패널만 확인한다. 화면 위에 그대로 남는 그림 도구 등은 닫지 않는다.
+  const replacePanel = async (next: "manage" | "cut" | "delay" | "settings" | "exportFrames") => {
+    if (busyRef.current || deletingRef.current) return;
+    if (dialog && PANEL_DIALOGS.includes(dialog) && !(await leaveTool())) return;
+    setDialog(next);
+  };
+
   /** 열린 도구의 미적용 변경을 묻고 저장 창을 연다 */
   const openSave = async () => {
+    if (busyRef.current || deletingRef.current) return;
     const id = openId.current;
     if (toolDirty.current.size > 0) {
       if (toolApplyRef.current) {
@@ -382,7 +425,7 @@ export default function Editor() {
           showToast(errText(e));
           return;
         }
-        if (ok === false) return;
+        if (ok !== true) return;
       } else {
         if (!(await confirmAsk("열린 도구에 아직 적용하지 않은 변경이 있습니다.\n적용하지 않고 지금 상태로 저장할까요?", "지금 상태로 저장"))) return;
         if (id !== openId.current) return;
@@ -397,20 +440,20 @@ export default function Editor() {
   const backToRecorder = useCallback(async () => {
     if (blockWhileAppending()) return;
     const id = openId.current;
-    if (busyRef.current || !(await discardToolChanges()) || id !== openId.current) return;
+    if (busyRef.current || deletingRef.current || !(await discardToolChanges()) || id !== openId.current) return;
     const { askDiscard, expected } = latest.current;
     if (
       askDiscard &&
       !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 녹화 화면으로 돌아갈까요?", "버리고 돌아가기"))
     )
       return;
-    if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
+    if (id !== openId.current || busyRef.current || deletingRef.current || blockWhileAppending()) return;
     await showRecorder(expected);
   }, [discardToolChanges, blockWhileAppending, showRecorder]);
 
   useEffect(() => {
     const un = listen("close-requested", async () => {
-      if (closingRef.current) return;
+      if (closingRef.current || loading.current || deletingRef.current) return;
       closingRef.current = true;
       try {
         const id = openId.current;
@@ -423,12 +466,11 @@ export default function Editor() {
         }
         if (returning) return await returnToRecorderIfCancelled();
         if (!(await discardToolChanges()) || id !== openId.current) return;
-        if (
-          latest.current.askDiscard &&
-          !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 끝낼까요?", "버리고 끝내기"))
-        )
-          return;
-        if (id === openId.current) await api.quitApp();
+        const { askDiscard, expected } = latest.current;
+        if (askDiscard && !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 끝낼까요?", "버리고 끝내기"))) return;
+        if (id === openId.current && !deletingRef.current) await api.quitApp(expected);
+      } catch (e) {
+        showToast(errText(e));
       } finally {
         closingRef.current = false;
       }
@@ -436,7 +478,7 @@ export default function Editor() {
     return () => {
       un.then((f) => f());
     };
-  }, [discardToolChanges, returnToRecorderIfCancelled]);
+  }, [discardToolChanges, returnToRecorderIfCancelled, showToast]);
 
   const applyView = useCallback((v: ProjectView) => {
     setView(v);
@@ -451,7 +493,7 @@ export default function Editor() {
   /** 편집을 실행하고 결과로 화면을 갱신한다 */
   const exec = useCallback(
     async (task: () => Promise<ProjectView>, opening = false): Promise<boolean> => {
-      if (blockWhileAppending() || busyRef.current || returningRef.current) return false;
+      if (blockWhileAppending() || busyRef.current || returningRef.current || deletingRef.current) return false;
       const id = opening ? ++openId.current : openId.current;
       if (opening) importRevision.current = latest.current.expected.revision;
       setBusy(true);
@@ -479,11 +521,22 @@ export default function Editor() {
     [showToast, applyView, blockWhileAppending, resetTools, setBusy],
   );
 
+  // 실패하거나 다른 처리가 먼저 시작됐으면 도구와 입력한 내용을 그대로 둔다.
+  const applyTool = async (task: () => Promise<ProjectView>) => {
+    const id = openId.current;
+    if (!(await exec(task)) || id !== openId.current) return false;
+    setModeRaw(null);
+    return true;
+  };
+  const cancelTool = () => {
+    if (!busyRef.current) setModeRaw(null);
+  };
+
   /** 파일 열기: 동영상이면 구간을, 이미지 여러 장이면 옵션을 묻고, 움직이는 그림 하나면 바로 불러온다 */
   const openPaths = useCallback(
     async (picked?: string[] | null) => {
       if (blockWhileAppending()) return;
-      if (busyRef.current || returningRef.current || importOptionsOpen.current) return;
+      if (busyRef.current || returningRef.current || deletingRef.current || importOptionsOpen.current) return;
       if (pendingOpen.current !== 0 && pendingOpen.current === openId.current) return;
       const id = ++openId.current;
       pendingOpen.current = id;
@@ -497,7 +550,7 @@ export default function Editor() {
             return;
           }
         }
-        if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
+        if (id !== openId.current || busyRef.current || deletingRef.current || blockWhileAppending()) return;
         if (!paths || paths.length === 0) {
           // 녹화 틀에서 열기를 눌렀다가 취소한 경우
           return returnToRecorderIfCancelled();
@@ -509,7 +562,7 @@ export default function Editor() {
           !(await confirmAsk("저장하지 않은 내용이 있습니다. 버리고 새 파일을 열까요?", "버리고 열기"))
         )
           return;
-        if (id !== openId.current || busyRef.current || blockWhileAppending()) return;
+        if (id !== openId.current || busyRef.current || deletingRef.current || blockWhileAppending()) return;
         const decision = classifyOpenPaths(paths);
         if (decision.kind === "reject") return showToast(decision.message);
         if (decision.kind === "video") {
@@ -567,7 +620,7 @@ export default function Editor() {
   // 녹화 틀의 열기 버튼
   useEffect(() => {
     const un = listen("open-files", () => {
-      if (blockWhileAppending() || importOptionsOpen.current) return;
+      if (blockWhileAppending() || deletingRef.current || importOptionsOpen.current) return;
       fromRecorder.current = true;
       openPaths();
     });
@@ -697,31 +750,41 @@ export default function Editor() {
         .catch((e) => showToast(errText(e)));
     else if (v === "cut") run({ op: "cut", sel: target });
     else if (v === "paste") run({ op: "paste", at: current + 1 });
-    else if (v === "saveImage" && sel.length > 1) setDialog("exportFrames");
-    else if (v === "saveImage")
-      (async () => {
-        const name = `frame_${String(current + 1).padStart(4, "0")}.png`;
-        const chosen = await api.pickSaveFile(`${settings?.outputDir ?? ""}\\${name}`, [
-          ["PNG", ["png"]],
-          ["JPG", ["jpg"]],
-          ["WebP", ["webp"]],
-          ["BMP", ["bmp"]],
-        ]);
-        if (!chosen) return;
-        const [, , inProject] = chosen;
-        if (inProject) {
-          const warning = "현재 작업의 저장본입니다. 덮어쓰면 이 파일에는 움짤 전체 대신 선택한 한 장만 남습니다. 덮어쓸까요?";
-          if (!(await confirmAsk(warning, "덮어쓰기"))) return;
-          setSaveUncertain(true);
-        }
-        setBusy(true);
-        try {
-          await api.saveFrameImage(current, chosen).finally(syncDirty);
-          showToast("이미지로 저장했습니다");
-        } finally {
-          setBusy(false);
-        }
-      })().catch((e) => showToast(errText(e)));
+    else if (v === "saveImage" && sel.length > 1) void replacePanel("exportFrames");
+    else if (v === "saveImage") void saveImage();
+  };
+
+  const saveImage = async () => {
+    if (busyRef.current || deletingRef.current) return;
+    const id = openId.current;
+    const revision = view.revision;
+    const changed = () => id !== openId.current || latest.current.expected.revision !== revision;
+    setBusy(true);
+    setPlaying(false);
+    try {
+      if (toolDirty.current.size && !(await confirmAsk("아직 적용하지 않은 변경이 있습니다. 변경 전 프레임을 저장할까요?", "변경 전 상태로 저장"))) return;
+      if (changed()) return;
+      const name = `frame_${String(current + 1).padStart(4, "0")}.png`;
+      const chosen = await api.pickSaveFile(`${settings?.outputDir ?? ""}\\${name}`, [
+        ["PNG", ["png"]],
+        ["JPG", ["jpg"]],
+        ["WebP", ["webp"]],
+        ["BMP", ["bmp"]],
+      ]);
+      if (!chosen || changed()) return;
+      const [, , inProject] = chosen;
+      if (inProject) {
+        const warning = "현재 작업의 저장본입니다. 덮어쓰면 이 파일에는 움짤 전체 대신 선택한 한 장만 남습니다. 덮어쓸까요?";
+        if (!(await confirmAsk(warning, "덮어쓰기")) || changed()) return;
+        setSaveUncertain(true);
+      }
+      await api.saveFrameImage(current, chosen, revision).finally(syncDirty);
+      if (!changed()) showToast("이미지로 저장했습니다");
+    } catch (e) {
+      if (!changed()) showToast(errText(e));
+    } finally {
+      if (id === openId.current) setBusy(false);
+    }
   };
 
   // 단축키
@@ -837,14 +900,6 @@ export default function Editor() {
 
   const empty = frames.length === 0;
 
-  /** 열린 도구에 적용하지 않은 변경이 있으면 버려도 되는지 묻는다 */
-  const leaveTool = async () => {
-    if (toolDirty.current.size === 0) return true;
-    if (!(await confirmAsk("적용하지 않은 변경이 있습니다. 버리고 다른 도구로 바꿀까요?", "버리고 바꾸기"))) return false;
-    toolDirty.current.clear();
-    return true;
-  };
-
   /** 왼쪽 도구 목록 항목 열기 (같은 것을 다시 누르면 닫힌다) */
   const openTool = async (id: Exclude<Mode | Dialog, null>) => {
     if (!(await leaveTool())) return;
@@ -857,6 +912,7 @@ export default function Editor() {
     }
   };
   const activeTool: string | null = mode ?? dialog;
+  const modalOpen = !!importReq || !!making || loadError !== null || (dialog !== null && !PANEL_DIALOGS.includes(dialog));
   /** 오른쪽 패널은 왼쪽 도구를 골랐을 때만 (그 도구의 세부 설정) */
   const showSide = !empty && (mode !== null || (dialog !== null && PANEL_DIALOGS.includes(dialog)));
   useLayoutEffect(remeasure, [showSide, empty, mode]);
@@ -897,7 +953,7 @@ export default function Editor() {
           <span>{dropHint === "append" ? "놓으면 맨 뒤에 추가" : "놓으면 열기"}</span>
         </div>
       )}
-      <header className="ed-top" inert={!!importReq}>
+      <header className="ed-top" inert={modalOpen}>
         <button className="rec" disabled={busy} onClick={backToRecorder} title="녹화 틀을 띄워 새로 녹화">
           <IconCircleDot size={18} />새 녹화
         </button>
@@ -917,7 +973,7 @@ export default function Editor() {
           <option value="newBlank">빈 이미지/영상…</option>
           <option value="collage">콜라주… (G)</option>
         </select>
-        <button className="ghost" disabled={busy} onClick={() => setDialog("manage")} title="저장 폴더의 파일 관리">
+        <button className="ghost" disabled={busy} onClick={() => void replacePanel("manage")} title="저장 폴더의 파일 관리">
           <IconFolders size={18} />
           <span className="lbl-wide">파일 관리</span>
         </button>
@@ -955,7 +1011,7 @@ export default function Editor() {
         </button>
       </header>
 
-      <div className={`ed-body ${showSide ? "" : "no-side"}`} inert={busy || !!importReq}>
+      <div className={`ed-body ${showSide ? "" : "no-side"}`} inert={busy || modalOpen}>
         <nav className="ed-rail">
           {RAIL.map(([id, Icon, label, key]) => (
             <button
@@ -973,7 +1029,7 @@ export default function Editor() {
           <span className="grow" />
           <button
             className={dialog === "settings" ? "on" : ""}
-            onClick={async () => (dialog && PANEL_DIALOGS.includes(dialog) ? await leaveTool() : true) && setDialog("settings")}
+            onClick={() => void replacePanel("settings")}
             title="설정"
           >
             <IconSettings size={20} />
@@ -1008,7 +1064,7 @@ export default function Editor() {
                   </button>
                   <button disabled={busy} onClick={() => openNewDialog("newBlank")}>빈 영상 만들기</button>
                   <button disabled={busy} onClick={() => openNewDialog("collage")}>콜라주</button>
-                  <button onClick={() => setDialog("manage")}>
+                  <button onClick={() => void replacePanel("manage")}>
                     <IconFolders size={18} />파일 관리
                   </button>
                 </div>
@@ -1021,11 +1077,8 @@ export default function Editor() {
                 frame={cur}
                 scale={scale}
                 applyRef={toolApplyRef}
-                onCancel={() => setModeRaw(null)}
-                onApply={(r) => {
-                  setModeRaw(null);
-                  return run({ op: "crop", ...r });
-                }}
+                onCancel={cancelTool}
+                onApply={(r) => applyTool(() => api.edit({ op: "crop", ...r }))}
                 onError={showToast}
               />
             ) : mode === "filter" && cur ? (
@@ -1033,11 +1086,8 @@ export default function Editor() {
                 frame={cur}
                 scale={scale}
                 applyRef={toolApplyRef}
-                onCancel={() => setModeRaw(null)}
-                onApply={(filters, target) => {
-                  setModeRaw(null);
-                  return run({ op: "filters", sel: target, filters });
-                }}
+                onCancel={cancelTool}
+                onApply={(filters, target) => applyTool(() => api.edit({ op: "filters", sel: target, filters }))}
                 onError={showToast}
               />
             ) : mode === "draw" && cur ? (
@@ -1045,13 +1095,12 @@ export default function Editor() {
                 frame={cur}
                 scale={scale}
                 applyRef={toolApplyRef}
-                onCancel={() => setModeRaw(null)}
-                onApply={(rgba, w, h, target) => {
-                  setModeRaw(null);
-                  return exec(() =>
+                onCancel={cancelTool}
+                onApply={(rgba, w, h, target) =>
+                  applyTool(() =>
                     api.applyOverlay(rgba, { sel: target, w, h, x: 0, y: 0, animIn: "none", animOut: "none", inMs: 0, outMs: 0, kind: "draw" }),
-                  );
-                }}
+                  )
+                }
               />
             ) : mode === "zoom" && cur ? (
               <ZoomView
@@ -1060,11 +1109,8 @@ export default function Editor() {
                 remainMs={total - curStart}
                 scale={scale}
                 applyRef={toolApplyRef}
-                onCancel={() => setModeRaw(null)}
-                onApply={(zoom) => {
-                  setModeRaw(null);
-                  return run({ op: "zoom", start: current, zoom });
-                }}
+                onCancel={cancelTool}
+                onApply={(zoom) => applyTool(() => api.edit({ op: "zoom", start: current, zoom }))}
                 onError={showToast}
               />
             ) : mode === "insert" && cur ? (
@@ -1072,11 +1118,10 @@ export default function Editor() {
                 frame={cur}
                 scale={scale}
                 applyRef={toolApplyRef}
-                onCancel={() => setModeRaw(null)}
-                onApply={(chunks, target) => {
-                  setModeRaw(null);
-                  return exec(() => api.applyOverlays(chunks.map((c) => ({ rgba: c.rgba, meta: { ...c.meta, sel: target } }))));
-                }}
+                onCancel={cancelTool}
+                onApply={(chunks, target) =>
+                  applyTool(() => api.applyOverlays(chunks.map((c) => ({ rgba: c.rgba, meta: { ...c.meta, sel: target } }))))
+                }
                 onError={showToast}
               />
             ) : (
@@ -1178,10 +1223,10 @@ export default function Editor() {
               <button className="ghost" disabled={busy || mode !== null || sel.length === 0} onClick={() => run({ op: "deleteUnselected", sel })} title="선택하지 않은 프레임 삭제">
                 <IconTrashX size={18} /><span className="lbl">선택 외 삭제</span>
               </button>
-              <button className="ghost" disabled={busy || mode !== null} onClick={() => setDialog("cut")} title="구간만 남기기 (X)">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => void replacePanel("cut")} title="구간만 남기기 (X)">
                 <IconScissors size={18} /><span className="lbl">구간 잘라내기</span>
               </button>
-              <button className="ghost" disabled={busy || mode !== null} onClick={() => setDialog("delay")} title="프레임 시간 설정">
+              <button className="ghost" disabled={busy || mode !== null} onClick={() => void replacePanel("delay")} title="프레임 시간 설정">
                 <IconClock size={18} /><span className="lbl">시간</span>
               </button>
               <span className="ed-speed" title="모든(선택) 프레임 속도">
@@ -1297,7 +1342,8 @@ export default function Editor() {
             saveWorkingRef.current = v;
           }}
           onSaveFinished={syncDirty}
-          onDeleteConfirmed={() => setSaveUncertain(true)}
+          onDeleteConfirmed={startDelete}
+          onDeleteFinished={finishDelete}
           onNewRecording={backToRecorder}
         />
       )}
@@ -1393,7 +1439,9 @@ export default function Editor() {
         <ManageDialog
           settings={settings}
           onClose={closeDialog}
-          onDeleteConfirmed={() => setSaveUncertain(true)}
+          onRenameFailed={syncDirty}
+          onDeleteConfirmed={startDelete}
+          onDeleteFinished={finishDelete}
           onEdit={(path) => {
             if (blockWhileAppending()) return;
             // 다른 작업(저장·편집)이 도는 중에 새 파일을 열면 두 작업이 겹친다
@@ -1410,28 +1458,34 @@ export default function Editor() {
           settings={settings}
           onClose={() => setDialog(null)}
           onExport={async (dir, prefix, format, openAfter) => {
-            if (busy) return;
+            if (busyRef.current || deletingRef.current) return;
+            const id = openId.current;
+            const revision = view.revision;
             setBusy(true);
             setBusyText("이미지 내보내는 중…");
             try {
-              let n = await api.exportFrames(target, dir, prefix, format);
+              let n = await api.exportFrames(target, dir, prefix, format, revision);
+              if (id !== openId.current) return;
               if (typeof n !== "number") {
                 const count = Object.keys(n.conflicts).length;
                 const warning = n.inProject ? " 현재 작업의 저장본도 포함돼 있습니다. 덮어쓴 파일에는 각각 한 장만 남습니다." : "";
                 if (!(await confirmAsk(`같은 이름의 파일이 ${count}개 있습니다.${warning} 덮어쓸까요?`, "덮어쓰기"))) return;
+                if (id !== openId.current) return;
                 if (n.inProject) setSaveUncertain(true);
-                n = await api.exportFrames(target, dir, n.prefix, format, n.conflicts).finally(syncDirty);
+                n = await api.exportFrames(target, dir, n.prefix, format, revision, n.conflicts).finally(syncDirty);
               }
-              if (typeof n !== "number") return;
+              if (id !== openId.current || typeof n !== "number") return;
               setDialog(null);
               showToast(`${n}장을 내보냈습니다`);
               if (openAfter) await api.revealFile(dir);
             } catch (e) {
               // 원본을 복원할 수 없을 때 안내하는 폴더를 읽고 복사할 수 있게 한다.
-              await alertAsk(errText(e));
+              if (id === openId.current) await alertAsk(errText(e));
             } finally {
-              setBusy(false);
-              setBusyText("처리 중…");
+              if (id === openId.current) {
+                setBusy(false);
+                setBusyText("처리 중…");
+              }
             }
           }}
         />
@@ -1448,6 +1502,12 @@ export default function Editor() {
             }}
           />
         </ModalInPanel.Provider>
+      )}
+      {loadError !== null && (
+        <Modal title="작업을 불러오지 못했습니다" cancelOnly hideCancel onClose={() => {}} onOk={() => void load()} okText="다시 불러오기">
+          <p>{loadError}</p>
+          <p>작업을 보호하기 위해 편집과 종료를 잠시 중단했습니다.</p>
+        </Modal>
       )}
       {dialog === "settings" && settings && (
         <SettingsDialog

@@ -143,6 +143,10 @@ export default function Recorder() {
       if (applied) return showNotice(errText(e));
       // 끄려던 소리가 그대로 녹음되지 않게 카운트다운도 멈춘다
       cancelCountdown();
+      if (applied === null) {
+        showNotice(`실제 설정을 확인하지 못했습니다. 녹화를 누르면 먼저 설정을 다시 확인합니다 (${errText(e)})`);
+        return;
+      }
       showNotice(`설정을 저장하지 못해 이전 값으로 되돌렸습니다. 확인한 뒤 녹화해 주세요 (${errText(e)})`);
     },
   }));
@@ -239,7 +243,8 @@ export default function Recorder() {
   }, [bottom, fullMonitor, barVisible]);
 
   useEffect(() => {
-    void settingsSync.refresh();
+    const refresh = () => void settingsSync.refresh().catch((e) => showNotice(errText(e)));
+    refresh();
     api.getFullCapture().then(setFullMonitor);
     // 처음 요청한 상태가 늦게 도착해서 더 최근 녹화 알림을 덮지 않게 한다.
     let updated = false;
@@ -254,13 +259,13 @@ export default function Recorder() {
       listen<string>("notice", (e) => {
         void win.isVisible().then((v) => v && showNotice(e.payload));
       }),
-      listen("settings-changed", () => void settingsSync.refresh()),
+      listen("settings-changed", refresh),
     ];
     return () => {
       updated = true;
       un.forEach((p) => p.then((f) => f()));
     };
-  }, [showNotice]);
+  }, [showNotice, settingsSync]);
 
   useEffect(() => {
     relayout();
@@ -396,21 +401,27 @@ export default function Recorder() {
   }, [timerDraft, invalidTimer, selectedSec]);
 
   const beginRecord = useCallback(async () => {
-    if (startPending.current) return;
+    if (startPending.current || !settings) return;
+    const expectedAudio = settings.recDirectSave && settings.recDirectSaveAudio;
     startPending.current = true;
     startCancelled.current = false;
     try {
       setPreparing(true);
-      // 막 바꾼 설정이 적용된 뒤에 시작한다. 저장에 실패했으면 화면이 이전 값으로 돌아갔으므로 시작하지 않는다.
-      if (!(await settingsSync.settled()) || startCancelled.current) return;
-      await api.recStart(selectedSec);
+      const actual = await settingsSync.settled();
+      if (!actual || startCancelled.current) return;
+      // 버튼을 누를 때 보던 소리 설정이 달라졌다면 새 값을 보여 준 뒤 다시 시작하게 한다.
+      if (expectedAudio !== (actual.recDirectSave && actual.recDirectSaveAudio)) {
+        showNotice("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요");
+        return;
+      }
+      await api.recStart(selectedSec, expectedAudio);
     } catch (e) {
       showNotice(errText(e));
     } finally {
       startPending.current = false;
       setPreparing(false);
     }
-  }, [selectedSec, showNotice]);
+  }, [selectedSec, settings, settingsSync, showNotice]);
 
   const toggleRecord = useCallback(async () => {
     if (recording || startPending.current) {

@@ -14,7 +14,11 @@ function harness(replies = []) {
   const h = { rust, screen: { ...rust }, notices: [], sent: [], started: [], stops: 0, countdowns: 0, hold: null };
   const recorder = open("Recorder.tsx");
   const api = {
-    getSettings: async () => structuredClone(rust),
+    getSettings: async () => {
+      await h.readHold;
+      if (h.readError) throw h.readError;
+      return structuredClone(rust);
+    },
     setSettings: async (next) => {
       h.sent.push(structuredClone(next));
       const reply = replies.shift();
@@ -22,7 +26,9 @@ function harness(replies = []) {
       if (reply !== "디스크") Object.assign(rust, structuredClone(next), { recentFiles: ["새 파일"] });
       if (reply) throw reply;
     },
-    recStart: async () => { h.started.push(structuredClone(rust)); },
+    recStart: async (_timer, audio) => {
+      h.started.push({ ...structuredClone(rust), expectedAudio: audio });
+    },
     recStop: async () => { h.stops++; },
   };
   const scope = {
@@ -39,7 +45,8 @@ function harness(replies = []) {
   h.save = recorder.run(recorder.variable("saveSettings"), scope);
   const startPending = { current: false }, startCancelled = { current: false };
   const begin = { ...scope, startPending, startCancelled, setPreparing() {}, selectedSec: null };
-  h.begin = recorder.run(recorder.variable("beginRecord"), begin);
+  const start = recorder.variable("beginRecord");
+  h.begin = () => recorder.run(start, { ...begin, settings: h.screen })();
   h.toggle = recorder.run(recorder.variable("toggleRecord"), {
     ...begin, recording: false, countdownTimer: { current: null }, invalidTimer: false, applyTimer() {},
     settings: { recCountdownSec: 0 }, beginRecord: h.begin,
@@ -141,15 +148,69 @@ test("실패한 뒤 실제 설정을 읽지 못하면 다시 읽을 때까지 �
   let broken = false, shown;
   const sync = createSettingsSync({
     load: async () => { if (broken) throw "읽기 실패"; return { sound: true }; },
-    store: async () => { throw "디스크"; }, show: (s) => { shown = s; }, fail: (_e, applied) => assert.equal(applied, false),
+    store: async () => { throw "디스크"; }, show: (s) => { shown = s; }, fail: (_e, applied) => assert.equal(applied, null),
   });
   await sync.refresh();
   broken = true;
   assert.equal(await sync.save({ sound: false }), false);
   await assert.rejects(sync.settled(), /읽기 실패/);
   broken = false;
-  assert.equal(await sync.settled(), true);
+  assert.deepEqual(await sync.settled(), { sound: true });
   assert.deepEqual(shown, { sound: true });
+});
+
+test("다른 창의 설정을 기다리는 동안 녹음이 켜지면 첫 클릭은 취소하고 새 값을 확인한다", async () => {
+  for (const changed of [false, true]) {
+    const h = harness();
+    h.rust.recDirectSaveAudio = false;
+    await h.ready();
+    const pending = Promise.withResolvers();
+    h.readHold = pending.promise;
+    h.rust.recDirectSaveAudio = changed;
+    const refresh = h.sync.refresh();
+    const first = h.begin();
+    await tick();
+    assert.equal(h.started.length, 0);
+    pending.resolve();
+    await Promise.all([refresh, first]);
+    assert.equal(h.screen.recDirectSaveAudio, changed);
+    if (changed) {
+      assert.equal(h.started.length, 0);
+      assert.match(h.notices.join(), /소리 설정/);
+      await h.begin();
+    }
+    assert.deepEqual(h.started.map((s) => s.expectedAudio), [changed]);
+  }
+});
+
+test("다른 창의 설정 읽기를 기다리다가 정지하면 늦은 응답이 와도 시작하지 않는다", async () => {
+  const h = harness();
+  await h.ready();
+  const pending = Promise.withResolvers();
+  h.readHold = pending.promise;
+  const refresh = h.sync.refresh();
+  const first = h.toggle();
+  await tick();
+  await h.toggle();
+  pending.resolve();
+  await Promise.all([refresh, first]);
+  assert.equal(h.stops, 1);
+  assert.equal(h.started.length, 0);
+});
+
+test("녹음 끄기 저장과 재조회가 모두 실패하면 다음 시작은 실제 상태만 확인한다", async () => {
+  const h = harness(["디스크"]);
+  await h.ready();
+  h.readError = "읽기 실패";
+  assert.equal(await h.change({ recDirectSaveAudio: false }), false);
+  assert.equal(h.screen.recDirectSaveAudio, false);
+  assert.match(h.notices.at(-1), /실제 설정을 확인하지 못했습니다/);
+  h.readError = null;
+  await h.toggle();
+  assert.equal(h.started.length, 0);
+  assert.equal(h.screen.recDirectSaveAudio, true);
+  await h.toggle();
+  assert.deepEqual(h.started.map((s) => s.expectedAudio), [true]);
 });
 
 test("목록에 없는 FPS를 쓰는 중에도 직접 입력을 다시 고를 수 있다", () => {
@@ -168,6 +229,24 @@ test("목록에 없는 FPS를 쓰는 중에도 직접 입력을 다시 고를 �
     select.props.onChange({ target: { value: "60" } });
     assert.deepEqual([drafts, saved], [[String(fps)], [60]]);
   }
+});
+
+test("가져오기에 성공하면 설정 창과 편집 창 모두 실제 적용한 소리와 최근 파일을 쓴다", async () => {
+  const dialog = open("SettingsDialog.tsx");
+  const applied = { fps: 24, recDirectSave: false, recDirectSaveAudio: false, recentFiles: ["최근.gif"] };
+  let draft, editor, error;
+  const click = dialog.run(dialog.click("api.importSettings"), {
+    api: {
+      pickFile: async () => "설정.json", getSettings: async () => ({ fps: 30 }),
+      importSettings: async () => applied,
+    },
+    setS: (s) => { draft = s; }, onSaved: (s) => { editor = s; },
+    setError: (e) => { error = e; }, errText, alertAsk() {},
+  });
+  await click();
+  assert.equal(error, null);
+  assert.deepEqual(draft, applied);
+  assert.deepEqual(editor, applied);
 });
 
 test("설정 가져오기가 단축키에서 실패하면 적용된 값을 보여 주고 다른 실패에서는 고치던 값을 남긴다", async () => {

@@ -43,7 +43,7 @@ pub fn delete(path: &Path, version: &str, to_bin: bool, recycle: impl FnOnce(&st
     .map_err(err)
 }
 
-pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<String> {
+pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<Option<String>> {
     let file = checked(old, version, false)?;
     // 새 이름 뒤까지 들어갈 정렬된 공간을 마련한다. 기존 파일을 교체하는 옵션은 켜지 않는다.
     let name: Vec<u16> = new.as_os_str().encode_wide().collect();
@@ -58,7 +58,7 @@ pub fn rename(old: &Path, new: &Path, version: &str) -> CmdResult<String> {
     }
     .map_err(|e| if new.exists() { "같은 이름의 파일이 이미 있습니다".into() } else { err(e) })?;
     // 긴 이름으로 바꿨을 때 파일 번호도 달라질 수 있다. 확인한 파일을 계속 사용한다.
-    Ok(export::media_version(&file).unwrap_or_else(|_| version.to_owned()))
+    Ok(export::media_version(&file).ok())
 }
 
 #[cfg(test)]
@@ -133,7 +133,7 @@ mod tests {
         assert!(!p.dirty);
         let src = dir.join("둘째 장.png");
         let dest = dir.join("새 이름.png");
-        let renamed = rename(&src, &dest, &versions[1]).unwrap();
+        let renamed = rename(&src, &dest, &versions[1]).unwrap().unwrap();
         p.renamed_file(&versions[1], &renamed);
         let files = read_media_files(dir.to_string_lossy().into()).unwrap();
         let token = files.iter().find(|e| e.name == "새 이름.png").unwrap().version.as_deref().unwrap();

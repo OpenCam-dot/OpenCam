@@ -468,10 +468,19 @@ fn prepare_video(
     Ok(PreparedVideo { settings: s, encoder, capturer, direct, audio, audio_warning })
 }
 
+// 녹화 버튼을 누를 때 보인 소리 설정을 장치 준비 전과 실제 시작 직전에 모두 확인한다.
+fn check_recording_audio(s: &Settings, expected_audio: bool) -> CmdResult<()> {
+    if (s.rec_direct_save && s.rec_direct_save_audio) != expected_audio {
+        return Err("소리 설정이 바뀌었습니다. 확인한 뒤 다시 녹화해 주세요".into());
+    }
+    Ok(())
+}
+
 fn start_recording(
     app: &AppHandle,
     prepared: Option<PreparedVideo>,
     timer_ms: Option<u64>,
+    expected_audio: bool,
 ) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let mut slot = state.recorder.lock();
@@ -498,6 +507,7 @@ fn start_recording(
         }
     }
     let s = state.settings.lock().clone();
+    check_recording_audio(&s, expected_audio)?;
     let ready = if let Some(ready) = prepared {
         let before = &ready.settings;
         if ready.capturer.region() != region
@@ -698,7 +708,7 @@ fn show_editor(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
+async fn rec_start(app: AppHandle, timer_sec: Option<u32>, expected_audio: bool) -> CmdResult<()> {
     let timer_ms = recorder::timer_ms(timer_sec).map_err(err)?;
     let state = app.state::<AppState>();
     let Some(_preparing) = StartPermit::acquire(&state.preparing) else { return Ok(()) };
@@ -708,6 +718,7 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
         return Ok(());
     }
     let s = state.settings.lock().clone();
+    check_recording_audio(&s, expected_audio)?;
     let prepared = if s.rec_direct_save && s.mp4_gpu {
         // 장치 확인을 기다리는 동안 창과 단축키를 막지 않는다. 소리도 검사 뒤부터 받는다.
         let r = capture_rect(&app)?;
@@ -729,6 +740,7 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
         if *state.preparing.lock() != Preparation::Checking {
             return Ok(());
         }
+        check_recording_audio(&state.settings.lock(), expected_audio)?;
         let capturer = capturer.map_err(err)?;
         let ready = tauri::async_runtime::spawn_blocking(move || prepare_video(capturer, s, enc))
             .await
@@ -744,7 +756,7 @@ async fn rec_start(app: AppHandle, timer_sec: Option<u32>) -> CmdResult<()> {
     let handle = app.clone();
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     app.run_on_main_thread(move || {
-        let _ = tx.try_send(start_recording(&handle, prepared, timer_ms));
+        let _ = tx.try_send(start_recording(&handle, prepared, timer_ms, expected_audio));
     })
     .map_err(err)?;
     rx.recv().await.ok_or_else(|| "녹화 시작 결과를 받지 못했습니다".to_string())?
@@ -814,12 +826,19 @@ fn write_new_recording_png(path: &Path, width: u32, height: u32, rgba: &[u8]) ->
     .map_err(|e| format!("{e:#}"))
 }
 
+fn prepare_quit(state: &AppState, expected: OpenTarget) -> CmdResult<()> {
+    let p = state.project.lock();
+    expected.check(&p)?;
+    state.recovery_stop.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 /// 프로그램 끝내기 (편집 창을 닫을 때)
 #[tauri::command]
-fn quit_app(app: AppHandle, state: State<AppState>) {
+fn quit_app(app: AppHandle, state: State<AppState>, expected: OpenTarget) -> CmdResult<()> {
+    prepare_quit(&state, expected)?;
     // 정상 종료: 자동 저장해 둔 작업은 지운다 (남아 있으면 다음에 켤 때 비정상 종료로 본다)
     {
-        state.recovery_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut stopped = state.recovery_io.lock();
         *stopped = true;
         if let Err(e) = recovery::clear_current(&recovery::current(&recovery::root())) {
@@ -827,6 +846,7 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
         }
     }
     app.exit(0);
+    Ok(())
 }
 
 /// 창을 띄우는 동안 잠금을 잡지 않는다. 그사이 작업이 바뀌면 편집본과 복구본을 그대로 둔다.
@@ -882,21 +902,26 @@ fn auto_edit_memory_mb() -> u32 {
     edit_memory::automatic_mb()
 }
 
+fn commit_settings(
+    current: &Mutex<Settings>,
+    mut next: Settings,
+    save: impl FnOnce(&Settings) -> anyhow::Result<()>,
+) -> CmdResult<()> {
+    // 나중에 MP4 저장만 켰는데 소리까지 들어가는 일이 없도록 한다.
+    next.rec_direct_save_audio &= next.rec_direct_save;
+    let mut guard = current.lock();
+    // 목록은 저장·열기 때만 바꾼다. 가져온 설정이나 다른 창의 옛 목록으로 덮지 않는다.
+    next.recent_files = guard.recent_files.clone();
+    save(&next).map_err(err)?;
+    *guard = next;
+    Ok(())
+}
+
 #[tauri::command]
-fn set_settings(app: AppHandle, state: State<AppState>, mut settings: Settings) -> CmdResult<()> {
-    // 소리는 바로 저장하는 MP4에만 들어간다. MP4 저장을 끄면 소리 넣기도 같이 꺼 둔다
-    // (나중에 MP4 저장만 켰는데 소리가 말없이 들어가는 일이 없게).
-    settings.rec_direct_save_audio &= settings.rec_direct_save;
+fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<()> {
     let on_top = settings.always_on_top;
     let enable_undo = settings.enable_undo;
-    {
-        let mut guard = state.settings.lock();
-        // 최근 파일 목록은 저장·열기 때 이쪽에서만 바꾼다. 창이 들고 있던 옛 목록으로 덮으면
-        // 설정 스위치 하나만 눌러도 방금 저장한 파일이 목록에서 사라졌다.
-        settings.recent_files = guard.recent_files.clone();
-        settings::save(&settings).map_err(err)?;
-        *guard = settings;
-    }
+    commit_settings(&state.settings, settings, settings::save)?;
     state.project.lock().set_undo_enabled(enable_undo);
     if let Ok(r) = recorder_window(&app) {
         let _ = r.set_always_on_top(on_top);
@@ -1187,8 +1212,8 @@ fn default_save_path(state: State<AppState>, ext: String) -> String {
 }
 
 #[tauri::command(async)]
-fn pick_save_path(app: AppHandle, current: String, ext: String) -> Option<SaveChoice> {
-    pick_save_file(app, current, vec![(ext.to_uppercase(), vec![ext])])
+fn pick_save_path(app: AppHandle, window: WebviewWindow, current: String, ext: String) -> Option<SaveChoice> {
+    pick_save_file(app, window, current, vec![(ext.to_uppercase(), vec![ext])])
 }
 
 #[tauri::command(async)]
@@ -1249,11 +1274,18 @@ fn write_protected<T>(
     confirmed: &export::Overwrites,
     write: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let originals: Vec<_> = {
+    let (revision, originals) = {
         let p = project.lock();
-        confirmed.iter().filter(|(_, version)| p.is_saved_file(version)).collect()
+        let originals: Vec<_> = confirmed.iter().filter(|(_, version)| p.is_saved_file(version)).collect();
+        (p.revision, originals)
     };
     let result = write();
+    if result.as_ref().is_err_and(|e| e.is::<export::UnverifiedMove>()) {
+        let mut p = project.lock();
+        if p.revision == revision && !p.frames.is_empty() {
+            p.dirty = true;
+        }
+    }
     for (path, version) in originals {
         // 실패해도 원본을 되돌리지 못했을 수 있다. 그대로 남아 있으면 상태를 바꾸지 않는다.
         if result.is_ok() || export::media_version_at(path).as_ref().ok() != Some(version) {
@@ -1393,12 +1425,28 @@ fn managed_file(path: &str) -> CmdResult<PathBuf> {
 /// 영구 삭제 경고 창이 떠 있는 동안 편집 창이 멈추지 않게 창 스레드 밖에서 실행한다.
 #[tauri::command(async)]
 fn delete_file(app: AppHandle, state: State<AppState>, path: String, version: String) -> CmdResult<()> {
-    state.project.lock().deleting_file(&version);
-    let file = managed_file(&path)?;
     let to_bin = state.settings.lock().delete_to_recycle_bin;
     // 경고가 편집 창 뒤에 숨지 않게 한다
     let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
-    file_actions::delete(&file, &version, to_bin, |path| recycle(path, owner))
+    delete_project_file(&state.project, &path, &version, to_bin, |path| recycle(path, owner))
+}
+
+fn delete_project_file(
+    project: &Mutex<Project>,
+    path: &str,
+    version: &str,
+    to_bin: bool,
+    recycle: impl FnOnce(&str) -> CmdResult<()>,
+) -> CmdResult<()> {
+    let result = managed_file(path).and_then(|file| file_actions::delete(&file, version, to_bin, recycle));
+    // Windows에서 취소하고 같은 파일이 그대로 남은 경우만 건너뛴다.
+    // 앞선 파일을 지웠거나 이미 편집 중이었다면 기존 보호를 풀지 않는다.
+    let unchanged = matches!(&result, Err(e) if e.is_empty())
+        && export::media_version_at(Path::new(path)).as_deref().ok() == Some(version);
+    if !unchanged {
+        project.lock().deleting_file(version);
+    }
+    result
 }
 
 /// 평소에는 묻지 않고 휴지통으로 보낸다. 휴지통을 쓸 수 없는 드라이브나 너무 큰 파일이라 영구 삭제될 때만
@@ -1936,8 +1984,17 @@ fn rename_project_file(project: &Mutex<Project>, path: String, new_name: String,
     }
     let new = old.with_file_name(name);
     let renamed = file_actions::rename(&old, &new, &version)?;
-    project.lock().renamed_file(&version, &renamed);
+    track_renamed_file(&mut project.lock(), &version, renamed.as_deref())?;
     Ok(new.to_string_lossy().into_owned())
+}
+
+fn track_renamed_file(p: &mut Project, old: &str, renamed: Option<&str>) -> CmdResult<()> {
+    let Some(version) = renamed else {
+        p.deleting_file(old);
+        return Err("이름은 바뀌었지만 파일 정보를 확인할 수 없습니다. 목록을 새로 고쳐 주세요".into());
+    };
+    p.renamed_file(old, version);
+    Ok(())
 }
 
 /// 관리 화면 미리보기용 파일 내용 (100MB 이하)
@@ -2006,9 +2063,24 @@ fn write_image(path: &std::path::Path, w: u32, h: u32, rgba: &[u8], jpg_quality:
     Ok(())
 }
 
+// 경로나 덮어쓰기를 고르는 동안 작업이 바뀌었으면 같은 번호의 다른 프레임을 저장하지 않는다.
+fn frames_for_export(p: &Project, revision: u64, indices: &[usize]) -> CmdResult<Vec<frame::Frame>> {
+    if p.revision != revision {
+        return Err("편집 내용이 바뀌었습니다. 저장할 프레임을 다시 골라 주세요".into());
+    }
+    indices.iter().map(|&i| p.frames.get(i).cloned().ok_or_else(|| "프레임이 없습니다".into())).collect()
+}
+
 #[tauri::command]
-fn save_frame_image(state: State<AppState>, index: usize, path: String, version: Option<String>) -> CmdResult<()> {
-    let f = state.project.lock().frames.get(index).cloned().ok_or("프레임이 없습니다")?;
+fn save_frame_image(
+    state: State<AppState>,
+    index: usize,
+    path: String,
+    version: Option<String>,
+    revision: u64,
+) -> CmdResult<()> {
+    let frames = frames_for_export(&state.project.lock(), revision, &[index])?;
+    let f = &frames[0];
     let q = state.settings.lock().jpg_export_quality;
     write_chosen(&state.project, path.into(), version, |p| write_image(p, f.width, f.height, &f.rgba(), q))
         .map_err(|e| format!("{e:#}"))
@@ -2034,13 +2106,12 @@ async fn export_frames(
     dir: String,
     prefix: String,
     format: String,
+    revision: u64,
     confirmed: Option<export::Overwrites>,
 ) -> CmdResult<FrameExport> {
     let (frames, q) = {
         let state = app.state::<AppState>();
-        let p = state.project.lock();
-        let frames =
-            indices.iter().map(|&i| p.frames.get(i).cloned()).collect::<Option<Vec<_>>>().ok_or("프레임이 없습니다")?;
+        let frames = frames_for_export(&state.project.lock(), revision, &indices)?;
         let q = state.settings.lock().jpg_export_quality;
         (frames, q)
     };
@@ -2086,9 +2157,14 @@ type SaveChoice = (String, Option<String>, bool);
 
 /// 저장 대화상자에서 고른 경로, 파일 정보, 현재 작업의 저장본인지 여부.
 #[tauri::command(async)]
-fn pick_save_file(app: AppHandle, current: String, filters: Vec<(String, Vec<String>)>) -> Option<SaveChoice> {
+fn pick_save_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    current: String,
+    filters: Vec<(String, Vec<String>)>,
+) -> Option<SaveChoice> {
     let cur = PathBuf::from(&current);
-    let mut d = app.dialog().file();
+    let mut d = app.dialog().file().set_parent(&window);
     for (name, exts) in &filters {
         let e: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
         d = d.add_filter(name, &e);
@@ -2196,8 +2272,9 @@ fn write_settings(
 fn import_settings(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<Settings> {
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let s = settings::from_json(&text).map_err(|e| format!("OpenCam 설정 파일이 아닙니다: {e}"))?;
-    set_settings(app, state, s.clone())?;
-    Ok(s)
+    // 소리 설정과 최근 파일 목록은 적용 과정에서 달라질 수 있다.
+    set_settings(app, state.clone(), s)?;
+    Ok(get_settings(state))
 }
 
 /// 동영상 구간 고르기용 장면 미리보기
@@ -3004,6 +3081,126 @@ mod tests {
     fn open_target(state: &AppState) -> OpenTarget {
         let p = state.project.lock();
         OpenTarget { revision: p.revision, dirty: p.dirty }
+    }
+
+    #[test]
+    fn quit_requires_the_same_project_and_discard_decision() {
+        let state = AppState::new(Settings::default());
+        let empty = open_target(&state);
+        state.project.lock().load(open_frames(1));
+        let clean = open_target(&state);
+        state.project.lock().dirty = true;
+        for stale in [empty, clean] {
+            assert!(prepare_quit(&state, stale).is_err());
+            assert!(!state.recovery_stop.load(Ordering::SeqCst));
+            assert_eq!(state.project.lock().frames_for_autosave().len(), 1);
+        }
+        prepare_quit(&state, open_target(&state)).unwrap();
+        assert!(state.recovery_stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn export_rejects_matching_indices_after_switching_projects() {
+        let mut p = Project::default();
+        p.load(open_frames(1));
+        let before = p.revision;
+        p.load(open_frames(2));
+        for indices in [&[0][..], &[0, 0]] {
+            assert!(frames_for_export(&p, before, indices).is_err());
+            assert_eq!(frames_for_export(&p, p.revision, indices).unwrap()[0].rgba()[0], 2);
+        }
+        assert!(frames_for_export(&p, p.revision, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn imported_settings_preserve_recent_files_and_only_commit_after_saving() {
+        let current = Mutex::new(Settings { recent_files: vec!["최근.gif".into()], ..Settings::default() });
+        let imported = settings::from_json(
+            r#"{"fps":24,"recentFiles":["옛 파일.gif"],"recDirectSave":false,"recDirectSaveAudio":true}"#,
+        )
+        .unwrap();
+        let old_fps = current.lock().fps;
+        assert!(commit_settings(&current, imported.clone(), |_| anyhow::bail!("저장 실패")).is_err());
+        assert_eq!(current.lock().fps, old_fps);
+        commit_settings(&current, imported, |saved| {
+            assert_eq!(saved.recent_files, ["최근.gif"]);
+            assert!(!saved.rec_direct_save_audio);
+            Ok(())
+        })
+        .unwrap();
+        let actual = current.lock();
+        assert_eq!(actual.fps, 24);
+        assert_eq!(actual.recent_files, ["최근.gif"]);
+        assert!(!actual.rec_direct_save_audio);
+    }
+
+    #[test]
+    fn recording_audio_must_match_the_display_even_after_import() {
+        let mut s = settings::from_json(r#"{"recDirectSave":false,"recDirectSaveAudio":true}"#).unwrap();
+        assert!(!s.rec_direct_save_audio);
+        s.rec_direct_save = true;
+        assert!(check_recording_audio(&s, false).is_ok());
+        assert!(check_recording_audio(&s, true).is_err());
+        s.rec_direct_save_audio = true;
+        assert!(check_recording_audio(&s, false).is_err());
+        assert!(check_recording_audio(&s, true).is_ok());
+    }
+
+    #[test]
+    fn unreadable_saved_id_protects_the_exported_revision_only() {
+        for changed in [true, false] {
+            let project = Mutex::new(Project::default());
+            project.lock().load(open_frames(1));
+            let result = write_protected(&project, &export::Overwrites::new(), || {
+                if changed {
+                    project.lock().load(open_frames(2));
+                }
+                Err::<(), _>(anyhow::anyhow!("파일 번호 읽기 실패").context(export::UnverifiedMove("저장.png".into())))
+            });
+            assert!(result.is_err());
+            assert_eq!(project.lock().dirty, !changed);
+        }
+    }
+
+    #[test]
+    fn unverified_rename_protects_only_the_current_save() {
+        let mut p = Project::default();
+        p.mark_saved(p.revision, ["old".into()]);
+        assert!(track_renamed_file(&mut p, "other", None).is_err());
+        assert!(!p.dirty);
+        assert!(track_renamed_file(&mut p, "old", None).is_err());
+        assert!(p.dirty);
+    }
+
+    #[test]
+    fn cancelled_recycle_keeps_original_state_only_for_unchanged_files() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("opencam_cancel_recycle_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let files = ["1.png", "2.png"].map(|name| dir.join(name));
+        let versions = files.each_ref().map(|path| {
+            fs::write(path, b"original").unwrap();
+            export::media_version_at(path).unwrap()
+        });
+        let project = Mutex::new(Project::default());
+        project.lock().mark_saved(0, versions.clone());
+        let cancel = || {
+            delete_project_file(&project, files[1].to_str().unwrap(), &versions[1], true, |_| recycle_result(0, true))
+        };
+        assert_eq!(cancel(), Err(String::new()));
+        assert!(!project.lock().dirty);
+        delete_project_file(&project, files[0].to_str().unwrap(), &versions[0], false, |_| unreachable!()).unwrap();
+        assert_eq!(cancel(), Err(String::new()));
+        assert!(project.lock().dirty);
+        project.lock().mark_saved(0, versions.clone());
+        let changed = delete_project_file(&project, files[1].to_str().unwrap(), &versions[1], true, |path| {
+            fs::rename(path, dir.join("moved.png")).unwrap();
+            fs::write(path, b"changed").unwrap();
+            recycle_result(0, true)
+        });
+        assert_eq!(changed, Err(String::new()));
+        assert!(project.lock().dirty);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

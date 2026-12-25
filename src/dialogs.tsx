@@ -1,6 +1,6 @@
 // 편집 창의 작은 대화상자들.
 
-import { createContext, ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { createContext, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   api,
   EditOp,
@@ -64,10 +64,21 @@ export function Modal({
   className?: string;
 }) {
   const inPanel = useContext(ModalInPanel);
+  const root = useRef<HTMLDivElement>(null);
   const id = useRef(0);
   if (id.current === 0) id.current = nextModalId++;
   const blocked = okDisabled || !!disabledReason;
   useReportDirty(inPanel && !!dirty);
+
+  useLayoutEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    const previous = document.activeElement;
+    if (!el.contains(previous)) el.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, [inPanel]);
 
   useEffect(() => {
     const me = { id: id.current, inPanel };
@@ -81,10 +92,20 @@ export function Modal({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (modalStack[modalStack.length - 1]?.id !== id.current) return;
-      if (e.key === "Escape") {
+      if (e.key === "Tab" && root.current) {
+        // 확인 창이 겹치거나 모든 단추가 비활성화돼도 뒤쪽 창으로 포커스를 넘기지 않는다.
+        const el = root.current;
+        const items = Array.from(el.querySelectorAll<HTMLElement>(
+          "button, input, select, textarea, a[href], [tabindex], [contenteditable=true]",
+        )).filter((item) => item.tabIndex >= 0 && !item.matches(":disabled") && !item.closest("[inert]") && item.getClientRects().length);
+        const index = items.indexOf(document.activeElement as HTMLElement);
+        if (index < 0 || (e.shiftKey ? index === 0 : index === items.length - 1)) {
+          e.preventDefault();
+          (items[e.shiftKey ? items.length - 1 : 0] ?? el).focus();
+        }
+      } else if (e.key === "Escape") {
         if (!cancelOnly) onClose();
-      }
-      else if (e.key === "Enter" && onOk && !blocked && !["TEXTAREA", "BUTTON", "SELECT", "A"].includes((e.target as HTMLElement).tagName)) {
+      } else if (e.key === "Enter" && onOk && !blocked && !["TEXTAREA", "BUTTON", "SELECT", "A"].includes((e.target as HTMLElement).tagName)) {
         // 버튼에 포커스가 있을 때의 Enter는 그 버튼을 누르는 것이다 ("취소"에서 Enter를 쳐도 적용되던 것을 막는다)
         e.preventDefault();
         onOk();
@@ -118,7 +139,7 @@ export function Modal({
 
   return (
     <div className="modal-back" onMouseDown={(e) => !cancelOnly && e.target === e.currentTarget && onClose()}>
-      <div className={`modal ${wide ? "wide" : ""} ${className ?? ""}`} role="dialog" aria-label={title}>
+      <div className={`modal ${wide ? "wide" : ""} ${className ?? ""}`} ref={root} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title}>
         <h2>{title}</h2>
         <div className="modal-body">{children}</div>
         {onOk && (

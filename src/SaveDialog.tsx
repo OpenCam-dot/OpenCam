@@ -75,12 +75,15 @@ interface Props {
   onClose: () => void;
   onSaveFinished: () => Promise<void>;
   /** 삭제에 동의한 뒤에는 첫 파일부터 없어졌거나 교체됐을 수도 있다. */
-  onDeleteConfirmed: () => void;
+  onDeleteConfirmed: (inProject: boolean) => void;
+  onDeleteFinished: () => Promise<void>;
   onNewRecording: () => void;
   onSavingChange?: (saving: boolean) => void;
 }
 
-export default function SaveDialog({ settings, frames, onClose, onSaveFinished, onDeleteConfirmed, onNewRecording, onSavingChange }: Props) {
+export default function SaveDialog({
+  settings, frames, onClose, onSaveFinished, onDeleteConfirmed, onDeleteFinished, onNewRecording, onSavingChange,
+}: Props) {
   const [format, setFormat] = useState<Format>("webp");
   const [quality, setQuality] = useState(settings.webpQuality);
   const [fitBySize, setFitBySize] = useState(settings.fitBySize);
@@ -341,7 +344,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaveFinished, 
           </p>
         )}
         <div className="col">
-          <button className="primary" onClick={() => api.revealFile(done.paths[0]).catch((e) => setError(errText(e)))}>
+          <button className="primary" disabled={deleting} onClick={() => api.revealFile(done.paths[0]).catch((e) => setError(errText(e)))}>
             <IconFolderOpen size={18} />
             폴더 열기
           </button>
@@ -369,7 +372,7 @@ export default function SaveDialog({ settings, frames, onClose, onSaveFinished, 
             disabled={deleting}
             onClick={async () => {
               if (!(await confirmAsk("방금 저장한 파일을 지울까요?", "지우기"))) return;
-              onDeleteConfirmed();
+              onDeleteConfirmed(true);
               setDeleting(true);
               let deleted = 0;
               try {
@@ -377,15 +380,17 @@ export default function SaveDialog({ settings, frames, onClose, onSaveFinished, 
                   await api.deleteFile(path, done.versions[path]);
                   deleted++;
                 }
-                onClose();
               } catch (e) {
                 if (deleted) {
                   setDone({ ...done, paths: done.paths.slice(deleted), size: 0 });
                 }
                 setError(errText(e));
+                return;
               } finally {
+                await onDeleteFinished();
                 setDeleting(false);
               }
+              onClose();
             }}
           >
             <IconTrash size={18} />

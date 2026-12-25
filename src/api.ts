@@ -420,7 +420,7 @@ export const api = {
   captureWindowBounds: (id: string, pid: number) => invoke<{ rect: Rect; activated: boolean }>("capture_window_bounds", { id, pid }),
   beginAreaSelection: () => invoke<void>("begin_area_selection"),
   finishAreaSelection: (rect: Rect | null) => invoke<void>("finish_area_selection", { rect }),
-  recStart: (timerSec: number | null) => invoke<void>("rec_start", { timerSec }),
+  recStart: (timerSec: number | null, expectedAudio: boolean) => invoke<void>("rec_start", { timerSec, expectedAudio }),
   recStop: () => invoke<void>("rec_stop"),
   recPause: () => invoke<boolean>("rec_pause"),
   recStatus: () => invoke<RecStatus | null>("rec_status"),
@@ -428,7 +428,7 @@ export const api = {
   recSaveImage: () => invoke<string>("rec_save_image"),
   recSnapshotGlobalActive: () => invoke<boolean>("rec_snapshot_global_active"),
   showRecorder: (expected: OpenTarget) => invoke<number>("show_recorder", { expected }),
-  quitApp: () => invoke<void>("quit_app"),
+  quitApp: (expected: OpenTarget) => invoke<void>("quit_app", { expected }),
   recoveryList: () => invoke<RecoveryEntry[]>("recovery_list"),
   recoveryThumb: (id: string) => invoke<ArrayBuffer>("recovery_thumb", { id }),
   recoveryOpen: (id: string) => invoke<ProjectView>("recovery_open", { id }),
@@ -496,9 +496,10 @@ export const api = {
   fileBytes: (path: string) => invoke<ArrayBuffer>("file_bytes", { path }),
   copyFrameImage: (index: number) => invoke<void>("copy_frame_image", { index }),
   clipboardImagePng: () => invoke<ArrayBuffer>("clipboard_image_png"),
-  saveFrameImage: (index: number, [path, version]: SaveChoice) => invoke<void>("save_frame_image", { index, path, version }),
-  exportFrames: (indices: number[], dir: string, prefix: string, format: string, confirmed?: Overwrites) =>
-    invoke<number | { prefix: string; conflicts: Overwrites; inProject: boolean }>("export_frames", { indices, dir, prefix, format, confirmed }),
+  saveFrameImage: (index: number, [path, version]: SaveChoice, revision: number) =>
+    invoke<void>("save_frame_image", { index, path, version, revision }),
+  exportFrames: (indices: number[], dir: string, prefix: string, format: string, revision: number, confirmed?: Overwrites) =>
+    invoke<number | { prefix: string; conflicts: Overwrites; inProject: boolean }>("export_frames", { indices, dir, prefix, format, revision, confirmed }),
   pickSaveFile: (current: string, filters: FileFilter[]) => invoke<SaveChoice | null>("pick_save_file", { current, filters }),
   pickFile: (filters: FileFilter[]) => invoke<string | null>("pick_file", { filters }),
   readmeText: () => invoke<string>("readme_text"),
