@@ -979,21 +979,23 @@ fn change_settings(
     Ok(())
 }
 
+/// 반환값은 update_settings와 같다.
 #[tauri::command]
-fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<()> {
+fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<Option<String>> {
     commit_settings(&state.settings, settings, settings::save)?;
-    apply_settings(&app, &state)
+    Ok(apply_settings(&app, &state))
 }
 
-/// 녹화 창에서 바꾼 항목만 지금 설정에 합친다. 녹화 창이 아직 못 읽은 다른 창의 변경은 그대로 둔다.
+/// 화면에서 바꾼 항목만 지금 설정에 합친다. 그 화면이 아직 못 읽은 다른 창의 변경은 그대로 둔다.
+/// Err는 아무것도 저장하지 않았다는 뜻이다. 저장했지만 단축키를 등록하지 못했으면 Ok(Some(까닭))을 돌려준다.
 #[tauri::command]
-fn update_settings(app: AppHandle, state: State<AppState>, patch: SettingsPatch) -> CmdResult<()> {
+fn update_settings(app: AppHandle, state: State<AppState>, patch: SettingsPatch) -> CmdResult<Option<String>> {
     change_settings(&state.settings, |now| merge_settings(now, patch), settings::save)?;
-    apply_settings(&app, &state)
+    Ok(apply_settings(&app, &state))
 }
 
-/// 저장한 설정을 편집 기록·창·단축키에 적용하고 다른 창에 알린다.
-fn apply_settings(app: &AppHandle, state: &AppState) -> CmdResult<()> {
+/// 저장한 설정을 편집 기록·창·단축키에 적용하고 다른 창에 알린다. 단축키를 등록하지 못하면 까닭을 돌려준다.
+fn apply_settings(app: &AppHandle, state: &AppState) -> Option<String> {
     let (on_top, enable_undo) = {
         let s = state.settings.lock();
         (s.always_on_top, s.enable_undo)
@@ -1004,10 +1006,10 @@ fn apply_settings(app: &AppHandle, state: &AppState) -> CmdResult<()> {
     }
     // 단축키 등록이 실패해도 설정은 이미 바뀌었으므로 다른 창에 먼저 알린다.
     // 알리지 않으면 다른 창이 옛 설정을 들고 있다가 통째로 저장해 방금 바꾼 값을 되돌렸다.
-    let hotkeys = register_hotkeys(app);
+    let hotkey_error = register_hotkeys(app).err();
     // 편집 창은 되돌리기 사용 여부가 바뀐 때만 기록 상태를 다시 읽는다.
     let _ = app.emit("settings-changed", undo_changed);
-    hotkeys
+    hotkey_error
 }
 
 fn register_hotkeys(app: &AppHandle) -> CmdResult<()> {
@@ -2377,14 +2379,23 @@ fn write_settings(
     write_document(project, path.into(), version, &text).map_err(|e| format!("설정 정보를 내보내지 못했습니다. {e:#}"))
 }
 
-/// 설정 파일을 읽어 지금 설정으로 쓴다. 없는 항목은 기본값.
+/// 가져와서 이미 쓰고 있는 설정
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedSettings {
+    settings: Settings,
+    /// 설정은 적용했지만 단축키를 등록하지 못한 까닭
+    hotkey_error: Option<String>,
+}
+
+/// 설정 파일을 읽어 지금 설정으로 쓴다. 없는 항목은 기본값. Err면 지금 설정을 바꾸지 않았다.
 #[tauri::command]
-fn import_settings(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<Settings> {
+fn import_settings(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<ImportedSettings> {
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let s = settings::from_json(&text).map_err(|e| format!("OpenCam 설정 파일이 아닙니다: {e}"))?;
+    let hotkey_error = set_settings(app, state.clone(), s)?;
     // 소리 설정과 최근 파일 목록은 적용 과정에서 달라질 수 있다.
-    set_settings(app, state.clone(), s)?;
-    Ok(get_settings(state))
+    Ok(ImportedSettings { settings: get_settings(state), hotkey_error })
 }
 
 /// 동영상 구간 고르기용 장면 미리보기
@@ -2434,8 +2445,41 @@ fn begin_open(state: &AppState, expected: OpenTarget, use_current: bool) -> CmdR
     with_idle_project(state, expected, |p| if use_current { p.frames.clone() } else { vec![] })
 }
 
+/// 불러온 원본들. 번호를 읽지 못한 파일은 조용히 빼지 않고 이름을 남긴다.
+/// 그 파일은 지우거나 덮어써도 현재 작업의 원본인지 알 수 없다.
+#[derive(Default)]
+struct Originals {
+    versions: Vec<String>,
+    unverified: Vec<String>,
+}
+
+impl Originals {
+    fn read(paths: &[String]) -> Self {
+        let mut out = Self::default();
+        for path in paths {
+            match export::media_version_at(Path::new(path)) {
+                Ok(version) => out.versions.push(version),
+                Err(_) => out.unverified.push(file_name(path)),
+            }
+        }
+        out
+    }
+
+    /// 확인하지 못한 원본이 있을 때의 안내
+    fn notice(&self) -> Option<String> {
+        let first = self.unverified.first()?;
+        let more = match self.unverified.len() - 1 {
+            0 => String::new(),
+            n => format!(" 외 {n}개"),
+        };
+        Some(format!(
+            "원본 파일을 확인하지 못했습니다 ({first}{more}). 원본이 지워지거나 바뀌어도 알 수 없어 저장하지 않은 작업으로 보호합니다"
+        ))
+    }
+}
+
 enum OpenKind {
-    Files(Vec<String>),
+    Files(Originals),
     New,
     Edit,
 }
@@ -2449,20 +2493,25 @@ fn start_editing(
     kind: OpenKind,
 ) -> CmdResult<ProjectView> {
     with_idle_project(state, expected, |p| {
+        let mut messages: Vec<String> = warning.into_iter().collect();
         match kind {
             // 지금 영상을 넣은 콜라주는 한 번에 되돌릴 수 있게 한다.
             OpenKind::Edit => p.replace(frames),
             OpenKind::New | OpenKind::Files(_) => {
                 p.set_undo_enabled(state.settings.lock().enable_undo);
                 p.load(frames);
-                if let OpenKind::Files(versions) = kind {
-                    p.mark_saved(p.revision, versions);
+                if let OpenKind::Files(originals) = kind {
+                    let notice = originals.notice();
+                    // 번호를 읽은 원본은 계속 추적하고, 하나라도 읽지 못했으면 전체를 저장할 때까지 보호한다.
+                    p.mark_saved(p.revision, originals.versions);
+                    p.dirty = notice.is_some();
+                    messages.extend(notice);
                 } else {
                     p.dirty = true;
                 }
             }
         }
-        view(p, Some(vec![]), warning)
+        view(p, Some(vec![]), (!messages.is_empty()).then(|| messages.join("\n")))
     })
 }
 
@@ -2673,14 +2722,14 @@ async fn import_files(
     let only_path = (paths.len() == 1).then(|| paths[0].clone());
     let max = memory_limit(&app);
     let progress = import_progress(&app, Some(expected.revision));
-    let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
-        let versions = paths.iter().filter_map(|path| export::media_version_at(Path::new(path)).ok()).collect();
-        import::load_files(&paths, still_ms, fit, max, &progress).map(|loaded| (loaded, versions))
+    let (loaded, originals) = tauri::async_runtime::spawn_blocking(move || {
+        let originals = Originals::read(&paths);
+        import::load_files(&paths, still_ms, fit, max, &progress).map(|loaded| (loaded, originals))
     })
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
-    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(versions))?;
+    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(originals))?;
     if let Some(p) = only_path {
         record_recent(&app, Path::new(&p));
     }
@@ -2705,14 +2754,15 @@ async fn import_video(
     let recent_path = path.clone();
     let max = memory_limit(&app);
     let progress = import_progress(&app, Some(expected.revision));
-    let (loaded, versions) = tauri::async_runtime::spawn_blocking(move || {
-        let versions = export::media_version_at(Path::new(&path)).into_iter().collect();
-        import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress).map(|loaded| (loaded, versions))
+    let (loaded, originals) = tauri::async_runtime::spawn_blocking(move || {
+        let originals = Originals::read(std::slice::from_ref(&path));
+        import::load_video(&path, start_ms, end_ms, fps, width, height, max, &progress)
+            .map(|loaded| (loaded, originals))
     })
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))?;
-    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(versions))?;
+    let v = start_editing(&state, expected, loaded.frames, loaded.warning, OpenKind::Files(originals))?;
     record_recent(&app, Path::new(&recent_path));
     Ok(v)
 }
@@ -3196,6 +3246,11 @@ mod tests {
         OpenTarget { revision: p.revision, dirty: p.dirty }
     }
 
+    /// 번호를 모두 읽은 원본
+    fn opened_files(versions: &[&str]) -> OpenKind {
+        OpenKind::Files(Originals { versions: versions.iter().map(|v| v.to_string()).collect(), unverified: vec![] })
+    }
+
     #[test]
     fn quit_requires_the_same_project_and_discard_decision() {
         let state = AppState::new(Settings::default());
@@ -3245,6 +3300,19 @@ mod tests {
         assert_eq!(actual.fps, 24);
         assert_eq!(actual.recent_files, ["최근.gif"]);
         assert!(!actual.rec_direct_save_audio);
+    }
+
+    #[test]
+    fn imported_settings_report_the_hotkey_problem_beside_the_applied_values() {
+        let result = ImportedSettings {
+            settings: Settings { fps: 24, ..Settings::default() },
+            hotkey_error: Some("단축키를 등록하지 못했습니다".into()),
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["settings"]["fps"], 24);
+        assert_eq!(json["hotkeyError"], "단축키를 등록하지 못했습니다");
+        let json = serde_json::to_value(ImportedSettings { hotkey_error: None, ..result }).unwrap();
+        assert!(json["hotkeyError"].is_null());
     }
 
     #[test]
@@ -3545,7 +3613,7 @@ mod tests {
                 begin_open(s, before, false).unwrap();
                 reading.send(()).unwrap();
                 resume.recv().unwrap();
-                start_editing(s, before, open_frames(1), None, OpenKind::Files(vec!["old".into()]))
+                start_editing(s, before, open_frames(1), None, opened_files(&["old"]))
             });
             wait.recv().unwrap();
             {
@@ -3604,7 +3672,7 @@ mod tests {
     fn open_respects_saved_file_protection_and_collage_undo() {
         let state = AppState::new(Settings::default());
         let first = open_target(&state);
-        let opened = start_editing(&state, first, open_frames(1), None, OpenKind::Files(vec!["a".into()])).unwrap();
+        let opened = start_editing(&state, first, open_frames(1), None, opened_files(&["a"])).unwrap();
         assert!(!opened.dirty && !opened.can_undo);
         let saved = open_target(&state);
         assert_eq!(begin_open(&state, saved, true).unwrap()[0].rgba()[0], 1);
@@ -3619,6 +3687,62 @@ mod tests {
         assert_eq!(state.project.lock().frames[0].rgba()[0], 1);
         let blank = start_editing(&state, open_target(&state), open_frames(4), None, OpenKind::New).unwrap();
         assert!(blank.dirty && !blank.can_undo && !blank.can_redo);
+    }
+
+    #[test]
+    fn unverified_originals_protect_the_opened_work_until_a_full_save() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("opencam_unverified_original_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        // 만들지 않은 파일은 번호를 읽을 수 없다. 프레임은 정상으로 읽힌 것으로 한다.
+        let cases: [(&[&str], &[&str]); 6] = [
+            (&["그림.webp"], &["그림.webp"]),
+            (&["1.png", "2.png", "3.png"], &["2.png"]),
+            (&["1.png", "2.png", "3.png"], &["1.png", "2.png", "3.png"]),
+            (&["영상.mp4"], &["영상.mp4"]),
+            (&["1.png", "2.png"], &[]),
+            (&["영상.mp4"], &[]),
+        ];
+        for (names, missing) in cases {
+            let paths: Vec<_> = names.iter().map(|n| path(n)).collect();
+            for name in names.iter().filter(|n| !missing.contains(n)) {
+                fs::write(dir.join(name), name.as_bytes()).unwrap();
+            }
+            for warning in [None, Some("앞쪽만 불러왔습니다".to_string())] {
+                let state = AppState::new(Settings::default());
+                let originals = Originals::read(&paths);
+                assert_eq!(originals.unverified, missing);
+                let kind = OpenKind::Files(originals);
+                let opened = start_editing(&state, open_target(&state), open_frames(1), warning.clone(), kind).unwrap();
+                assert_eq!(opened.dirty, !missing.is_empty());
+                let message = opened.message.unwrap_or_default();
+                assert!(message.starts_with(warning.as_deref().unwrap_or_default()));
+                match missing {
+                    [] => assert_eq!(message, warning.unwrap_or_default()),
+                    [first, ..] => assert!(message.contains(first) && message.contains("보호합니다"), "{message}"),
+                }
+                assert_eq!(message.contains("외 2개"), missing.len() == 3);
+
+                // 화면이 저장된 작업으로 잘못 알고 있어도 버리지 못한다.
+                let clean = OpenTarget { revision: opened.revision, dirty: false };
+                assert_eq!(begin_open(&state, clean, false).is_ok(), missing.is_empty());
+                // 번호를 읽은 다른 원본은 그대로 찾고, 지우면 보호한다.
+                for name in names.iter().filter(|n| !missing.contains(n)) {
+                    let version = export::media_version_at(&dir.join(name)).unwrap();
+                    assert!(state.project.lock().is_saved_file(&version));
+                    state.project.lock().deleting_file(&version);
+                    assert!(state.project.lock().dirty);
+                }
+                // 전체를 저장하면 풀린다.
+                state.project.lock().mark_saved(opened.revision, ["saved".into()]);
+                begin_open(&state, clean, false).unwrap();
+            }
+            for name in names.iter().filter(|n| !missing.contains(n)) {
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

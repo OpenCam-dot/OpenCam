@@ -75,19 +75,35 @@ function harness(replies = []) {
 
   /** 처음 설정을 읽는 화면. 녹화 단추와 F2가 함께 쓰는 toggleRecord를 지금 화면 값으로 실행한다. */
   h.first = () => {
-    h.screen = null;
-    h.loadError = null;
+    Object.assign(h, { screen: null, loadError: null, layout: null, layoutError: null, layoutReads: 0 });
     const load = {
-      ...begin, loaded: { get current() { return h.screen !== null; } },
-      setLoadError(e) { h.loadError = e; }, relayout: async () => { if (h.layoutError) throw h.layoutError; },
+      ...begin, api: { ...api, setHole: async () => {} }, loaded: { get current() { return h.screen !== null; } },
+      loadRun: { current: 0 }, relayoutRun: { current: 0 },
+      setLoadError(e) { h.loadError = e; }, setLayoutError(e) { h.layoutError = e; }, setLayout(v) { h.layout = v; },
+      win: {
+        scaleFactor: async () => { h.layoutReads++; await h.windowHold; return 1; },
+        innerSize: async () => { if (h.windowError) throw h.windowError; return { width: 820, height: 532 }; },
+        onResized: async (fn) => { h.resize = fn; return () => {}; }, onScaleChanged: async () => () => {},
+      },
+      fullRef: { current: null }, detached: { current: null }, frameOverride: { current: null },
+      bottom: false, barVisible: true, BORDER: 5, TOOLBAR: 40, MIN_TOOLBAR: 400,
     };
     load.loadSettings = recorder.run(recorder.variable("loadSettings"), load);
-    load.retryLoad = recorder.run(recorder.variable("retryLoad"), load);
-    h.retry = load.retryLoad;
+    load.relayout = recorder.run(recorder.variable("relayout"), load);
+    // 지금 화면의 오류로 다시 시도 단추와 단축키를 실행한다.
+    h.retry = () => recorder.run(recorder.variable("retryLoad"), {
+      ...load, loadError: h.loadError, layoutError: h.layoutError,
+    })();
     h.key = () => recorder.run(recorder.variable("toggleRecord"), {
       ...load, recording: false, countdownTimer: { current: null }, invalidTimer: false, applyTimer() {},
-      settings: h.screen, layout: {}, loadError: h.loadError, beginRecord: h.begin,
+      settings: h.screen, layout: h.layout, retryLoad: h.retry, beginRecord: h.begin,
     })();
+    /** LoadPanel에 보이는 것. 녹화 틀을 그릴 수 있으면 null */
+    h.panel = () => h.screen && h.layout ? null : recorder.run(recorder.variable("loadState"), {
+      settings: h.screen, layout: h.layout, loadError: h.loadError, layoutError: h.layoutError,
+    });
+    h.settingsChanged = load.loadSettings;
+    recorder.run(recorder.effect("relayout"), load)();
     load.loadSettings();
   };
   return h;
@@ -280,11 +296,18 @@ test("툴바 스위치는 바꾼 항목만 보내고 녹화 창과 Rust의 명�
     { captureCursor: true }, { captureCursor: false },
   ]);
   const calls = [], file = open("api.ts");
-  const real = file.run(file.variable("api"), { invoke: async (...args) => calls.push(args) });
+  let hotkeyError = null;
+  const real = file.run(file.variable("api"), { invoke: async (...args) => { calls.push(args); return hotkeyError; } });
   await real.updateSettings({ fps: 24 });
   assert.deepEqual(calls, [["update_settings", { patch: { fps: 24 } }]]);
+  // 저장한 뒤 단축키만 실패하면 녹화 창에는 예전처럼 오류로, 설정 창에는 결과로 알린다.
+  hotkeyError = "단축키";
+  await assert.rejects(real.updateSettings({ fps: 24 }), (e) => e === "단축키");
+  assert.equal(await real.saveSettings({ fps: 24 }), "단축키");
+  assert.deepEqual(calls[2], calls[0]);
   const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  assert.match(rust, /#\[tauri::command\]\s*fn update_settings\([^)]*\bpatch: SettingsPatch\)/);
+  assert.match(rust, /#\[tauri::command\]\s*fn update_settings\([^)]*\bpatch: SettingsPatch\) -> CmdResult<Option<String>>/);
+  assert.match(rust, /#\[tauri::command\]\s*fn import_settings\([^)]*\) -> CmdResult<ImportedSettings>/);
   assert.match(rust.slice(rust.indexOf("generate_handler![")), /\bupdate_settings,/);
 });
 
@@ -356,18 +379,110 @@ test("처음 설정을 읽지 못하면 오류를 남기고 F2로는 다시 읽�
 
 test("배치까지 읽지 못한 경우에도 까닭을 보여 주고, 화면이 나온 뒤의 설정 오류는 알림으로 띄운다", async () => {
   const h = harness();
-  h.layoutError = "창 조회 실패";
+  h.windowError = "창 조회 실패";
   h.first();
   await tick();
   h.retry();
   await tick();
-  assert.equal(h.loadError, "창 조회 실패");
-  h.layoutError = null;
-  h.readError = "읽기 실패";
+  assert.equal(h.layoutError, "창 조회 실패");
+  assert.deepEqual(h.panel(), { what: "녹화 틀", error: "창 조회 실패" });
+  h.windowError = null;
   h.retry();
+  await tick();
+  assert.equal(h.panel(), null);
+  h.readError = "읽기 실패";
+  h.settingsChanged();
   await tick();
   assert.deepEqual(h.notices, ["읽기 실패"]);
   assert.equal(h.started.length, 0);
+});
+
+test("배치를 읽지 못한 뒤 설정이 바뀌어도 오류와 다시 시도가 남고, 단추나 F2로 창 크기를 바꾸지 않고 복구한다", async () => {
+  for (const way of ["retry", "key"]) {
+    const h = harness();
+    h.windowError = "창 조회 실패";
+    h.first();
+    await tick();
+    h.rust.fps = 24;
+    h.settingsChanged();
+    assert.deepEqual(h.panel(), { what: "녹화 틀", error: "창 조회 실패" });
+    await tick();
+    assert.equal(h.screen.fps, 24);
+    assert.deepEqual(h.panel(), { what: "녹화 틀", error: "창 조회 실패" });
+    h.windowError = null;
+    await h[way]();
+    // 읽는 중에 또 눌러도 겹쳐 읽지 않는다.
+    assert.deepEqual(h.panel(), { what: "녹화 틀", error: null });
+    await h[way]();
+    assert.equal(h.layoutReads, 2);
+    await tick();
+    assert.equal(h.panel(), null);
+    assert.deepEqual([h.layout.mode, h.layout.hole], ["normal", { x: 5, y: 45, w: 810, h: 482 }]);
+    assert.equal(h.started.length, 0, "다시 읽기만으로 녹화하지 않는다");
+    await h.key();
+    assert.equal(h.started.length, 1);
+  }
+});
+
+test("설정과 배치가 함께 실패하면 하나씩 복구돼도 남은 오류를 보여 주고, 기다리는 설정은 다시 요청하지 않는다", async () => {
+  const h = harness();
+  h.readError = "설정 실패";
+  h.windowError = "창 실패";
+  h.first();
+  await tick();
+  assert.deepEqual(h.panel(), { what: "설정", error: "설정 실패" });
+  h.readError = null;
+  h.retry();
+  await tick();
+  assert.deepEqual(h.panel(), { what: "녹화 틀", error: "창 실패" });
+  Object.assign(h, { readError: "설정 실패", windowError: null });
+  h.first();
+  await tick();
+  assert.ok(h.layout);
+  assert.deepEqual(h.panel(), { what: "설정", error: "설정 실패" });
+
+  // 설정이 늦어도 배치 오류와 다시 시도가 보인다. 배치만 다시 읽고 설정은 처음 응답을 쓴다.
+  const slow = harness(), late = Promise.withResolvers();
+  slow.readHold = late.promise;
+  slow.windowError = "창 실패";
+  slow.first();
+  await tick();
+  assert.deepEqual(slow.panel(), { what: "녹화 틀", error: "창 실패" });
+  slow.windowError = null;
+  slow.readHold = new Promise(() => {});
+  await slow.key();
+  await tick();
+  assert.deepEqual(slow.panel(), { what: "설정", error: null });
+  late.resolve();
+  await tick();
+  assert.equal(slow.panel(), null);
+  assert.equal(slow.started.length, 0);
+});
+
+test("늦게 실패한 옛 설정·배치 응답은 새 결과를 오류로 바꾸지 않는다", async () => {
+  for (const finished of [true, false]) {
+    const h = harness(), read = Promise.withResolvers(), size = Promise.withResolvers();
+    h.readHold = read.promise;
+    h.windowHold = size.promise;
+    h.first();
+    await tick();
+    const nextRead = Promise.withResolvers(), nextSize = Promise.withResolvers();
+    h.readHold = nextRead.promise;
+    h.windowHold = nextSize.promise;
+    h.settingsChanged();
+    h.resize();
+    const next = async () => { nextRead.resolve(); nextSize.resolve(); await tick(); };
+    if (finished) await next();
+    read.reject("옛 설정 오류");
+    size.reject("옛 배치 오류");
+    await tick();
+    assert.deepEqual([h.loadError, h.layoutError, h.notices], [null, null, []]);
+    if (!finished) {
+      assert.deepEqual(h.panel(), { what: "설정", error: null });
+      await next();
+    }
+    assert.equal(h.panel(), null);
+  }
 });
 
 test("설정을 못 읽은 화면은 좁은 툴바 자리에 오류와 다시 시도·닫기를 그린다", () => {
@@ -606,35 +721,41 @@ test("목록에 없는 FPS를 쓰는 중에도 직접 입력을 다시 고를 �
 test("가져오기에 성공하면 설정 창과 편집 창 모두 실제 적용한 소리와 최근 파일을 쓴다", async () => {
   const dialog = open("SettingsDialog.tsx");
   const applied = { fps: 24, recDirectSave: false, recDirectSaveAudio: false, recentFiles: ["최근.gif"] };
-  let draft, editor, error;
+  let edits = { fps: 12 }, editor, error;
   const click = dialog.run(dialog.click("api.importSettings"), {
+    blocked: false, shown: { current: true }, editedSince: { current: {} }, setImporting() {}, onSaving: () => () => {},
     api: {
-      pickFile: async () => "설정.json", getSettings: async () => ({ fps: 30 }),
-      importSettings: async () => applied,
+      pickFile: async () => "설정.json",
+      importSettings: async () => ({ settings: applied, hotkeyError: null }),
     },
-    setS: (s) => { draft = s; }, onSaved: (s) => { editor = s; },
+    setEdits: (v) => { edits = v; }, onSaved: (s) => { editor = s; },
     setError: (e) => { error = e; }, errText, alertAsk() {},
   });
   await click();
   assert.equal(error, null);
-  assert.deepEqual(draft, applied);
+  // 설정 창은 편집 창의 설정 위에 고치던 항목을 얹어 보여 준다.
+  assert.deepEqual({ ...editor, ...edits }, applied);
   assert.deepEqual(editor, applied);
 });
 
 test("설정 가져오기가 단축키에서 실패하면 적용된 값을 보여 주고 다른 실패에서는 고치던 값을 남긴다", async () => {
   const dialog = open("SettingsDialog.tsx");
   for (const applied of [true, false]) {
-    let rust = { fps: 30 }, draft = { fps: 12 }, editor = rust, error = null;
+    let edits = { fps: 12 }, editor = { fps: 30 }, error = null;
     const click = dialog.run(dialog.click("api.importSettings"), {
+      blocked: false, shown: { current: true }, editedSince: { current: {} }, setImporting() {}, onSaving: () => () => {},
       api: {
-        pickFile: async () => "설정.json", getSettings: async () => ({ ...rust }),
-        importSettings: async () => { if (applied) rust = { fps: 60 }; throw "가져오기 오류"; },
+        pickFile: async () => "설정.json",
+        importSettings: async () => {
+          if (applied) return { settings: { fps: 60 }, hotkeyError: "가져오기 오류" };
+          throw "가져오기 오류";
+        },
       },
-      setS: (s) => { draft = s; }, onSaved: (s) => { editor = s; }, setError: (e) => { error = e; }, errText,
+      setEdits: (v) => { edits = v; }, onSaved: (s) => { editor = s; }, setError: (e) => { error = e; }, errText,
       alertAsk: () => assert.fail("성공 알림"),
     });
     await click();
-    assert.deepEqual([draft.fps, editor.fps], applied ? [60, 60] : [12, 30]);
+    assert.deepEqual([{ ...editor, ...edits }.fps, editor.fps], applied ? [60, 60] : [12, 30]);
     assert.equal(error, "가져오기 오류");
   }
 });

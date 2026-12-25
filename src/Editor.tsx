@@ -122,6 +122,13 @@ export default function Editor() {
   const [view, setView] = useState<ProjectView>(EMPTY);
   const [settings, setSettings] = useState<Settings | null>(null);
   const settingsRead = useRef(0);
+  /**
+   * 설정 저장·가져오기를 보낸 뒤 시작한 조회의 결과(시작한 차례). 실패했거나 끝나지 않았거나 다음 조회에 밀렸으면 null.
+   * 가져온 값은 응답이 와야 알 수 있어 그때까지만 모은다. 응답을 기다리지 않을 때는 배열이 없다.
+   */
+  const readsSinceSave = useRef<(Settings | null)[] | null>(null);
+  /** 설정 저장·가져오기의 응답을 기다리나. 설정 창이 닫혔다 다시 열려도 앞 요청이 끝나야 다음 요청을 보낸다. */
+  const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const allowRecordedSave = useRef(false);
   const [sel, setSel] = useState<number[]>([]);
@@ -273,10 +280,13 @@ export default function Editor() {
 
   const readSettings = useCallback(async () => {
     const read = ++settingsRead.current;
+    const reads = readsSinceSave.current;
+    const at = reads ? reads.push(null) - 1 : 0;
     setSettingsError(null);
     try {
       const s = await api.getSettings();
       if (read !== settingsRead.current) return null;
+      if (reads) reads[at] = s;
       setSettings(s);
       return s;
     } catch (e) {
@@ -287,6 +297,29 @@ export default function Editor() {
       return null;
     }
   }, [showToast]);
+
+  /** 설정 저장·가져오기를 보내기 직전에 부른다. 돌려준 함수는 성공하든 실패하든 끝나면 부른다. */
+  const startSettingsSave = () => {
+    readsSinceSave.current = [];
+    setSavingSettings(true);
+    return () => {
+      readsSinceSave.current = null;
+      setSavingSettings(false);
+    };
+  };
+
+  /** 설정 창이 저장하거나 가져온 항목을 보이고, 다른 창이 바꾼 항목까지 실제 설정에서 다시 읽는다. */
+  const showSaved = (changed: Partial<Settings>) => {
+    const reads = readsSinceSave.current ?? [];
+    // 응답이 늦는 사이 저장된 뒤의 실제 설정을 이미 읽었으면 그 값이 더 새것이다. 저장한 값을 다시 얹지 않는다.
+    // 저장되면 조회가 한 번 시작된다. 결과를 모르거나 저장한 값이 들어 있는 첫 조회를 그 조회로 본다.
+    // 그보다 앞서 끝난 조회는 저장되기 전의 값이다. 마지막 조회까지 성공했으면 어느 것이든 저장한 뒤의 값이다.
+    const keys = Object.keys(changed) as (keyof Settings)[];
+    const own = reads.findIndex((s) => !s || keys.every((k) => JSON.stringify(s[k]) === JSON.stringify(changed[k])));
+    const newer = !!reads[reads.length - 1] || (own >= 0 && reads.slice(own).some(Boolean));
+    if (!newer) setSettings((cur) => cur && { ...cur, ...changed });
+    void readSettings();
+  };
 
   // 설정에서 되돌리기를 끄면 기록이 줄어든다. 프레임·선택·열린 도구는 두고 되돌리기 상태만 맞춘다.
   const syncHistory = useCallback(async () => {
@@ -317,6 +350,8 @@ export default function Editor() {
         if (deletingRef.current) return;
         fromRecorder.current = true;
         setDialog("settings");
+        // 녹화 창에서 바꾼 값을 앞서 읽지 못했을 수 있다. 설정 창은 고치지 않은 항목을 새 값으로 바꿔 보여 준다.
+        void readSettings();
       }),
       listen<Dialog>("open-dialog", (e) => {
         if (blockWhileAppending() || deletingRef.current) return;
@@ -1623,7 +1658,9 @@ export default function Editor() {
             setDialog(null);
             returnToRecorderIfCancelled();
           }}
-          onSaved={(s) => setSettings(s)}
+          saving={savingSettings}
+          onSaving={startSettingsSave}
+          onSaved={showSaved}
         />
       )}
     </div>

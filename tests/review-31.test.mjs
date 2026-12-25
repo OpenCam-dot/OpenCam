@@ -578,6 +578,32 @@ test("미적용 변경이 없거나 타임라인이 비지 않는 되돌리기·
   }
 });
 
+test("원본을 확인하지 못한 채 연 작업은 까닭을 알리고 버리기 전에 묻는다", async () => {
+  for (const open of [
+    (h) => h.draw().openPaths(["a.gif"]),
+    async (h) => {
+      h.probe.resolve({});
+      await h.draw().openPaths(["a.mp4"]);
+      await h.draw().video(0, 100, 10, 4, 4);
+    },
+    async (h) => {
+      await h.draw().openPaths(["a.png", "b.png"]);
+      await h.draw().images(100, "contain");
+    },
+  ]) {
+    for (const dirty of [true, false]) {
+      const h = harness();
+      const message = dirty ? "원본 파일을 확인하지 못했습니다" : null;
+      h.files.resolve({ ...project(2), dirty, message });
+      await open(h);
+      assert.equal(h.draw().view.frames.length, 3);
+      assert.equal(h.draw().toast, message);
+      await h.close();
+      assert.deepEqual(h.steps, [dirty ? "버리고 끝내기" : "종료"]);
+    }
+  }
+});
+
 test("한 장 저장에 실패해 보관한 원본의 폴더를 안내하면 사라지지 않는 창으로 보여 준다", async () => {
   const h = harness();
   h.draw().setView(project(1));

@@ -440,9 +440,14 @@ export const api = {
   recoveryDiscard: (id: string) => invoke<void>("recovery_discard", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   autoEditMemoryMb: () => invoke<number>("auto_edit_memory_mb"),
-  setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
   /** 바꾼 항목만 지금 설정에 합친다. 화면이 아직 못 읽은 다른 창의 변경은 되돌리지 않는다. */
-  updateSettings: (patch: Partial<Settings>) => invoke<void>("update_settings", { patch }),
+  updateSettings: async (patch: Partial<Settings>): Promise<void> => {
+    // 단축키 등록만 실패해도 오류로 알린다. 저장됐는지까지 알아야 하는 화면은 saveSettings를 쓴다.
+    const hotkeyError = await invoke<string | null>("update_settings", { patch });
+    if (hotkeyError) throw hotkeyError;
+  },
+  /** updateSettings와 같지만 저장하지 못한 때만 오류다. 저장한 뒤 단축키를 등록하지 못했으면 그 까닭을 돌려준다. */
+  saveSettings: (patch: Partial<Settings>) => invoke<string | null>("update_settings", { patch }),
   projectView: () => invoke<ProjectView>("project_view"),
   projectDirty: () => invoke<boolean>("project_dirty"),
   /** 지금 편집에 실제로 적용된 되돌리기 사용 여부 */
@@ -515,7 +520,8 @@ export const api = {
   saveReadme: () => invoke<boolean>("save_readme"),
   /** 설정 창에서 고치고 있는 값을 파일로 내보낸다 (지금 쓰는 설정은 바꾸지 않음) */
   exportSettings: ([path, version]: SaveChoice, settings: Settings) => invoke<void>("export_settings", { path, version, settings }),
-  importSettings: (path: string) => invoke<Settings>("import_settings", { path }),
+  /** 가져오지 못한 때만 오류다. hotkeyError는 설정을 적용했지만 단축키를 등록하지 못한 까닭이다. */
+  importSettings: (path: string) => invoke<{ settings: Settings; hotkeyError: string | null }>("import_settings", { path }),
   /** 그림(RGBA 픽셀)을 프레임들에 덧씌운다. 픽셀은 JSON이 아니라 그대로 보낸다. */
   applyOverlay: (rgba: Uint8Array, meta: OverlayMeta) => invoke<ProjectView>("apply_overlay", overlayBody(meta, [rgba])),
   /** 여러 개(레이어)를 한 번에: 픽셀은 순서대로 이어 붙여 보내고, 앞의 것이 아래에 깔린다 */

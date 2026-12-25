@@ -117,8 +117,10 @@ const LoadPanel = ({ layout, what, error, onRetry, onClose }: {
 
 export default function Recorder() {
   const [settings, setSettings] = useState<Settings | null>(null);
-  // 설정이나 배치를 읽지 못한 까닭. 녹화 틀을 그리기 전에만 보여 준다.
+  // 설정과 배치를 읽지 못한 까닭. 녹화 틀을 그리기 전에만 보여 준다. 하나를 다시 읽어도 다른 하나의 오류는 남는다.
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const loadRun = useRef(0);
   const loaded = useRef(false);
   loaded.current = settings !== null;
   const [layout, setLayout] = useState<Layout | null>(null);
@@ -203,8 +205,11 @@ export default function Recorder() {
 
   /** 설정을 읽는다. 처음부터 읽지 못하면 틀이 없어 알림을 띄울 수 없으므로 LoadPanel에 까닭을 보여 준다. */
   const loadSettings = useCallback(() => {
+    const run = ++loadRun.current;
     setLoadError(null);
     void settingsSync.refresh().catch((e) => {
+      // 그사이 다시 읽기 시작했으면 새 결과만 보여 준다.
+      if (run !== loadRun.current) return;
       setLoadError(errText(e));
       if (loaded.current) showNotice(errText(e));
     });
@@ -259,8 +264,12 @@ export default function Recorder() {
     // 창 크기를 빠르게 여러 번 바꾸면 배치 계산이 겹친다. 늦게 끝난 옛 계산이 새 배치를 덮어쓰지 않게,
     // 기다리는 사이에 더 새 계산이 시작됐으면 그만둔다.
     const run = ++relayoutRun.current;
-    const dpr = await win.scaleFactor();
-    const size = await win.innerSize();
+    setLayoutError(null);
+    const [dpr, size] = await Promise.all([win.scaleFactor(), win.innerSize()]).catch((e) => {
+      // 늦게 실패한 옛 계산이 새 계산의 결과를 가리지 않게 한다.
+      if (run === relayoutRun.current) setLayoutError(errText(e));
+      throw e;
+    });
     if (run !== relayoutRun.current) return;
     const b = Math.round(BORDER * dpr);
     const t = Math.round(TOOLBAR * dpr);
@@ -324,15 +333,17 @@ export default function Recorder() {
     };
   }, [showNotice, loadSettings]);
 
-  /** 녹화 틀을 그리지 못했을 때 다시 읽는다. 성공해도 녹화는 시작하지 않는다. */
+  /** 녹화 틀을 그리지 못했을 때 읽지 못한 것만 다시 읽는다. 읽는 중인 것은 기다린다. 성공해도 녹화는 시작하지 않는다. */
   const retryLoad = useCallback(() => {
-    loadSettings();
-    void relayout().catch((e) => setLoadError(errText(e)));
-  }, [loadSettings, relayout]);
+    if (loadError !== null) loadSettings();
+    if (layoutError !== null) void relayout().catch(() => {});
+  }, [loadError, layoutError, loadSettings, relayout]);
 
   useEffect(() => {
-    void relayout().catch((e) => setLoadError(errText(e)));
-    const un = [win.onResized(() => relayout()), win.onScaleChanged(() => relayout())];
+    // 창 크기를 읽지 못한 까닭은 relayout이 layoutError에 남긴다.
+    const place = () => { void relayout().catch(() => {}); };
+    place();
+    const un = [win.onResized(place), win.onScaleChanged(place)];
     return () => un.forEach((p) => p.then((f) => f()));
   }, [relayout]);
 
@@ -519,10 +530,7 @@ export default function Recorder() {
       return;
     }
     // 설정을 모르면 소리를 넣을지 알 수 없다. 다시 읽기만 하고, 녹화는 화면이 나온 뒤 새로 눌러야 시작한다.
-    if (!settings || !layout) {
-      if (loadError !== null) retryLoad();
-      return;
-    }
+    if (!settings || !layout) return retryLoad();
     if (invalidTimer) return;
     applyTimer();
     const sec = Math.max(0, Math.min(5, settings.recCountdownSec ?? 0));
@@ -542,7 +550,7 @@ export default function Recorder() {
         setCountdown(left);
       }
     }, 1000);
-  }, [recording, invalidTimer, applyTimer, settings, layout, loadError, retryLoad, cancelCountdown, cancelStart, beginRecord, showNotice]);
+  }, [recording, invalidTimer, applyTimer, settings, layout, retryLoad, cancelCountdown, cancelStart, beginRecord, showNotice]);
   toggleRecordRef.current = toggleRecord;
 
   const saveRecordingImage = useCallback(async () => {
@@ -827,16 +835,20 @@ export default function Recorder() {
     await emitTo("main", "open-settings");
   };
 
+  // 하나가 아직 읽는 중이어도 이미 실패한 쪽의 오류와 다시 시도를 먼저 보여 준다.
+  const loadState =
+    !settings && loadError !== null ? { what: "설정", error: loadError }
+    : !layout && layoutError !== null ? { what: "녹화 틀", error: layoutError }
+    : { what: settings ? "녹화 틀" : "설정", error: null };
   if (!layout || !settings)
     return (
       <LoadPanel
         layout={layout}
-        what={settings ? "녹화 틀" : "설정"}
-        error={loadError}
+        {...loadState}
         onRetry={retryLoad}
         onClose={() => {
           cancelStart();
-          void win.close().catch((e) => setLoadError(errText(e)));
+          void win.close().catch((e) => (settings ? setLayoutError : setLoadError)(errText(e)));
         }}
       />
     );

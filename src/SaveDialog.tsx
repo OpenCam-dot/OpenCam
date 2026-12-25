@@ -290,11 +290,9 @@ export default function SaveDialog({
                   ? { avifQuality: o.quality }
                   : {};
       // 단축키 등록만 실패해도 오류가 오지만 설정은 저장된다. 저장을 마친 화면에 그 오류를 띄우지 않는다.
-      // 긴 저장 중에 다른 창에서 바꾼 설정을 덮어쓰지 않게 최신 설정 위에 저장 옵션만 얹는다.
-      const latest = await api.getSettings().catch(() => settings);
+      // 저장이 끝나면 바로 새 녹화로 넘어갈 수 있다. 그사이 다른 창에서 바꾼 설정을 되돌리지 않게 저장 옵션만 보낸다.
       await api
-        .setSettings({
-        ...latest,
+        .updateSettings({
         ...fmt,
         ...q,
         fitBySize,
@@ -306,11 +304,12 @@ export default function SaveDialog({
         fitMinFps: mins.minFps,
         fitMinResize: mins.minResize,
         limitFps,
-        limitFpsValue: o.limitFps ?? latest.limitFpsValue,
         skipSimilar,
-        skipSimilarPercent: o.skipSimilar ?? latest.skipSimilarPercent,
         skipSimilarTimeLimit: skipTime,
-        skipSimilarTimeLimitMs: o.skipSimilarTimeLimitMs ?? latest.skipSimilarTimeLimitMs,
+        // 꺼서 쓰지 않은 값은 보내지 않고 저장돼 있던 값을 남긴다.
+        ...(o.limitFps !== null && { limitFpsValue: o.limitFps }),
+        ...(o.skipSimilar !== null && { skipSimilarPercent: o.skipSimilar }),
+        ...(o.skipSimilarTimeLimitMs !== null && { skipSimilarTimeLimitMs: o.skipSimilarTimeLimitMs }),
         resizePercent: o.resizePercent,
         embedProgress: progressBar,
         })

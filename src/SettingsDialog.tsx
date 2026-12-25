@@ -1,6 +1,6 @@
 // 설정 창: 왼쪽 탭 목록 + 오른쪽 그 탭의 설정(도구 패널과 같은 부품). 형식별 저장 옵션은 저장 창에 있다.
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, bgrToHex, errText, hexToBgr, Settings } from "./api";
@@ -23,17 +23,44 @@ type Tab = (typeof TABS)[number][0];
 interface Props {
   settings: Settings;
   onClose: () => void;
-  onSaved: (s: Settings) => void;
+  /** 저장이나 가져오기의 응답을 기다리나. 앞서 닫힌 설정 창이 보낸 것도 포함한다. */
+  saving: boolean;
+  /** 저장이나 가져오기를 보내기 직전에 부른다. 편집 창이 그 뒤에 읽은 설정을 가려낸다. 돌려받은 함수는 끝나면 꼭 부른다. */
+  onSaving: () => () => void;
+  /** 실제로 저장된 항목을 보이고 나머지도 새로 읽는다. 저장하지 못했으면 빈 값으로 불러 실제 설정만 읽는다. */
+  onSaved: (changed: Partial<Settings>) => void;
 }
 
-export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
-  const [s, setS] = useState<Settings>(settings);
+export default function SettingsDialog({ settings, onClose, saving, onSaving, onSaved }: Props) {
+  // 이 창에서 직접 고친 항목만 따로 둔다. 나머지는 편집 창이 새로 읽은 값을 그대로 보여 주고 저장할 때 보내지 않는다.
+  // 고쳤다가 이전 값으로 되돌린 항목도 사용자가 고른 값이므로 화면에 보이는 대로 저장한다.
+  const [edits, setEdits] = useState<Partial<Settings>>({});
+  // 저장 결과를 기다리는 항목. 그동안 새로 고친 항목(edits)과 나눠 두어야 저장된 것만 뺄 수 있다.
+  const [sending, setSending] = useState<Partial<Settings> | null>(null);
+  /** 저장이나 가져오기를 누른 뒤 새로 고친 항목. 응답을 기다린 함수는 그 뒤의 edits를 볼 수 없어 따로 적어 둔다. */
+  const editedSince = useRef<Partial<Settings>>({});
+  /** 설정 가져오기를 누르고 끝날 때까지. 저장과 겹치면 늦게 끝난 쪽이 다른 쪽을 덮으므로 한 번에 하나만 한다. */
+  const [importing, setImporting] = useState(false);
+  /** 이 창의 저장·가져오기가 끝날 때까지 창을 닫지 않는다. 그사이 고친 값과 결과 안내를 잃지 않게 한다. */
+  const waiting = sending !== null || importing;
+  const blocked = saving || waiting;
+  /** 이 창이 아직 떠 있나. 새 녹화 등으로 편집 창이 먼저 닫았으면 늦은 응답이 다음 창을 닫지 않게 한다. */
+  const shown = useRef(true);
+  const picked: Partial<Settings> = { ...sending, ...edits };
+  // 녹음은 MP4 저장이 켜져 있어야 고를 수 있다. 그사이 다른 창이 MP4 저장을 껐어도 화면에 보이던 대로 함께 켠다.
+  const changes: Partial<Settings> = picked.recDirectSaveAudio ? { ...picked, recDirectSave: true } : picked;
+  const s: Settings = { ...settings, ...changes };
   const [tab, setTab] = useState<Tab>("일반");
   const [error, setError] = useState<string | null>(null);
   const [version, setVersion] = useState("");
   const [checking, setChecking] = useState(false);
   const [licenses, setLicenses] = useState(false);
   const [autoMb, setAutoMb] = useState<number | null>(null);
+
+  useLayoutEffect(() => {
+    shown.current = true;
+    return () => { shown.current = false; };
+  }, []);
 
   useEffect(() => {
     getVersion().then(setVersion);
@@ -47,7 +74,10 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
     return () => { active = false; };
   }, [tab, s.autoEditMemory]);
 
-  const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((cur) => ({ ...cur, [k]: v }));
+  const set = <K extends keyof Settings>(k: K, v: Settings[K]) => {
+    editedSince.current = { ...editedSince.current, [k]: v };
+    setEdits((cur) => ({ ...cur, [k]: v }));
+  };
   const num = (k: keyof Settings, lo: number, hi: number) => (v: number) =>
     Number.isFinite(v) && set(k, Math.max(lo, Math.min(hi, Math.round(v))) as never);
   // 색 설정은 BGR 숫자로 저장된다
@@ -56,19 +86,36 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
   );
 
   const save = async () => {
+    if (blocked) return;
+    const patch = changes;
+    setSending(edits);
+    setEdits({});
+    editedSince.current = {};
+    const end = onSaving();
     try {
-      await api.setSettings(s);
-      onSaved(s);
-      onClose();
+      // 고친 것이 없어도 보낸다. 앞서 등록하지 못한 단축키를 다시 등록해 볼 수 있다.
+      const hotkeyError = await api.saveSettings(patch);
+      // 단축키 등록만 실패했어도 설정은 저장됐다. 저장한 항목을 다시 보내 그사이 다른 창이 바꾼 값을 덮지 않는다.
+      setSending(null);
+      onSaved(patch);
+      if (hotkeyError) setError(hotkeyError);
+      // 기다리는 동안 새로 고친 값은 아직 저장하지 않았다. 창을 닫으면 사라지므로 남겨 두고 알린다.
+      else if (Object.keys(editedSince.current).length) setError("앞서 고친 값은 저장했습니다. 저장하는 동안 고친 값은 저장을 다시 눌러 주세요");
+      else if (shown.current) onClose();
     } catch (e) {
-      // 단축키 등록만 실패해도 설정 파일은 저장됐을 수 있으므로 실제 저장된 값을 다시 읽어 맞춘다
-      api.getSettings().then(onSaved).catch(() => {});
-      setError(errText(e));
+      // 저장하지 못한 입력은 남긴다. 녹음 켜기는 다른 설정을 저장할 때 저절로 켜지지 않게 빼고, 다시 고르게 한다.
+      const { recDirectSaveAudio: sound, ...rest } = edits;
+      setSending(null);
+      setEdits((cur) => ({ ...(sound ? rest : edits), ...cur }));
+      setError(sound ? `저장하지 못했습니다. 소리를 녹음하려면 녹화 탭에서 다시 켜 주세요 (${errText(e)})` : errText(e));
+      onSaved({});
+    } finally {
+      end();
     }
   };
 
   return (
-    <Modal title="설정" onClose={onClose} className="pane-modal">
+    <Modal title="설정" onClose={onClose} cancelOnly={waiting} className="pane-modal">
       <div className="pane-grid">
         <div className="pane-nav" role="tablist" aria-label="설정 종류">
           {TABS.map(([t, desc]) => (
@@ -131,27 +178,29 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                       모든 환경 설정 내보내기
                     </button>
                     <button
+                      disabled={blocked}
                       onClick={async () => {
+                        if (blocked) return;
+                        setImporting(true);
+                        editedSince.current = {};
+                        let end: (() => void) | undefined;
                         try {
                           const p = await api.pickFile([["OpenCam 설정", ["json"]]]);
-                          if (!p) return;
-                          const before = await api.getSettings();
-                          try {
-                            const next = await api.importSettings(p);
-                            setS(next);
-                            onSaved(next);
-                            setError(null);
-                            alertAsk("설정 정보를 가져왔습니다.");
-                          } catch (e) {
-                            setError(errText(e));
-                            // 단축키 등록만 실패하면 가져온 설정은 이미 쓰이고 있다. 바뀐 것이 없으면(잘못된 파일 등) 고치던 값을 남긴다.
-                            const now = await api.getSettings();
-                            if (JSON.stringify(now) === JSON.stringify(before)) return;
-                            setS(now);
-                            onSaved(now);
-                          }
+                          // 파일을 고르는 사이 창이 닫혔으면 다음 설정 창의 저장과 겹치지 않게 시작하지 않는다.
+                          if (!p || !shown.current) return;
+                          end = onSaving();
+                          const { settings: next, hotkeyError } = await api.importSettings(p);
+                          // 단축키 등록만 실패했어도 가져온 설정은 이미 쓰이고 있다. 고치던 값은 버리고 기다리는 동안 고친 값만 남긴다.
+                          setEdits(editedSince.current);
+                          onSaved(next);
+                          setError(hotkeyError);
+                          if (!hotkeyError) alertAsk("설정 정보를 가져왔습니다.");
                         } catch (e) {
+                          // 가져오지 못했으면(잘못된 파일 등) 고치던 값을 남긴다.
                           setError(errText(e));
+                        } finally {
+                          end?.();
+                          setImporting(false);
                         }
                       }}
                     >
@@ -224,7 +273,10 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
                   <Check
                     label="녹화 중 MP4로 바로 저장하기"
                     checked={s.recDirectSave}
-                    onChange={(v) => setS((cur) => ({ ...cur, recDirectSave: v, recDirectSaveAudio: v && cur.recDirectSaveAudio }))}
+                    onChange={(v) => {
+                      set("recDirectSave", v);
+                      if (!v) set("recDirectSaveAudio", false);
+                    }}
                   />
                   <Check
                     label="PC에서 나는 소리도 MP4에 넣기 (편집 창으로 가는 녹화에는 소리가 없습니다)"
@@ -410,8 +462,8 @@ export default function SettingsDialog({ settings, onClose, onSaved }: Props) {
         {error && <p className="error">{error}</p>}
         <div className="pane-foot-row">
           <span className="grow" />
-          <button onClick={onClose}>취소</button>
-          <button className="primary" onClick={save}>
+          <button disabled={waiting} onClick={onClose}>취소</button>
+          <button className="primary" disabled={blocked} onClick={save}>
             저장
           </button>
         </div>

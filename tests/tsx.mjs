@@ -23,7 +23,10 @@ export function open(name) {
   /** useCallback은 안의 함수만 쓴다. */
   const run = (node, scope) => {
     const inner = ts.isCallExpression(node) && code(node.expression) === "useCallback" ? node.arguments[0] : node;
-    const js = ts.transpileModule(`const value = (${code(inner)});`, {
+    return evaluate(code(inner), scope);
+  };
+  const evaluate = (text, scope) => {
+    const js = ts.transpileModule(`const value = (${text});`, {
       compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.React },
       fileName: "part.tsx",
     }).outputText;
@@ -50,5 +53,26 @@ export function open(name) {
     if (!node) throw new Error(`${name}: ${call}`);
     return node.arguments[0];
   };
-  return { variable, click, state, effect, run };
+  /**
+   * 화면 함수를 통째로 실행한다. 다시 그려도 useState·useRef 값은 남고 useEffect는 실행하지 않는다.
+   * useLayoutEffect는 처음 그릴 때 한 번 실행하고 unmount에서 정리한다.
+   */
+  const component = (id, scope) => {
+    const [node] = find((n) => ts.isFunctionDeclaration(n) && n.name?.text === id);
+    if (!node) throw new Error(`${name}: ${id}`);
+    const slots = [];
+    let index = 0;
+    const useState = (first) => {
+      const at = index++;
+      slots[at] ??= { value: typeof first === "function" ? first() : first };
+      return [slots[at].value, (v) => { slots[at].value = typeof v === "function" ? v(slots[at].value) : v; }];
+    };
+    const useRef = (value) => slots[index++] ??= { current: value };
+    const useLayoutEffect = (fn) => { slots[index++] ??= { stop: fn() }; };
+    const render = evaluate(code(node).replace(/^export default /, ""), { ...scope, useState, useRef, useLayoutEffect, useEffect() {} });
+    const draw = (props) => { index = 0; return render(props); };
+    draw.unmount = () => slots.forEach((slot) => slot.stop?.());
+    return draw;
+  };
+  return { variable, click, state, effect, component, run };
 }
